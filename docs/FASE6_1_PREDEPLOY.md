@@ -118,18 +118,30 @@ Riesgo de bloqueo: `ALTER COLUMN … DROP NOT NULL` en `chat_messages` (lock cor
 
 ## 8. Reconciliación de pruebas históricas
 
-| Informe | Cifra | Interpretación |
-|---------|-------|----------------|
-| Validaciones 2.x (B1) | ~73 unitarias eliminación | Suite B1 pre-consolidación (más casos numerados / duplicados entre fases) |
-| Tras consolidación 3.2 | ~60 PASS + 1 IT skip | Unitarias portadas a B2; IT placeholder |
-| Fase 4.1 | 71 PASS (incl. commercial-leads) + account-deletion unit | Unión commercial + deletion en una corrida |
-| Fase 6.1 (conteo `it(`) | USER del. 19 + BAR del. ~19 + concurrency 4 + storage 4 + sub cancel 3 + provider 3 + commercial ~32 + cors 4 | Cobertura crítica **conservada**; no se exige igualar el número 73 |
+Conteo verificable en la base `9b6d594` (antes de los commits de corrección 6.1), alineado con la auditoría de cobertura:
 
-**Conservadas:** hard delete USER/BAR (sin Stripe), ADMIN, revocación, chat SetNull, reservas, QR, storage outbox, subscription outbox/`BLOCKED_AWAITING_POLICY`, commercial spam/idempotencia/admin.  
-**Agrupadas/sustituidas:** numeración B1 → specs B2; IT real → checklist + guard.  
+| Dominio | Cifra verificada |
+|---------|------------------|
+| Regresión eliminación (USER/BAR/concurrency/storage/sub/jwt/revocation/keys) | **61** `it` = **60 PASS + 1 skipped** (IT) |
+| Commercial leads | **32 PASS** |
+| Conjunto en tip `9b6d594` | **93** `it` (92 unitarios + 1 IT skip) |
+
+| Informe histórico | Cifra | Interpretación |
+|-------------------|-------|----------------|
+| Validaciones 2.x (B1) | ~**73** | Pre-consolidación; Fase 3.2 documenta **73 → 61** (−12 por mocks B2 / fusión) |
+| Tras consolidación 3.2 | **60 PASS + 1 skip** | **Coincide** con Jest del patrón eliminación |
+| Fase 4.1 citada como “71” | no verificable como total único | Probable patrón/parcial distinto; total verificable eliminación+leads = **93**, no 71 |
+
+Tras commits 6.1 (`b2787d8`+): se añadieron casos de **bloqueo Stripe 409**, **assistance request**, **CORS** y se ajustaron specs BAR (corrida de cierre: **88 PASS**, 2 skipped en el patrón ampliado de la fase).
+
+**Conservadas:** hard delete USER/BAR (sin Stripe), ADMIN, revocación/JWT denylist, chat SetNull, reservas, QR, storage outbox, subscription outbox/`BLOCKED_AWAITING_POLICY`, commercial spam/idempotencia/admin.  
+**Agrupadas/sustituidas:** numeración B1 → specs B2; IT real → checklist + `guard-integration-database`.  
 **Nuevas 6.1:** bloqueo Stripe 409, assistance request, CORS web origins.  
-**Excluida de CI:** IT PostgreSQL real (skip sin flag).  
-**Brecha:** IT real aún no corrida → bloqueador.
+**Excluida de CI:** IT PostgreSQL real (skip sin `ACCOUNT_DELETION_IT=1`).  
+**Brechas unitarias menores:** sin e2e HTTP admin deletion controller; conservación explícita de mensajes/medallas de terceros sigue en checklist IT.  
+**Brecha crítica:** IT real aún no corrida → bloqueador.
+
+> Nota: un análisis de solo lectura sobre `9b6d594` concluyó correctamente que **en esa base** la eliminación BAR con Stripe **no** se abortaba. Eso quedó **corregido** en `b2787d8` (§9).
 
 ---
 
@@ -262,9 +274,15 @@ Destino: `COMMERCIAL_LEADS_NOTIFY_TO` → `drinkquestapp@gmail.com` (referencia)
 
 ---
 
-## 17. Commits locales
+## 17. Commits locales (sin push)
 
-Ver `git log 9b6d594..HEAD` en `release/web-integration` (sin push).
+| SHA | Mensaje |
+|-----|---------|
+| `b2787d8` | feat(account-deletion): block BAR hard-delete with Stripe until assisted close |
+| `5461ea9` | chore(predeploy): harden CORS for drinkquest.app and IT database guards |
+| `d94146c` | docs(fase6.1): add predeploy validation report and BAR assistance contract |
+
+HEAD tip tras este informe: ver commit docs de reconciliación si aplica.
 
 ---
 
