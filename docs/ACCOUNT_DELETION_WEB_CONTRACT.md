@@ -90,8 +90,17 @@ El `userId` **nunca** va en el body: sale del JWT.
 | Rol | Efecto |
 |-----|--------|
 | USER | Hard delete personal |
-| BAR | Cierre comercial + hard delete titular |
+| BAR | Cierre comercial + hard delete titular **solo si no hay suscripción Stripe vinculada** (o override ops). Si hay Stripe y la cancelación automática no está operativa → **409** `BAR_DELETION_REQUIRES_ASSISTANCE` |
 | ADMIN | 403 |
+
+### Solicitud asistida BAR (Fase 6.1)
+
+`POST /users/me/bar-deletion-assistance-request`  
+Headers: `Authorization: Bearer <accessToken>`  
+Body: `{ "password": "********", "note": "opcional" }`
+
+**200** — `{ "requested": true, "requestId": "<uuid>", "message": "..." }`  
+No elimina la cuenta ni cancela Stripe. Notifica al correo operativo (best-effort).
 
 ---
 
