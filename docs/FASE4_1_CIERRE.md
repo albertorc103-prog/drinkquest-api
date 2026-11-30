@@ -116,8 +116,9 @@ Casos cubiertos: válida, inválidos, plan, consentimiento, longitudes, honeypot
 | `f110e6a` | feat(commercial-leads): add CommercialLead Prisma model and migration |
 | `8ac2aa4` | feat(commercial-leads): public submit and admin management API |
 | `a0f068b` | test(commercial-leads): cover spam/auth flows and document web contract |
+| `a4b0584` | docs(fase4.1): record commercial-leads local commit SHAs in closure report |
 
-HEAD al cierre: `a0f068b` (este informe se actualiza en el commit de docs si aplica).
+HEAD al cierre: `a4b0584`.
 
 ---
 
