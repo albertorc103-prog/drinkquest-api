@@ -224,6 +224,17 @@ export class MailService implements OnModuleInit {
     );
   }
 
+  /**
+   * Envío operativo genérico (p. ej. leads comerciales).
+   * Respeta MAIL_ENABLED / Brevo / SMTP. Lanza si no está configurado.
+   */
+  async sendOperationalEmail(to: string, subject: string, text: string): Promise<void> {
+    if (!this.isMailEnabled()) {
+      throw new Error('MAIL_DISABLED');
+    }
+    await this.send(to, subject, text);
+  }
+
   private async send(to: string, subject: string, text: string): Promise<void> {
     if (!this.isConfigured()) {
       throw new Error('Correo no configurado en el servidor (MAIL_ENABLED / BREVO_API_KEY)');

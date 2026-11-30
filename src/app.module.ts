@@ -10,6 +10,7 @@ import { BarMissionsModule } from './modules/bar-missions/bar-missions.module';
 import { BarsModule } from './modules/bars/bars.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { ChatModule } from './modules/chat/chat.module';
+import { CommercialLeadsModule } from './modules/commercial-leads/commercial-leads.module';
 import { DrinksModule } from './modules/drinks/drinks.module';
 import { FeedModule } from './modules/feed/feed.module';
 import { FriendsModule } from './modules/friends/friends.module';
@@ -79,6 +80,7 @@ import { SocketsModule } from './sockets/sockets.module';
     LeaderboardModule,
     MagazineModule,
     PlaceVisitsModule,
+    CommercialLeadsModule,
     SocketsModule,
   ],
   providers: [
