@@ -24,6 +24,7 @@ import {
   STRONG_PROMO_CATEGORIES,
   UpdateBarStrongMagazineDto,
 } from './dto/bar-strong-magazine.dto';
+import { buildMagazineUserFeedWhere } from './magazine-feed.where';
 
 export type CreateMagazineEditorialInput = {
   section: MagazineSection;
@@ -68,11 +69,7 @@ export class MagazineService {
 
   async feed(section: MagazineSection, page = 1, limit = 30) {
     const skip = (page - 1) * limit;
-    const where: Prisma.MagazineEditorialWhereInput = {
-      section,
-      published: true,
-      deletedAt: null,
-    };
+    const where = buildMagazineUserFeedWhere(section, new Date());
     const [items, total] = await Promise.all([
       this.prisma.magazineEditorial.findMany({
         where,

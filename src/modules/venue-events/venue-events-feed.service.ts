@@ -33,7 +33,7 @@ export class VenueEventsFeedService {
       deletedAt: null,
       status: VenueEventStatus.ACTIVE,
       moderationStatus: VenueEventModerationStatus.VISIBLE,
-      endsAt: { gte: now },
+      endsAt: { gt: now },
       ...(barId ? { barId } : {}),
       bar: {
         deletedAt: null,
