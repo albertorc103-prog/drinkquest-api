@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
-import { ApiOperation } from '@nestjs/swagger';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
@@ -31,8 +31,14 @@ export class UsersController {
   @Post('me/delete')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Eliminar la cuenta propia (requiere contraseña; irreversible)' })
+  @Throttle({ default: { limit: 5, ttl: 600_000 } })
+  @ApiOperation({
+    summary: 'Eliminar la cuenta propia USER o BAR (requiere contraseña; irreversible)',
+    description:
+      'USER: hard delete personal. BAR: cierre comercial del establecimiento + hard delete del titular. ADMIN rechazado. Respuesta `{ deleted: true }` mantiene compatibilidad Android. `purgeStatus` indica outboxes pendientes (storage / suscripción).',
+  })
   deleteAccount(@CurrentUser() user: JwtPayload, @Body() body: DeleteAccountDto) {
+    // El userId sale exclusivamente del JWT (CurrentUser), nunca del body.
     return this.users.deleteOwnAccount(user.sub, body.password);
   }
 

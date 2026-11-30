@@ -1,5 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma, ReportStatus, Role, SubscriptionPlan, SubscriptionStatus } from '@prisma/client';
+import { ReportStatus, Role, SubscriptionPlan, SubscriptionStatus } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { UsersService } from '../users/users.service';
 import { mapAdminBarRow } from './mappers/admin-bar.mapper';
@@ -231,26 +231,6 @@ export class AdminService {
   }
 
   async softDeleteUser(userId: string) {
-    const now = new Date();
-    await this.prisma.$transaction(async (tx) => {
-      await this.users.wipeUserProgressData(tx, userId);
-      await tx.user.update({
-        where: { id: userId },
-        data: {
-          deletedAt: now,
-          isOnline: false,
-          totalXp: 0,
-          level: 1,
-          coins: 0,
-          loginStreakDays: 0,
-          lastLoginEpochDay: 0,
-          streakBonusTierClaimed: 0,
-          dailyChestClaimedDay: 0,
-          questProgress: Prisma.DbNull,
-          achievementProgress: Prisma.DbNull,
-        },
-      });
-    });
-    return { deleted: true as const };
+    return this.users.adminDeactivateUser(userId);
   }
 }

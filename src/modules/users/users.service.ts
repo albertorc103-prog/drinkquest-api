@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { ChatRoomType, ProfileVisibility, Prisma, User } from '@prisma/client';
+import { ProfileVisibility, Prisma, User } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import {
   AchievementProgressEntryDto,
@@ -7,7 +7,10 @@ import {
   SyncGamificationDto,
   UserGamificationDto,
 } from './dto/user-gamification.dto';
-import { AccountDeletionService } from './account-deletion.service';
+import {
+  AccountDeletionService,
+  type DeleteOwnAccountResult,
+} from './account-deletion.service';
 
 export const GAMIFICATION_SELECT = {
   coins: true,
@@ -298,68 +301,28 @@ export class UsersService {
     }
   }
 
-  /** El usuario elimina su propia cuenta (AccountDeletionService: hard delete + limpieza completa). */
-  async deleteOwnAccount(userId: string, password: string): Promise<{ deleted: true }> {
-    const result = await this.accountDeletion.deleteOwnAccountWithPassword(userId, password);
-    return { deleted: result.deleted };
+  /** Eliminación definitiva propia (USER o BAR). Ver AccountDeletionService. */
+  deleteOwnAccount(userId: string, password: string): Promise<DeleteOwnAccountResult> {
+    return this.accountDeletion.deleteOwnAccount(userId, password);
   }
 
-  /** Borra colección, historial, misiones/medallas, publicaciones y grafo social del usuario. */
+  assertEmailAvailableForRegistration(
+    existing: { id: string; deletedAt: Date | null } | null,
+  ): void {
+    this.accountDeletion.assertEmailAvailableForNewRegistration(existing);
+  }
+
+  /** Soft-delete administrativo (moderación). No hard-delete. */
+  adminDeactivateUser(userId: string): Promise<{ deleted: true }> {
+    return this.accountDeletion.adminDeactivateUser(userId);
+  }
+
+  /**
+   * Limpieza de progreso/social del usuario (sin hard-delete).
+   * Preferir AccountDeletionService para eliminación voluntaria.
+   */
   async wipeUserProgressData(tx: Prisma.TransactionClient, userId: string): Promise<void> {
-    await tx.placeVisit.deleteMany({ where: { userId } });
-    await tx.placeReview.deleteMany({ where: { userId } });
-    await tx.postLike.deleteMany({ where: { userId } });
-    await tx.postCommentLike.deleteMany({ where: { userId } });
-    await tx.feedPost.deleteMany({ where: { authorId: userId } });
-    await tx.postComment.deleteMany({ where: { authorId: userId } });
-    await tx.userDrinkUnlock.deleteMany({ where: { userId } });
-    await tx.drinkHistoryEntry.deleteMany({ where: { userId } });
-    await tx.userFavoriteDrink.deleteMany({ where: { userId } });
-    await tx.userMission.deleteMany({ where: { userId } });
-    await tx.userAchievement.deleteMany({ where: { userId } });
-    await tx.userBarMissionProgress.deleteMany({ where: { userId } });
-    await tx.userBarMedal.deleteMany({ where: { userId } });
-    await tx.userGlobalEventProgress.deleteMany({ where: { userId } });
-    await tx.userGlobalEventMedal.deleteMany({ where: { userId } });
-    await tx.notification.deleteMany({ where: { userId } });
-    await tx.userPromotionActivation.deleteMany({ where: { userId } });
-    // Limpieza de chat al eliminar cuenta:
-    // - DIRECT: borrar sala completa (también elimina mensajes del otro lado).
-    // - GROUP: borrar mensajes enviados por este usuario y su participación.
-    // - Reads: eliminar marcas de lectura del usuario.
-    const chatMemberships = await tx.chatParticipant.findMany({
-      where: { userId },
-      select: {
-        roomId: true,
-        room: { select: { type: true } },
-      },
-    });
-    const directRoomIds = chatMemberships
-      .filter((row) => row.room.type === ChatRoomType.DIRECT)
-      .map((row) => row.roomId);
-    if (directRoomIds.length > 0) {
-      await tx.chatRoom.deleteMany({
-        where: { id: { in: directRoomIds } },
-      });
-    }
-    await tx.messageRead.deleteMany({ where: { userId } });
-    await tx.messageReaction.deleteMany({ where: { userId } });
-    await tx.chatMessage.deleteMany({ where: { senderId: userId } });
-    await tx.chatParticipant.deleteMany({ where: { userId } });
-    await tx.chatRoom.updateMany({
-      where: { createdById: userId },
-      data: { createdById: null },
-    });
-    // Soft-delete no dispara onDelete Cascade: al reactivar el mismo userId no deben volver contactos.
-    await tx.friendship.deleteMany({
-      where: { OR: [{ userAId: userId }, { userBId: userId }] },
-    });
-    await tx.friendRequest.deleteMany({
-      where: { OR: [{ senderId: userId }, { receiverId: userId }] },
-    });
-    await tx.userBlock.deleteMany({
-      where: { OR: [{ initiatorId: userId }, { targetId: userId }] },
-    });
+    await this.accountDeletion.wipeUserOwnedData(tx, userId);
   }
 
   async updateProfile(

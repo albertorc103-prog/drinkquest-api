@@ -11,6 +11,7 @@ import {
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
+import { AccessRevocationService } from '../common/auth/access-revocation.service';
 import { RealtimeHub } from '../common/realtime/realtime-hub.service';
 import { RedisService } from '../common/redis/redis.service';
 import { ChatService } from '../modules/chat/chat.service';
@@ -31,10 +32,15 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     private readonly users: UsersService,
     private readonly redis: RedisService,
     private readonly realtime: RealtimeHub,
+    private readonly accessRevocation: AccessRevocationService,
   ) {}
 
   onModuleInit() {
     this.realtime.setServer(this.server);
+    this.accessRevocation.setDisconnectHandler(async (userId) => {
+      this.realtime.disconnectUser(userId);
+      await this.redis.client.del(`online:${userId}`);
+    });
   }
 
   async handleConnection(client: Socket) {
@@ -48,6 +54,10 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       });
       if (!payload?.sub || typeof payload.sv !== 'number') {
         client.disconnect();
+        return;
+      }
+      if (await this.accessRevocation.isRevoked(payload.sub)) {
+        client.disconnect(true);
         return;
       }
       // Misma regla que JwtStrategy: sv debe coincidir con DB.

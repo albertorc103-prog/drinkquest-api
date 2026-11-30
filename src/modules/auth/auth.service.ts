@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  ConflictException,
   Injectable,
   Logger,
   UnauthorizedException,
@@ -64,9 +63,8 @@ export class AuthService {
   async register(dto: RegisterDto): Promise<AuthSessionResponseDto> {
     const email = dto.email.trim().toLowerCase();
     const exists = await this.prisma.user.findUnique({ where: { email } });
-    if (exists && !exists.deletedAt) {
-      throw new ConflictException('El email ya está registrado');
-    }
+    // Soft-deleted (admin/histórico) no se reactiva; hard-deleted libera el email.
+    this.users.assertEmailAvailableForRegistration(exists);
 
     const role = resolvePublicRegisterRole(dto.role);
     const ageVerifiedAt = resolveAgeVerifiedAt(
@@ -81,54 +79,11 @@ export class AuthService {
     const passwordHash = await hashPassword(dto.password);
     const displayName = dto.displayName.trim();
 
-    // Cuenta soft-deleted: reactivar en lugar de bloquear el email para siempre.
-    if (exists?.deletedAt) {
-      const restored = await this.prisma.$transaction(async (tx) => {
-        const user = await tx.user.update({
-          where: { id: exists.id },
-          data: {
-            passwordHash,
-            displayName,
-            role,
-            ageVerifiedAt,
-            deletedAt: null,
-            emailVerified: false,
-            emailVerifiedAt: null,
-            totalXp: 0,
-            level: 1,
-            coins: 0,
-            loginStreakDays: 0,
-            lastLoginEpochDay: 0,
-            streakBonusTierClaimed: 0,
-            dailyChestClaimedDay: 0,
-            questProgress: Prisma.DbNull,
-            achievementProgress: Prisma.DbNull,
-          },
-        });
-        await this.users.wipeUserProgressData(tx, exists.id);
-        if (role === Role.BAR) {
-          const existingBar = await tx.bar.findFirst({
-            where: { ownerUserId: user.id },
-          });
-          if (!existingBar) {
-            await this.createBarForOwner(tx, user.id, dto.businessName!);
-          } else if (existingBar.deletedAt) {
-            await tx.bar.update({
-              where: { id: existingBar.id },
-              data: {
-                deletedAt: null,
-                businessName: dto.businessName!.trim(),
-              },
-            });
-          }
-        }
-        return user;
-      });
-      this.queueEmailVerification(restored.id, restored.email);
-      return this.issueTokensForUser(restored.id, restored.email, restored.role);
-    }
-
     const user = await this.prisma.$transaction(async (tx) => {
+      // Re-check dentro de la transacción ante carrera eliminación/registro.
+      const again = await tx.user.findUnique({ where: { email } });
+      this.users.assertEmailAvailableForRegistration(again);
+
       const created = await tx.user.create({
         data: {
           email,

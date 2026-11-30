@@ -280,19 +280,20 @@ export class ChatService {
     message: {
       id: string;
       roomId: string;
-      senderId: string;
+      senderId: string | null;
       body: string | null;
       imageUrl: string | null;
       audioUrl?: string | null;
       audioDurationMs?: number | null;
       createdAt: Date;
+      deletedAt?: Date | null;
       sender?: { id?: string; displayName?: string | null; avatarUrl?: string | null } | null;
       replyTo?: {
         id: string;
         body: string | null;
         imageUrl: string | null;
         audioUrl: string | null;
-        senderId: string;
+        senderId: string | null;
         deletedAt: Date | null;
         sender?: { displayName?: string | null } | null;
       } | null;
@@ -300,24 +301,32 @@ export class ChatService {
     },
     viewerId?: string,
   ) {
+    const deletedSender = !message.senderId || !message.sender;
+    const displayName = deletedSender
+      ? 'Usuario eliminado'
+      : message.sender?.displayName?.trim() || null;
     return {
       id: message.id,
       roomId: message.roomId,
       senderId: message.senderId,
-      body: message.body ?? '',
-      imageUrl: message.imageUrl,
-      audioUrl: message.audioUrl ?? null,
-      audioDurationMs: message.audioDurationMs ?? null,
+      body: deletedSender ? '' : (message.body ?? ''),
+      imageUrl: deletedSender ? null : message.imageUrl,
+      audioUrl: deletedSender ? null : (message.audioUrl ?? null),
+      audioDurationMs: deletedSender ? null : (message.audioDurationMs ?? null),
       createdAt: message.createdAt.toISOString(),
-      sender: message.sender
+      sender: deletedSender
         ? {
-            id: message.sender.id ?? message.senderId,
-            displayName: message.sender.displayName ?? null,
-            avatarUrl: message.sender.avatarUrl ?? null,
+            id: null,
+            displayName: 'Usuario eliminado',
+            avatarUrl: null,
           }
-        : null,
-      senderName: message.sender?.displayName?.trim() || null,
-      senderAvatarUrl: message.sender?.avatarUrl?.trim() || null,
+        : {
+            id: message.sender?.id ?? message.senderId,
+            displayName: message.sender?.displayName ?? null,
+            avatarUrl: message.sender?.avatarUrl ?? null,
+          },
+      senderName: displayName,
+      senderAvatarUrl: deletedSender ? null : message.sender?.avatarUrl?.trim() || null,
       replyTo: this.mapReplyPreview(message.replyTo),
       reactions: this.aggregateReactions(message.reactions ?? [], viewerId),
     };
@@ -329,12 +338,24 @@ export class ChatService {
       body: string | null;
       imageUrl: string | null;
       audioUrl: string | null;
-      senderId: string;
+      senderId: string | null;
       deletedAt: Date | null;
       sender?: { displayName?: string | null } | null;
     } | null,
   ) {
-    if (!replyTo || replyTo.deletedAt) return null;
+    if (!replyTo) return null;
+    // Soft-delete explícito del mensaje: ocultar preview.
+    if (replyTo.deletedAt && replyTo.senderId) return null;
+    if (!replyTo.senderId) {
+      return {
+        id: replyTo.id,
+        body: '',
+        imageUrl: null,
+        audioUrl: null,
+        senderId: null,
+        senderName: 'Usuario eliminado',
+      };
+    }
     return {
       id: replyTo.id,
       body: replyTo.body ?? '',

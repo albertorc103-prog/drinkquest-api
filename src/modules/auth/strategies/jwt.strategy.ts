@@ -2,6 +2,7 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
+import { AccessRevocationService } from '../../../common/auth/access-revocation.service';
 import { PrismaService } from '../../../database/prisma.service';
 import { enrichJwtAuthClaims } from '../permissions/auth-context.util';
 import { JwtPayload } from '../interfaces/jwt-payload.interface';
@@ -11,6 +12,7 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   constructor(
     config: ConfigService,
     private readonly prisma: PrismaService,
+    private readonly accessRevocation: AccessRevocationService,
   ) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
@@ -24,6 +26,10 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   async validate(payload: JwtPayload): Promise<JwtPayload> {
     if (!payload?.sub || typeof payload.sub !== 'string') {
       throw new UnauthorizedException('Token inválido');
+    }
+    // Denylist inmediata (cubre ventana residual del access JWT tras eliminación).
+    if (await this.accessRevocation.isRevoked(payload.sub)) {
+      throw new UnauthorizedException('Sesión revocada');
     }
     // Corte limpio FASE 5.1: tokens sin `sv` (pre-migración) no son válidos.
     if (typeof payload.sv !== 'number' || !Number.isInteger(payload.sv) || payload.sv < 0) {
