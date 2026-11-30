@@ -1797,3 +1797,63 @@ model UserNotificationPreferences {
 
   @@map("user_notification_preferences")
 }
+
+/// Pipeline comercial web → admin (sin alta automática BAR/suscripción).
+enum CommercialLeadStatus {
+  NEW
+  CONTACTED
+  IN_NEGOTIATION
+  CONVERTED
+  REJECTED
+}
+
+/// Plan de interés del formulario web (asesoria ≠ plan facturable).
+enum CommercialLeadPlanInterest {
+  EXPLORER
+  MIXOLOGIST
+  LEGEND
+  ADVISORY
+}
+
+enum CommercialLeadNotifyStatus {
+  PENDING
+  SENT
+  SKIPPED
+  FAILED
+}
+
+/// Solicitud comercial desde la web oficial (contacto / planes).
+model CommercialLead {
+  id                   String                      @id @default(uuid()) @db.Uuid
+  establishmentName    String                      @map("establishment_name")
+  contactName          String                      @map("contact_name")
+  email                String
+  phone                String
+  /// Ciudad y estado tal como envía el formulario web (`cityState`).
+  cityState            String                      @map("city_state")
+  planInterest         CommercialLeadPlanInterest  @map("plan_interest")
+  establishmentType    String?                     @map("establishment_type")
+  socialLinks          String?                     @map("social_links")
+  comments             String?
+  privacyAccepted      Boolean                     @map("privacy_accepted")
+  privacyPolicyVersion String                      @map("privacy_policy_version")
+  privacyAcceptedAt    DateTime                    @map("privacy_accepted_at")
+  status               CommercialLeadStatus        @default(NEW)
+  notifyStatus         CommercialLeadNotifyStatus  @default(PENDING) @map("notify_status")
+  notifyAttempts       Int                         @default(0) @map("notify_attempts")
+  notifyLastError      String?                     @map("notify_last_error")
+  notifiedAt           DateTime?                   @map("notified_at")
+  lastContactedAt      DateTime?                   @map("last_contacted_at")
+  /// Clave de idempotencia de cliente (header Idempotency-Key) o hash de contenido.
+  idempotencyKey       String                      @unique @map("idempotency_key")
+  /// Dedupe diario: sha256(email|establishment|UTC-date).
+  dedupeKey            String                      @unique @map("dedupe_key")
+  createdAt            DateTime                    @default(now()) @map("created_at")
+  updatedAt            DateTime                    @updatedAt @map("updated_at")
+
+  @@index([status, createdAt])
+  @@index([planInterest, createdAt])
+  @@index([email])
+  @@index([notifyStatus, createdAt])
+  @@map("commercial_leads")
+}
