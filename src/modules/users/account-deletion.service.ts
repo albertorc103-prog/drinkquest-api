@@ -1,295 +1,407 @@
 import {
+  ConflictException,
+  ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
-  ServiceUnavailableException,
   UnauthorizedException,
+  forwardRef,
 } from '@nestjs/common';
 import {
+  AccountDeletionStatus,
   BarReservationStatus,
-  ChatRoomType,
   Prisma,
   Role,
-  SubscriptionEventType,
-  SubscriptionStatus,
 } from '@prisma/client';
-import { createHash, randomBytes } from 'crypto';
-import { PrismaService } from '../../database/prisma.service';
-import { RedisService } from '../../common/redis/redis.service';
+import { createHash, randomUUID } from 'crypto';
+import { AccessRevocationService } from '../../common/auth/access-revocation.service';
 import { verifyPassword } from '../../common/utils/crypto.util';
-import { StorageService } from '../uploads/storage.service';
-import { StripeService } from '../payments/stripe.service';
-import { BarSubscriptionService } from '../subscriptions/bar-subscription.service';
+import { PrismaService } from '../../database/prisma.service';
+import { StorageDeletionService } from '../uploads/storage-deletion.service';
+import { extractOwnedObjectKey } from '../uploads/utils/storage-key.util';
+import { BarAccountDeletionService } from './bar-account-deletion.service';
 
-/**
- * Eliminación hard de cuenta (Fase 1).
- *
- * Fase 3.1 Proactive Discovery: el anti-spam / pool de candidatos vive en Room (Android).
- * No hay tablas Prisma de discovery ni coordenadas de usuario que borrar en servidor.
- * Al eliminar cuenta: LocalUserProgressCleaner limpia discovery_candidates + cooldowns + geofences.
- */
-export type AccountDeletionResult = {
+export type DeleteOwnAccountResult = {
+  /** Contrato Android existente: cuenta terminada y datos personales retirados de DB. */
   deleted: true;
-  mode: 'hard_delete';
-  role: Role;
-  barDeactivated: boolean;
-  stripeCanceled: boolean;
-  storageDeleted: number;
-  storageFailed: number;
+  /**
+   * Semántica ampliada (retrocompatible: clientes que solo leen `deleted` no rompen).
+   * - completed: DB + outboxes sin pendientes conocidos
+   * - storage_pending: DB hecha; outbox de archivos aún en cola
+   * - subscription_pending: DB hecha; cancelación en proveedor de pagos pendiente/bloqueada
+   * - pending: storage y suscripción pendientes
+   */
+  purgeStatus: 'completed' | 'storage_pending' | 'subscription_pending' | 'pending';
 };
 
-/**
- * Único punto de verdad para eliminación de cuenta (app Android y futura web).
- * Orden: externos que deben abortar (Stripe) → inventario media → TX Postgres → Redis → MinIO best-effort.
- */
+const ANON_GUEST_NAME = 'Usuario eliminado';
+const ACTIVE_RESERVATION_STATUSES: BarReservationStatus[] = [
+  BarReservationStatus.PENDING,
+  BarReservationStatus.CONFIRMED,
+];
+
 @Injectable()
 export class AccountDeletionService {
   private readonly logger = new Logger(AccountDeletionService.name);
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly redis: RedisService,
-    private readonly storage: StorageService,
-    private readonly stripe: StripeService,
-    private readonly subscriptions: BarSubscriptionService,
+    private readonly storageDeletion: StorageDeletionService,
+    private readonly accessRevocation: AccessRevocationService,
+    @Inject(forwardRef(() => BarAccountDeletionService))
+    private readonly barAccountDeletion: BarAccountDeletionService,
   ) {}
 
-  /** Flujo autenticado: verifica contraseña y ejecuta borrado. */
-  async deleteOwnAccountWithPassword(
-    userId: string,
-    password: string,
-  ): Promise<AccountDeletionResult> {
+  /**
+   * Dispatcher: USER → hard delete personal; BAR → cierre comercial + hard delete titular.
+   * ADMIN/SUPER_ADMIN rechazados. El userId sale del JWT (nunca del body).
+   */
+  async deleteOwnAccount(userId: string, password: string): Promise<DeleteOwnAccountResult> {
+    const plain = password?.trim() ?? '';
+    if (!plain) throw new UnauthorizedException('Contraseña incorrecta');
+
     const user = await this.prisma.user.findFirst({
       where: { id: userId, deletedAt: null },
-      select: { id: true, passwordHash: true, role: true, email: true },
+      select: { id: true, role: true },
     });
     if (!user) throw new NotFoundException('Usuario no encontrado');
 
+    if (user.role === Role.ADMIN || user.role === Role.SUPER_ADMIN) {
+      throw new ForbiddenException(
+        'Las cuentas administrativas no pueden eliminarse desde esta ruta.',
+      );
+    }
+    if (user.role === Role.BAR) {
+      return this.barAccountDeletion.deleteOwnBarAccount(userId, password);
+    }
+    if (user.role !== Role.USER) {
+      throw new ForbiddenException('Tipo de cuenta no admitido para eliminación.');
+    }
+    return this.deleteOwnUserAccount(userId, password);
+  }
+
+  async deleteOwnUserAccount(userId: string, password: string): Promise<DeleteOwnAccountResult> {
     const plain = password?.trim() ?? '';
-    if (!plain || !(await verifyPassword(plain, user.passwordHash))) {
-      throw new UnauthorizedException('Contraseña incorrecta');
-    }
+    if (!plain) throw new UnauthorizedException('Contraseña incorrecta');
 
-    return this.executeDeletion(userId, { role: user.role });
+    // Lock de aplicación por usuario (multi-instancia vía advisory lock PostgreSQL).
+    const lockKey = this.advisoryLockKey(userId);
+    let revokeArmed = false;
+
+    try {
+      const result = await this.prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockKey})`;
+
+          const user = await tx.user.findFirst({
+            where: { id: userId, deletedAt: null },
+            select: {
+              id: true,
+              passwordHash: true,
+              role: true,
+              avatarUrl: true,
+            },
+          });
+          if (!user) throw new NotFoundException('Usuario no encontrado');
+
+          if (user.role !== Role.USER) {
+            throw new ForbiddenException(
+              'El flujo USER de eliminación solo admite cuentas de usuario final.',
+            );
+          }
+
+          if (!(await verifyPassword(plain, user.passwordHash))) {
+            throw new UnauthorizedException('Contraseña incorrecta');
+          }
+
+          // Revocación inmediata (best-effort). Si la TX falla después, clearRevoked.
+          await this.accessRevocation.markRevoked(user.id);
+          revokeArmed = true;
+          await this.accessRevocation.forceDisconnect(user.id);
+
+          const storageKeys = await this.collectPersonalStorageKeys(tx, user.id, user.avatarUrl);
+          const now = new Date();
+
+          await this.unlinkReservations(tx, user.id, now);
+          await this.anonymizeChatForUser(tx, user.id, now, storageKeys);
+          await this.wipeUserOwnedData(tx, user.id);
+
+          // Tokens y dispositivos.
+          await tx.refreshToken.updateMany({
+            where: { userId: user.id, revokedAt: null },
+            data: { revokedAt: now },
+          });
+          await tx.refreshToken.deleteMany({ where: { userId: user.id } });
+          await tx.deviceToken.deleteMany({ where: { userId: user.id } });
+          await tx.passwordReset.deleteMany({ where: { userId: user.id } });
+          await tx.emailVerification.deleteMany({ where: { userId: user.id } });
+
+          // FKs históricas ya SetNull en schema; limpieza explícita defensiva.
+          await tx.report.updateMany({
+            where: { targetUserId: user.id },
+            data: { targetUserId: null },
+          });
+          await tx.qrSession.updateMany({
+            where: { scannedById: user.id },
+            data: { scannedById: null },
+          });
+
+          const enqueued = await this.storageDeletion.enqueueKeys(tx, [...storageKeys], user.id);
+          const purgeStatus: DeleteOwnAccountResult['purgeStatus'] =
+            enqueued > 0 ? 'storage_pending' : 'completed';
+
+          await tx.accountDeletionAudit.create({
+            data: {
+              id: randomUUID(),
+              formerUserId: user.id,
+              accountRole: Role.USER,
+              status:
+                purgeStatus === 'storage_pending'
+                  ? AccountDeletionStatus.STORAGE_PENDING
+                  : AccountDeletionStatus.COMPLETED,
+              completedAt: purgeStatus === 'completed' ? now : null,
+            },
+          });
+
+          // Hard delete: libera el email para un registro nuevo con otro userId.
+          await tx.user.delete({ where: { id: user.id } });
+
+          this.logger.log(
+            JSON.stringify({
+              event: 'user_account_hard_deleted',
+              formerUserId: user.id,
+              purgeStatus,
+              storageJobs: enqueued,
+            }),
+          );
+
+          return { deleted: true as const, purgeStatus };
+        },
+        { timeout: 60_000 },
+      );
+      // Commit OK: conservar denylist hasta TTL (access JWT residual).
+      return result;
+    } catch (err) {
+      if (revokeArmed) {
+        await this.accessRevocation.clearRevoked(userId);
+      }
+      throw err;
+    }
   }
 
   /**
-   * Entrada reutilizable (FASE WEB): tras verificar identidad por email/token,
-   * llamar a este método. No duplicar lógica de borrado.
+   * Soft-delete administrativo (moderación). No hard-delete.
+   * Impide reactivación automática en register.
    */
-  async executeDeletion(
-    userId: string,
-    hints?: { role?: Role },
-  ): Promise<AccountDeletionResult> {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        role: true,
-        avatarUrl: true,
-        deletedAt: true,
-        bar: { select: { id: true, deletedAt: true } },
-      },
-    });
-    if (!user || user.deletedAt) {
-      // Idempotencia: ya no existe o ya estaba soft-deleted legacy.
-      if (!user) {
-        return {
-          deleted: true,
-          mode: 'hard_delete',
-          role: hints?.role ?? Role.USER,
-          barDeactivated: false,
-          stripeCanceled: false,
-          storageDeleted: 0,
-          storageFailed: 0,
-        };
-      }
-    }
-
-    const role = user.role;
-    let stripeCanceled = false;
-    let barDeactivated = false;
-
-    // 1) Stripe ANTES de tocar Postgres: si falla con Stripe activo, abortar.
-    if (user.bar?.id) {
-      stripeCanceled = await this.cancelBarBillingOrThrow(user.bar.id);
-    }
-
-    // 2) Inventario de objetos de storage (antes de borrar filas).
-    const objectKeys = await this.collectOwnedObjectKeys(userId, user.avatarUrl);
-
-    // 3) Transacción PostgreSQL
+  async adminDeactivateUser(userId: string): Promise<{ deleted: true }> {
+    const now = new Date();
     await this.prisma.$transaction(async (tx) => {
-      await this.handleBarOwnership(tx, userId, user.bar?.id ?? null);
-      if (user.bar?.id) barDeactivated = true;
+      const user = await tx.user.findFirst({
+        where: { id: userId, deletedAt: null },
+        select: { id: true, role: true },
+      });
+      if (!user) throw new NotFoundException('Usuario no encontrado');
 
-      await this.handleReservations(tx, userId);
-      await this.handleReports(tx, userId);
-      await this.handleQrSessions(tx, userId);
-      await this.handlePromotionAnalytics(tx, userId);
+      await this.accessRevocation.markRevoked(user.id);
+      await this.accessRevocation.forceDisconnect(user.id);
 
-      await tx.placeVisit.deleteMany({ where: { userId } });
-      await tx.placeReview.deleteMany({ where: { userId } });
-
-      await this.wipeSocialAndGamification(tx, userId);
-      await this.wipeAuthArtifacts(tx, userId);
-
-      await tx.user.delete({ where: { id: userId } });
+      const storageKeys = new Set<string>();
+      await this.anonymizeChatForUser(tx, user.id, now, storageKeys);
+      await this.wipeUserOwnedData(tx, user.id);
+      await tx.refreshToken.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      await tx.deviceToken.deleteMany({ where: { userId: user.id } });
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          deletedAt: now,
+          isOnline: false,
+          avatarUrl: null,
+          bio: null,
+          totalXp: 0,
+          level: 1,
+          coins: 0,
+          loginStreakDays: 0,
+          lastLoginEpochDay: 0,
+          streakBonusTierClaimed: 0,
+          dailyChestClaimedDay: 0,
+          questProgress: Prisma.DbNull,
+          achievementProgress: Prisma.DbNull,
+        },
+      });
     });
+    return { deleted: true };
+  }
 
-    // 4) Redis presence
-    await this.clearRedisPresence(userId);
-
-    // 5) MinIO best-effort (no revierte DB)
-    const storage = await this.storage.deleteObjectsBestEffort(objectKeys);
-
-    this.logger.log(
-      JSON.stringify({
-        event: 'account_deleted',
-        userIdHash: createHash('sha256').update(userId).digest('hex').slice(0, 12),
-        role,
-        barDeactivated,
-        stripeCanceled,
-        storageDeleted: storage.deleted,
-        storageFailed: storage.failed,
-      }),
+  /** Usado por register: soft-deleted no se reactiva. */
+  assertEmailAvailableForNewRegistration(existing: {
+    id: string;
+    deletedAt: Date | null;
+  } | null): void {
+    if (!existing) return;
+    if (!existing.deletedAt) {
+      throw new ConflictException('El email ya está registrado');
+    }
+    // Soft-delete administrativo / histórico: no reactivar ni purgar masivamente.
+    throw new ConflictException(
+      'Este correo no está disponible. Si crees que es un error, contacta a soporte de DrinkQuest.',
     );
+  }
 
-    return {
-      deleted: true,
-      mode: 'hard_delete',
-      role,
-      barDeactivated,
-      stripeCanceled,
-      storageDeleted: storage.deleted,
-      storageFailed: storage.failed,
-    };
+  private advisoryLockKey(userId: string): number {
+    const hex = createHash('sha256').update(`account-delete:${userId}`).digest('hex').slice(0, 8);
+    // Entero signed 32-bit para pg_advisory_xact_lock(int).
+    return Number.parseInt(hex, 16) | 0;
+  }
+
+  private async collectPersonalStorageKeys(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    avatarUrl: string | null,
+  ): Promise<Set<string>> {
+    const keys = new Set<string>();
+    const avatarKey = extractOwnedObjectKey(avatarUrl);
+    if (avatarKey) keys.add(avatarKey);
+
+    const posts = await tx.feedPost.findMany({
+      where: { authorId: userId },
+      select: { imageUrl: true, imageKey: true },
+    });
+    for (const post of posts) {
+      const fromKey = extractOwnedObjectKey(post.imageKey);
+      const fromUrl = extractOwnedObjectKey(post.imageUrl);
+      if (fromKey) keys.add(fromKey);
+      if (fromUrl) keys.add(fromUrl);
+    }
+
+    const messages = await tx.chatMessage.findMany({
+      where: { senderId: userId },
+      select: { imageUrl: true, imageKey: true, audioUrl: true },
+    });
+    for (const msg of messages) {
+      for (const candidate of [msg.imageKey, msg.imageUrl, msg.audioUrl]) {
+        const key = extractOwnedObjectKey(candidate);
+        if (key) keys.add(key);
+      }
+    }
+
+    return keys;
   }
 
   /**
-   * Cancela suscripción Stripe si existe; marca CANCELED en DB.
-   * Si Stripe está configurado y la cancelación remota falla → lanza (no borrar cuenta).
+   * Reservas:
+   * - Futuras/activas (PENDING/CONFIRMED): cancelar + anonimizar + desvincular user.
+   * - Completadas/canceladas/declinadas: anonimizar + desvincular (conserva ops del bar).
+   * No elimina filas del establecimiento ni reservas de otros clientes.
    */
-  private async cancelBarBillingOrThrow(barId: string): Promise<boolean> {
-    const sub = await this.prisma.barSubscription.findUnique({ where: { barId } });
-    if (!sub) return false;
+  private async unlinkReservations(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    now: Date,
+  ): Promise<void> {
+    const reservations = await tx.barReservation.findMany({
+      where: { userId },
+      select: { id: true, status: true, reservedFor: true },
+    });
 
-    let remoteCanceled = false;
-    if (this.stripe.enabled() && sub.stripeSubscriptionId) {
-      try {
-        const client = this.stripe.requireClient();
-        await client.subscriptions.cancel(sub.stripeSubscriptionId);
-        remoteCanceled = true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'stripe_error';
-        this.logger.error(
-          JSON.stringify({
-            event: 'stripe_cancel_failed_on_account_delete',
-            barId,
-            message: msg,
-          }),
-        );
-        throw new ServiceUnavailableException(
-          'No se pudo cancelar la suscripción de pago. Inténtalo de nuevo o contacta soporte.',
-        );
+    for (const row of reservations) {
+      const isActiveLike =
+        ACTIVE_RESERVATION_STATUSES.includes(row.status) && row.reservedFor.getTime() >= now.getTime();
+
+      await tx.barReservation.update({
+        where: { id: row.id },
+        data: {
+          userId: null,
+          guestName: ANON_GUEST_NAME,
+          notes: null,
+          ...(isActiveLike
+            ? {
+                status: BarReservationStatus.CANCELLED,
+                resolvedAt: now,
+                barResponse: 'Cancelada automáticamente por eliminación de cuenta del comensal.',
+              }
+            : {}),
+        },
+      });
+    }
+  }
+
+  /** Expuesto para reutilizar en eliminación BAR (titular). */
+  async anonymizeChatForUserPublic(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    now: Date,
+    storageKeys: Set<string>,
+  ): Promise<void> {
+    return this.anonymizeChatForUser(tx, userId, now, storageKeys);
+  }
+
+  /**
+   * Chat: no borrar salas DIRECT.
+   * Anonimiza mensajes propios, retira participación, preserva mensajes de terceros.
+   */
+  private async anonymizeChatForUser(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    now: Date,
+    storageKeys: Set<string>,
+  ): Promise<void> {
+    const ownMessages = await tx.chatMessage.findMany({
+      where: { senderId: userId },
+      select: { id: true, imageKey: true, imageUrl: true, audioUrl: true },
+    });
+    for (const msg of ownMessages) {
+      for (const candidate of [msg.imageKey, msg.imageUrl, msg.audioUrl]) {
+        const key = extractOwnedObjectKey(candidate);
+        if (key) storageKeys.add(key);
       }
-    } else if (!this.stripe.enabled()) {
-      this.stripe.logDisabledOnce('account_deletion_local_cancel');
     }
 
-    await this.subscriptions.mutate(
-      barId,
-      {
-        status: SubscriptionStatus.CANCELED,
-        canceledAt: new Date(),
-        qrEnabled: false,
-        promoEnabled: false,
-      },
-      { actorSource: 'system', reason: 'account_deletion' },
-      { eventType: SubscriptionEventType.STATUS_CHANGED, statusChange: true },
-      sub,
-    );
-    return remoteCanceled || !this.stripe.enabled();
-  }
+    if (ownMessages.length > 0) {
+      // No marcar deletedAt: deben seguir visibles como placeholder "Usuario eliminado"
+      // para no romper el hilo de terceros (las queries filtran deletedAt: null).
+      await tx.chatMessage.updateMany({
+        where: { senderId: userId },
+        data: {
+          body: null,
+          imageUrl: null,
+          imageKey: null,
+          audioUrl: null,
+          audioDurationMs: null,
+          senderId: null,
+        },
+      });
+    }
 
-  private async handleBarOwnership(
-    tx: Prisma.TransactionClient,
-    userId: string,
-    barId: string | null,
-  ): Promise<void> {
-    if (!barId) return;
-    const now = new Date();
-    await tx.bar.update({
-      where: { id: barId },
-      data: {
-        ownerUserId: null,
-        isActive: false,
-        deletedAt: now,
-        phone: null,
-      },
+    await tx.messageReaction.deleteMany({ where: { userId } });
+    await tx.messageRead.deleteMany({ where: { userId } });
+    await tx.chatParticipant.deleteMany({ where: { userId } });
+    await tx.chatRoom.updateMany({
+      where: { createdById: userId },
+      data: { createdById: null },
     });
   }
 
-  private async handleReservations(tx: Prisma.TransactionClient, userId: string): Promise<void> {
-    const now = new Date();
-    await tx.barReservation.updateMany({
-      where: {
-        userId,
-        status: { in: [BarReservationStatus.PENDING, BarReservationStatus.CONFIRMED] },
-        reservedFor: { gte: now },
-      },
-      data: {
-        status: BarReservationStatus.CANCELLED,
-        resolvedAt: now,
-        guestName: 'Cliente',
-        notes: null,
-        userId: null,
-        barResponse: 'Cancelada automáticamente: cuenta eliminada.',
-      },
-    });
-    await tx.barReservation.updateMany({
-      where: { userId },
-      data: {
-        guestName: 'Cliente',
-        notes: null,
-        userId: null,
-      },
-    });
-  }
-
-  private async handleReports(tx: Prisma.TransactionClient, userId: string): Promise<void> {
-    await tx.report.updateMany({
-      where: { reporterId: userId },
-      data: { reporterId: null },
-    });
-    await tx.report.updateMany({
-      where: { targetUserId: userId },
-      data: { targetUserId: null },
-    });
-  }
-
-  private async handleQrSessions(tx: Prisma.TransactionClient, userId: string): Promise<void> {
-    await tx.qrSession.updateMany({
-      where: { scannedById: userId },
-      data: { scannedById: null },
-    });
-  }
-
-  private async handlePromotionAnalytics(
-    tx: Prisma.TransactionClient,
-    userId: string,
-  ): Promise<void> {
-    // Sin FK a User; solo desvincular identificador personal.
+  /** Progreso, social, feed propio, notificaciones — sin tocar salas ni reservas. */
+  async wipeUserOwnedData(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+    // Modelos introducidos en B2 (places / rewards / assets / prefs) — conservar al portar B1.
+    await tx.placeVisit.deleteMany({ where: { userId } });
+    await tx.placeReview.deleteMany({ where: { userId } });
+    await tx.gamificationReward.deleteMany({ where: { userId } });
+    await tx.uploadAsset.deleteMany({ where: { ownerUserId: userId } });
+    await tx.userNotificationPreferences.deleteMany({ where: { userId } });
     await tx.promotionAnalyticsEvent.updateMany({
       where: { userId },
       data: { userId: null },
     });
-  }
+    await tx.report.updateMany({
+      where: { reporterId: userId },
+      data: { reporterId: null },
+    });
 
-  private async wipeSocialAndGamification(
-    tx: Prisma.TransactionClient,
-    userId: string,
-  ): Promise<void> {
     await tx.postLike.deleteMany({ where: { userId } });
     await tx.postCommentLike.deleteMany({ where: { userId } });
     await tx.feedPost.deleteMany({ where: { authorId: userId } });
@@ -303,36 +415,8 @@ export class AccountDeletionService {
     await tx.userBarMedal.deleteMany({ where: { userId } });
     await tx.userGlobalEventProgress.deleteMany({ where: { userId } });
     await tx.userGlobalEventMedal.deleteMany({ where: { userId } });
-    await tx.gamificationReward.deleteMany({ where: { userId } });
-    await tx.uploadAsset.deleteMany({ where: { ownerUserId: userId } });
     await tx.notification.deleteMany({ where: { userId } });
     await tx.userPromotionActivation.deleteMany({ where: { userId } });
-
-    const chatMemberships = await tx.chatParticipant.findMany({
-      where: { userId },
-      select: {
-        roomId: true,
-        room: { select: { type: true } },
-      },
-    });
-    const directRoomIds = chatMemberships
-      .filter((row) => row.room.type === ChatRoomType.DIRECT)
-      .map((row) => row.roomId);
-    if (directRoomIds.length > 0) {
-      // DIRECT: eliminar sala completa (mensajes del otro participante en ese 1:1 también).
-      await tx.chatRoom.deleteMany({ where: { id: { in: directRoomIds } } });
-    }
-
-    await tx.messageRead.deleteMany({ where: { userId } });
-    await tx.messageReaction.deleteMany({ where: { userId } });
-    // GROUP: solo mensajes propios; el grupo continúa.
-    await tx.chatMessage.deleteMany({ where: { senderId: userId } });
-    await tx.chatParticipant.deleteMany({ where: { userId } });
-    await tx.chatRoom.updateMany({
-      where: { createdById: userId },
-      data: { createdById: null },
-    });
-
     await tx.friendship.deleteMany({
       where: { OR: [{ userAId: userId }, { userBId: userId }] },
     });
@@ -343,68 +427,4 @@ export class AccountDeletionService {
       where: { OR: [{ initiatorId: userId }, { targetId: userId }] },
     });
   }
-
-  private async wipeAuthArtifacts(tx: Prisma.TransactionClient, userId: string): Promise<void> {
-    const now = new Date();
-    await tx.refreshToken.updateMany({
-      where: { userId, revokedAt: null },
-      data: { revokedAt: now },
-    });
-    await tx.refreshToken.deleteMany({ where: { userId } });
-    await tx.emailVerification.deleteMany({ where: { userId } });
-    await tx.passwordReset.deleteMany({ where: { userId } });
-    await tx.deviceToken.deleteMany({ where: { userId } });
-    await tx.userNotificationPreferences.deleteMany({ where: { userId } });
-  }
-
-  private async collectOwnedObjectKeys(
-    userId: string,
-    avatarUrl: string | null,
-  ): Promise<string[]> {
-    const keys = new Set<string>();
-    const add = (urlOrKey: string | null | undefined) => {
-      const key = this.storage.tryExtractObjectKey(urlOrKey);
-      if (key) keys.add(key);
-    };
-    add(avatarUrl);
-
-    const posts = await this.prisma.feedPost.findMany({
-      where: { authorId: userId },
-      select: { imageKey: true, imageUrl: true },
-    });
-    for (const p of posts) {
-      if (p.imageKey) keys.add(p.imageKey);
-      else add(p.imageUrl);
-    }
-
-    const messages = await this.prisma.chatMessage.findMany({
-      where: { senderId: userId },
-      select: { imageKey: true, imageUrl: true, audioUrl: true },
-    });
-    for (const m of messages) {
-      if (m.imageKey) keys.add(m.imageKey);
-      else add(m.imageUrl);
-      add(m.audioUrl);
-    }
-
-    return [...keys];
-  }
-
-  private async clearRedisPresence(userId: string): Promise<void> {
-    try {
-      await this.redis.del(`online:${userId}`);
-    } catch (err) {
-      this.logger.warn(
-        JSON.stringify({
-          event: 'redis_presence_clear_failed',
-          message: err instanceof Error ? err.message : 'unknown',
-        }),
-      );
-    }
-  }
-}
-
-/** Placeholder FASE WEB: solicitud por email + token, luego executeDeletion. */
-export function buildAccountDeletionRequestToken(): string {
-  return randomBytes(32).toString('hex');
 }

@@ -1,0 +1,311 @@
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
+import { AccountDeletionStatus, Prisma, StorageDeletionJobStatus } from '@prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { StorageService } from './storage.service';
+import { isPersonalObjectKey } from './utils/storage-key.util';
+
+const POLL_INTERVAL_MS = 15_000;
+const MAX_ATTEMPTS = 8;
+const BATCH_SIZE = 25;
+/** Jobs PROCESSING huérfanos (crash mid-flight) se reencolan tras este margen. */
+const STALE_PROCESSING_MS = 5 * 60_000;
+
+@Injectable()
+export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(StorageDeletionService.name);
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+  ) {}
+
+  onModuleInit() {
+    this.timer = setInterval(() => {
+      void this.processPendingBatch();
+    }, POLL_INTERVAL_MS);
+    setTimeout(() => void this.processPendingBatch(), 3_000);
+  }
+
+  onModuleDestroy() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** Encola keys personales de forma idempotente (unique object_key+reason). */
+  async enqueueKeys(
+    tx: Prisma.TransactionClient,
+    keys: string[],
+    formerUserId: string,
+    reason = 'user_account_deletion',
+  ): Promise<number> {
+    const unique = [...new Set(keys.map((k) => k.trim()).filter((k) => isPersonalObjectKey(k)))];
+    let created = 0;
+    for (const objectKey of unique) {
+      try {
+        await tx.storageDeletionJob.create({
+          data: {
+            objectKey,
+            reason,
+            formerUserId,
+            status: StorageDeletionJobStatus.PENDING,
+            nextAttemptAt: new Date(),
+          },
+        });
+        created += 1;
+      } catch (err) {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return created;
+  }
+
+  async processPendingBatch(): Promise<{ processed: number; failed: number; abandoned: number }> {
+    if (this.running) return { processed: 0, failed: 0, abandoned: 0 };
+    this.running = true;
+    let processed = 0;
+    let failed = 0;
+    let abandoned = 0;
+    try {
+      await this.requeueStaleProcessing();
+      const claimed = await this.claimJobs(BATCH_SIZE);
+      for (const job of claimed) {
+        const outcome = await this.processClaimed(job.id, job.objectKey, job.formerUserId, job.attempts);
+        if (outcome === 'completed') processed += 1;
+        else if (outcome === 'abandoned') abandoned += 1;
+        else failed += 1;
+      }
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'storage_deletion_batch_failed',
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+    } finally {
+      this.running = false;
+    }
+    return { processed, failed, abandoned };
+  }
+
+  /** Evita doble procesamiento entre instancias: claim atómico PENDING/FAILED → PROCESSING. */
+  private async claimJobs(limit: number): Promise<
+    Array<{ id: string; objectKey: string; formerUserId: string | null; attempts: number }>
+  > {
+    const now = new Date();
+    const candidates = await this.prisma.storageDeletionJob.findMany({
+      where: {
+        status: { in: [StorageDeletionJobStatus.PENDING, StorageDeletionJobStatus.FAILED] },
+        attempts: { lt: MAX_ATTEMPTS },
+        nextAttemptAt: { lte: now },
+      },
+      orderBy: { createdAt: 'asc' },
+      take: limit * 3,
+      select: { id: true },
+    });
+
+    const claimed: Array<{
+      id: string;
+      objectKey: string;
+      formerUserId: string | null;
+      attempts: number;
+    }> = [];
+
+    for (const row of candidates) {
+      if (claimed.length >= limit) break;
+      const updated = await this.prisma.storageDeletionJob.updateMany({
+        where: {
+          id: row.id,
+          status: { in: [StorageDeletionJobStatus.PENDING, StorageDeletionJobStatus.FAILED] },
+          nextAttemptAt: { lte: now },
+        },
+        data: { status: StorageDeletionJobStatus.PROCESSING },
+      });
+      if (updated.count !== 1) continue;
+      const job = await this.prisma.storageDeletionJob.findUnique({
+        where: { id: row.id },
+        select: { id: true, objectKey: true, formerUserId: true, attempts: true },
+      });
+      if (job) claimed.push(job);
+    }
+    return claimed;
+  }
+
+  private async requeueStaleProcessing(): Promise<void> {
+    const staleBefore = new Date(Date.now() - STALE_PROCESSING_MS);
+    await this.prisma.storageDeletionJob.updateMany({
+      where: {
+        status: StorageDeletionJobStatus.PROCESSING,
+        updatedAt: { lt: staleBefore },
+      },
+      data: {
+        status: StorageDeletionJobStatus.FAILED,
+        lastError: 'stale_processing_requeued',
+        nextAttemptAt: new Date(),
+      },
+    });
+  }
+
+  private backoffMs(attempts: number): number {
+    // 15s, 30s, 60s, ... cap 15m
+    const base = 15_000 * Math.pow(2, Math.max(0, attempts));
+    return Math.min(base, 15 * 60_000);
+  }
+
+  private async processClaimed(
+    jobId: string,
+    objectKey: string,
+    formerUserId: string | null,
+    attemptsBefore: number,
+  ): Promise<'completed' | 'failed' | 'abandoned'> {
+    const nextAttempts = attemptsBefore + 1;
+    try {
+      await this.storage.deleteObject(objectKey);
+      await this.prisma.storageDeletionJob.update({
+        where: { id: jobId },
+        data: {
+          status: StorageDeletionJobStatus.COMPLETED,
+          completedAt: new Date(),
+          lastError: null,
+          attempts: nextAttempts,
+        },
+      });
+      if (formerUserId) {
+        await this.maybeCompleteAudit(formerUserId);
+      }
+      return 'completed';
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'unknown';
+      if (nextAttempts >= MAX_ATTEMPTS) {
+        await this.prisma.storageDeletionJob.update({
+          where: { id: jobId },
+          data: {
+            status: StorageDeletionJobStatus.ABANDONED,
+            lastError: message.slice(0, 500),
+            attempts: nextAttempts,
+          },
+        });
+        this.logger.error(
+          JSON.stringify({
+            event: 'storage_deletion_abandoned',
+            jobId,
+            objectKey,
+            attempts: nextAttempts,
+          }),
+        );
+        // Cierra auditoría aunque queden objetos no purgados (requiere alerta operativa).
+        if (formerUserId) {
+          await this.maybeCompleteAudit(formerUserId);
+        }
+        return 'abandoned';
+      }
+      await this.prisma.storageDeletionJob.update({
+        where: { id: jobId },
+        data: {
+          status: StorageDeletionJobStatus.FAILED,
+          lastError: message.slice(0, 500),
+          attempts: nextAttempts,
+          nextAttemptAt: new Date(Date.now() + this.backoffMs(nextAttempts)),
+        },
+      });
+      return 'failed';
+    }
+  }
+
+  private async maybeCompleteAudit(formerUserId: string): Promise<void> {
+    const pending = await this.prisma.storageDeletionJob.count({
+      where: {
+        formerUserId,
+        status: {
+          in: [
+            StorageDeletionJobStatus.PENDING,
+            StorageDeletionJobStatus.PROCESSING,
+            StorageDeletionJobStatus.FAILED,
+          ],
+        },
+      },
+    });
+    if (pending > 0) return;
+
+    // ABANDONED = purga incompleta; no fingir COMPLETED (ops debe reintentar).
+    const abandoned = await this.prisma.storageDeletionJob.count({
+      where: {
+        formerUserId,
+        status: StorageDeletionJobStatus.ABANDONED,
+      },
+    });
+    if (abandoned > 0) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'account_deletion_audit_held_storage_abandoned',
+          formerUserId,
+          abandoned,
+        }),
+      );
+      return;
+    }
+
+    // No marcar COMPLETED si queda outbox de suscripción (BAR).
+    const subPending = await this.prisma.subscriptionCancellationJob.count({
+      where: {
+        formerUserId,
+        status: {
+          in: ['PENDING', 'PROCESSING', 'FAILED', 'BLOCKED_AWAITING_POLICY', 'ABANDONED'],
+        },
+      },
+    });
+    if (subPending > 0) return;
+
+    await this.prisma.accountDeletionAudit.updateMany({
+      where: {
+        formerUserId,
+        status: {
+          in: [
+            AccountDeletionStatus.DB_COMPLETED,
+            AccountDeletionStatus.STORAGE_PENDING,
+            AccountDeletionStatus.SUBSCRIPTION_PENDING,
+          ],
+        },
+      },
+      data: {
+        status: AccountDeletionStatus.COMPLETED,
+        completedAt: new Date(),
+      },
+    });
+  }
+
+  /** Reintento admin controlado: ABANDONED/FAILED → PENDING. */
+  async requeueJob(jobId: string): Promise<{ id: string; status: StorageDeletionJobStatus }> {
+    const job = await this.prisma.storageDeletionJob.findUnique({ where: { id: jobId } });
+    if (!job) {
+      throw new NotFoundException('Trabajo de storage no encontrado');
+    }
+    if (
+      job.status !== StorageDeletionJobStatus.ABANDONED &&
+      job.status !== StorageDeletionJobStatus.FAILED
+    ) {
+      throw new BadRequestException('Solo se pueden reintentar trabajos FAILED o ABANDONED');
+    }
+    const updated = await this.prisma.storageDeletionJob.update({
+      where: { id: jobId },
+      data: {
+        status: StorageDeletionJobStatus.PENDING,
+        nextAttemptAt: new Date(),
+        lastError: null,
+        attempts: Math.min(job.attempts, 7),
+      },
+    });
+    return { id: updated.id, status: updated.status };
+  }
+}

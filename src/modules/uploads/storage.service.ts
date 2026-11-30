@@ -3,6 +3,7 @@ import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { buildPublicObjectUrl, resolvePublicObjectBase } from './utils/minio-url.util';
+import { isPersonalObjectKey } from './utils/storage-key.util';
 
 function buildS3Endpoint(useSsl: boolean, host: string, port: number): string {
   const protocol = useSsl ? 'https' : 'http';
@@ -142,6 +143,53 @@ export class StorageService {
       return key;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Elimina un objeto personal del bucket (outbox de eliminación de cuenta).
+   * Idempotente: NoSuchKey / NotFound se tratan como éxito.
+   * Rechaza keys fuera de carpetas personales (avatars/feed/chat).
+   */
+  async deleteObject(objectKey: string): Promise<{ deleted: true; missing?: boolean }> {
+    const key = objectKey.replace(/^\//, '').trim();
+    if (!key || !isPersonalObjectKey(key)) {
+      throw new ServiceUnavailableException('Clave de almacenamiento no permitida para borrado.');
+    }
+    if (this.storageMisconfiguredForClients) {
+      throw new ServiceUnavailableException(
+        'Almacenamiento de imágenes no configurado en el servidor.',
+      );
+    }
+    try {
+      await this.client.send(
+        new DeleteObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+        }),
+      );
+      return { deleted: true };
+    } catch (err) {
+      const name =
+        err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+      const httpStatus =
+        err && typeof err === 'object' && '$metadata' in err
+          ? (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+          : undefined;
+      if (name === 'NotFound' || name === 'NoSuchKey' || httpStatus === 404) {
+        return { deleted: true, missing: true };
+      }
+      this.logger.warn(
+        JSON.stringify({
+          event: 'storage_delete_failed',
+          key,
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+      throw new ServiceUnavailableException(
+        'No se pudo eliminar el archivo en el almacenamiento.',
+        { cause: err instanceof Error ? err : undefined },
+      );
     }
   }
 

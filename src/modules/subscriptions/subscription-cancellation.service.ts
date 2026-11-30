@@ -1,0 +1,353 @@
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
+import {
+  AccountDeletionStatus,
+  Prisma,
+  SubscriptionCancellationJobStatus,
+} from '@prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { SubscriptionProviderCancellationPort } from './subscription-provider-cancellation.port';
+
+const POLL_INTERVAL_MS = 20_000;
+const MAX_ATTEMPTS = 8;
+const BATCH_SIZE = 20;
+const STALE_PROCESSING_MS = 5 * 60_000;
+
+@Injectable()
+export class SubscriptionCancellationService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(SubscriptionCancellationService.name);
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly provider: SubscriptionProviderCancellationPort,
+  ) {}
+
+  onModuleInit() {
+    this.timer = setInterval(() => {
+      void this.processPendingBatch();
+    }, POLL_INTERVAL_MS);
+    setTimeout(() => void this.processPendingBatch(), 4_000);
+  }
+
+  onModuleDestroy() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /**
+   * Encola cancelación externa idempotente (unique barId).
+   * Sin stripeSubscriptionId → COMPLETED inmediato (solo local).
+   */
+  async enqueueForBar(
+    tx: Prisma.TransactionClient,
+    input: {
+      barId: string;
+      formerUserId: string;
+      stripeSubscriptionId: string | null;
+      stripeCustomerId: string | null;
+    },
+  ): Promise<'completed' | 'pending'> {
+    if (!input.stripeSubscriptionId) {
+      await tx.subscriptionCancellationJob.upsert({
+        where: { barId: input.barId },
+        create: {
+          barId: input.barId,
+          formerUserId: input.formerUserId,
+          stripeSubscriptionId: null,
+          stripeCustomerId: input.stripeCustomerId,
+          status: SubscriptionCancellationJobStatus.COMPLETED,
+          completedAt: new Date(),
+          attempts: 0,
+        },
+        update: {
+          status: SubscriptionCancellationJobStatus.COMPLETED,
+          completedAt: new Date(),
+          lastError: null,
+        },
+      });
+      return 'completed';
+    }
+
+    try {
+      await tx.subscriptionCancellationJob.create({
+        data: {
+          barId: input.barId,
+          formerUserId: input.formerUserId,
+          stripeSubscriptionId: input.stripeSubscriptionId,
+          stripeCustomerId: input.stripeCustomerId,
+          status: SubscriptionCancellationJobStatus.PENDING,
+          nextAttemptAt: new Date(),
+        },
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        return 'pending';
+      }
+      throw err;
+    }
+    return 'pending';
+  }
+
+  async processPendingBatch(): Promise<{ processed: number; blocked: number; failed: number }> {
+    if (this.running) return { processed: 0, blocked: 0, failed: 0 };
+    this.running = true;
+    let processed = 0;
+    let blocked = 0;
+    let failed = 0;
+    try {
+      await this.requeueStaleProcessing();
+      const claimed = await this.claimJobs(BATCH_SIZE);
+      for (const job of claimed) {
+        const outcome = await this.processClaimed(job);
+        if (outcome === 'completed') processed += 1;
+        else if (outcome === 'blocked') blocked += 1;
+        else failed += 1;
+      }
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'subscription_cancellation_batch_failed',
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+    } finally {
+      this.running = false;
+    }
+    return { processed, blocked, failed };
+  }
+
+  private async claimJobs(limit: number) {
+    const now = new Date();
+    const candidates = await this.prisma.subscriptionCancellationJob.findMany({
+      where: {
+        status: {
+          in: [
+            SubscriptionCancellationJobStatus.PENDING,
+            SubscriptionCancellationJobStatus.FAILED,
+          ],
+        },
+        attempts: { lt: MAX_ATTEMPTS },
+        nextAttemptAt: { lte: now },
+      },
+      orderBy: { createdAt: 'asc' },
+      take: limit * 3,
+      select: { id: true },
+    });
+
+    const claimed: Array<{
+      id: string;
+      barId: string;
+      formerUserId: string | null;
+      stripeSubscriptionId: string | null;
+      stripeCustomerId: string | null;
+      attempts: number;
+    }> = [];
+
+    for (const row of candidates) {
+      if (claimed.length >= limit) break;
+      const updated = await this.prisma.subscriptionCancellationJob.updateMany({
+        where: {
+          id: row.id,
+          status: {
+            in: [
+              SubscriptionCancellationJobStatus.PENDING,
+              SubscriptionCancellationJobStatus.FAILED,
+            ],
+          },
+          nextAttemptAt: { lte: now },
+        },
+        data: { status: SubscriptionCancellationJobStatus.PROCESSING },
+      });
+      if (updated.count !== 1) continue;
+      const job = await this.prisma.subscriptionCancellationJob.findUnique({
+        where: { id: row.id },
+        select: {
+          id: true,
+          barId: true,
+          formerUserId: true,
+          stripeSubscriptionId: true,
+          stripeCustomerId: true,
+          attempts: true,
+        },
+      });
+      if (job) claimed.push(job);
+    }
+    return claimed;
+  }
+
+  private async requeueStaleProcessing() {
+    const staleBefore = new Date(Date.now() - STALE_PROCESSING_MS);
+    await this.prisma.subscriptionCancellationJob.updateMany({
+      where: {
+        status: SubscriptionCancellationJobStatus.PROCESSING,
+        updatedAt: { lt: staleBefore },
+      },
+      data: {
+        status: SubscriptionCancellationJobStatus.FAILED,
+        lastError: 'stale_processing_requeued',
+        nextAttemptAt: new Date(),
+      },
+    });
+  }
+
+  private backoffMs(attempts: number): number {
+    return Math.min(15_000 * Math.pow(2, Math.max(0, attempts)), 15 * 60_000);
+  }
+
+  private async processClaimed(job: {
+    id: string;
+    barId: string;
+    formerUserId: string | null;
+    stripeSubscriptionId: string | null;
+    stripeCustomerId: string | null;
+    attempts: number;
+  }): Promise<'completed' | 'blocked' | 'failed'> {
+    const nextAttempts = job.attempts + 1;
+    try {
+      const result = await this.provider.requestCancel({
+        barId: job.barId,
+        stripeSubscriptionId: job.stripeSubscriptionId,
+        stripeCustomerId: job.stripeCustomerId,
+      });
+
+      if (result === 'noop_local_only' || result === 'canceled') {
+        await this.prisma.subscriptionCancellationJob.update({
+          where: { id: job.id },
+          data: {
+            status: SubscriptionCancellationJobStatus.COMPLETED,
+            completedAt: new Date(),
+            attempts: nextAttempts,
+            lastError: null,
+          },
+        });
+        if (job.formerUserId) await this.maybeCompleteAudit(job.formerUserId);
+        return 'completed';
+      }
+
+      // Política: no cancelar en Stripe en esta fase.
+      await this.prisma.subscriptionCancellationJob.update({
+        where: { id: job.id },
+        data: {
+          status: SubscriptionCancellationJobStatus.BLOCKED_AWAITING_POLICY,
+          attempts: nextAttempts,
+          lastError:
+            'Cancelación real en proveedor no autorizada (Fase 2.2). Requiere autorización comercial.',
+          completedAt: null,
+        },
+      });
+      this.logger.warn(
+        JSON.stringify({
+          event: 'subscription_cancel_blocked_awaiting_policy',
+          jobId: job.id,
+          barId: job.barId,
+          stripeSubscriptionId: job.stripeSubscriptionId,
+        }),
+      );
+      return 'blocked';
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'unknown';
+      if (nextAttempts >= MAX_ATTEMPTS) {
+        await this.prisma.subscriptionCancellationJob.update({
+          where: { id: job.id },
+          data: {
+            status: SubscriptionCancellationJobStatus.ABANDONED,
+            lastError: message.slice(0, 500),
+            attempts: nextAttempts,
+          },
+        });
+        return 'failed';
+      }
+      await this.prisma.subscriptionCancellationJob.update({
+        where: { id: job.id },
+        data: {
+          status: SubscriptionCancellationJobStatus.FAILED,
+          lastError: message.slice(0, 500),
+          attempts: nextAttempts,
+          nextAttemptAt: new Date(Date.now() + this.backoffMs(nextAttempts)),
+        },
+      });
+      return 'failed';
+    }
+  }
+
+  /**
+   * Reintento admin: BLOCKED_AWAITING_POLICY / ABANDONED / FAILED → PENDING.
+   * No ejecuta Stripe; solo reencola para que el puerto vuelva a evaluar política.
+   */
+  async requeueJob(
+    jobId: string,
+  ): Promise<{ id: string; status: SubscriptionCancellationJobStatus }> {
+    const job = await this.prisma.subscriptionCancellationJob.findUnique({ where: { id: jobId } });
+    if (!job) {
+      throw new NotFoundException('Trabajo de cancelación de suscripción no encontrado');
+    }
+    const retriable: SubscriptionCancellationJobStatus[] = [
+      SubscriptionCancellationJobStatus.BLOCKED_AWAITING_POLICY,
+      SubscriptionCancellationJobStatus.ABANDONED,
+      SubscriptionCancellationJobStatus.FAILED,
+    ];
+    if (!retriable.includes(job.status)) {
+      throw new BadRequestException(
+        'Solo se pueden reencolar trabajos FAILED, ABANDONED o BLOCKED_AWAITING_POLICY',
+      );
+    }
+    const updated = await this.prisma.subscriptionCancellationJob.update({
+      where: { id: jobId },
+      data: {
+        status: SubscriptionCancellationJobStatus.PENDING,
+        nextAttemptAt: new Date(),
+        lastError: null,
+        attempts: Math.min(job.attempts, 7),
+        completedAt: null,
+      },
+    });
+    return { id: updated.id, status: updated.status };
+  }
+
+  private async maybeCompleteAudit(formerUserId: string) {
+    const storagePending = await this.prisma.storageDeletionJob.count({
+      where: {
+        formerUserId,
+        status: { in: ['PENDING', 'PROCESSING', 'FAILED'] },
+      },
+    });
+    const subPending = await this.prisma.subscriptionCancellationJob.count({
+      where: {
+        formerUserId,
+        status: {
+          in: [
+            SubscriptionCancellationJobStatus.PENDING,
+            SubscriptionCancellationJobStatus.PROCESSING,
+            SubscriptionCancellationJobStatus.FAILED,
+            SubscriptionCancellationJobStatus.BLOCKED_AWAITING_POLICY,
+          ],
+        },
+      },
+    });
+    if (storagePending > 0 || subPending > 0) return;
+    await this.prisma.accountDeletionAudit.updateMany({
+      where: {
+        formerUserId,
+        status: {
+          in: [
+            AccountDeletionStatus.DB_COMPLETED,
+            AccountDeletionStatus.STORAGE_PENDING,
+            AccountDeletionStatus.SUBSCRIPTION_PENDING,
+          ],
+        },
+      },
+      data: {
+        status: AccountDeletionStatus.COMPLETED,
+        completedAt: new Date(),
+      },
+    });
+  }
+}
