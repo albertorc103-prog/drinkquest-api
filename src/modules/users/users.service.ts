@@ -306,6 +306,10 @@ export class UsersService {
     return this.accountDeletion.deleteOwnAccount(userId, password);
   }
 
+  requestBarDeletionAssistance(userId: string, password: string, note?: string) {
+    return this.accountDeletion.requestBarDeletionAssistance(userId, password, note);
+  }
+
   assertEmailAvailableForRegistration(
     existing: { id: string; deletedAt: Date | null } | null,
   ): void {

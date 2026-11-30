@@ -1705,6 +1705,39 @@ model AccountDeletionAudit {
   @@map("account_deletion_audits")
 }
 
+/// Solicitud asistida de cierre BAR cuando hay compromiso Stripe y no hay cancelación automática autorizada.
+enum BarDeletionAssistanceStatus {
+  OPEN
+  IN_REVIEW
+  RESOLVED
+  REJECTED
+}
+
+model BarDeletionAssistanceRequest {
+  id                   String                      @id @default(uuid()) @db.Uuid
+  userId               String                      @map("user_id") @db.Uuid
+  barId                String                      @map("bar_id") @db.Uuid
+  /// Email del titular al momento de la solicitud (contacto operativo).
+  contactEmail         String                      @map("contact_email")
+  businessName         String                      @map("business_name")
+  stripeSubscriptionId String?                     @map("stripe_subscription_id")
+  stripeCustomerId     String?                     @map("stripe_customer_id")
+  subscriptionStatus   String?                     @map("subscription_status")
+  note                 String?
+  status               BarDeletionAssistanceStatus @default(OPEN)
+  /// null = pendiente/omitido; fecha = correo operativo enviado (best-effort).
+  notifiedAt           DateTime?                   @map("notified_at")
+  notifyError          String?                     @map("notify_error")
+  createdAt            DateTime                    @default(now()) @map("created_at")
+  updatedAt            DateTime                    @updatedAt @map("updated_at")
+  resolvedAt           DateTime?                   @map("resolved_at")
+
+  @@index([userId, createdAt])
+  @@index([barId, status])
+  @@index([status, createdAt])
+  @@map("bar_deletion_assistance_requests")
+}
+
 /// Outbox de cancelación de suscripción hacia el proveedor de pagos.
 model SubscriptionCancellationJob {
   id                   String                            @id @default(uuid()) @db.Uuid

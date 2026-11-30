@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   ForbiddenException,
   NotFoundException,
   UnauthorizedException,
@@ -32,6 +33,12 @@ describe('BarAccountDeletionService', () => {
   };
   let subscriptionCancellation: { enqueueForBar: jest.Mock };
   let notifications: { create: jest.Mock };
+  let mail: {
+    isMailEnabled: jest.Mock;
+    isConfigured: jest.Mock;
+    sendOperationalEmail: jest.Mock;
+  };
+  let config: { get: jest.Mock };
   let userDeletion: {
     anonymizeChatForUserPublic: jest.Mock;
     wipeUserOwnedData: jest.Mock;
@@ -43,11 +50,22 @@ describe('BarAccountDeletionService', () => {
     passwordHash,
     role: Role.BAR,
     avatarUrl: 'https://cdn.example.com/avatars/bo.jpg',
+    email: 'bar@example.com',
+  };
+
+  const localOnlySub = {
+    id: 'sub-1',
+    status: SubscriptionStatus.TRIAL,
+    canceledAt: null,
+    stripeSubscriptionId: null as string | null,
+    stripeCustomerId: null as string | null,
   };
 
   beforeEach(() => {
     verifyPassword.mockReset();
     verifyPassword.mockResolvedValue(true);
+    delete process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED;
+    delete process.env.STRIPE_CANCEL_IMPLEMENTED;
 
     tx = {
       $executeRaw: jest.fn().mockResolvedValue(undefined),
@@ -61,6 +79,7 @@ describe('BarAccountDeletionService', () => {
           deletedAt: null,
           isActive: true,
           phone: '555',
+          businessName: 'Bar Test',
         }),
         update: jest.fn(),
       },
@@ -78,13 +97,7 @@ describe('BarAccountDeletionService', () => {
         update: jest.fn(),
       },
       barSubscription: {
-        findUnique: jest.fn().mockResolvedValue({
-          id: 'sub-1',
-          status: SubscriptionStatus.ACTIVE,
-          canceledAt: null,
-          stripeSubscriptionId: 'sub_stripe',
-          stripeCustomerId: 'cus_1',
-        }),
+        findUnique: jest.fn().mockResolvedValue({ ...localOnlySub }),
         update: jest.fn(),
       },
       barSubscriptionEvent: { create: jest.fn() },
@@ -98,6 +111,25 @@ describe('BarAccountDeletionService', () => {
 
     prisma = {
       $transaction: jest.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)),
+      user: { findFirst: jest.fn().mockResolvedValue(barOwner) },
+      bar: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'bar-1',
+          businessName: 'Bar Test',
+        }),
+      },
+      barSubscription: {
+        findUnique: jest.fn().mockResolvedValue({
+          ...localOnlySub,
+          stripeSubscriptionId: 'sub_stripe',
+          stripeCustomerId: 'cus_1',
+          status: SubscriptionStatus.ACTIVE,
+        }),
+      },
+      barDeletionAssistanceRequest: {
+        create: jest.fn().mockImplementation(async ({ data }: any) => data),
+        update: jest.fn(),
+      },
     };
 
     storageDeletion = { enqueueKeys: jest.fn().mockResolvedValue(1) };
@@ -107,9 +139,15 @@ describe('BarAccountDeletionService', () => {
       clearRevoked: jest.fn(),
     };
     subscriptionCancellation = {
-      enqueueForBar: jest.fn().mockResolvedValue('pending'),
+      enqueueForBar: jest.fn().mockResolvedValue('completed'),
     };
     notifications = { create: jest.fn().mockResolvedValue({}) };
+    mail = {
+      isMailEnabled: jest.fn(() => false),
+      isConfigured: jest.fn(() => false),
+      sendOperationalEmail: jest.fn(),
+    };
+    config = { get: jest.fn(() => undefined) };
     userDeletion = {
       anonymizeChatForUserPublic: jest.fn(),
       wipeUserOwnedData: jest.fn(),
@@ -121,20 +159,44 @@ describe('BarAccountDeletionService', () => {
       accessRevocation as any,
       subscriptionCancellation as any,
       notifications as any,
+      mail as any,
+      config as any,
       userDeletion as any,
     );
   });
 
-  it('1. elimina BAR con contraseña correcta', async () => {
+  it('1. elimina BAR con contraseña correcta (sin Stripe)', async () => {
     const result = await service.deleteOwnBarAccount('bar-owner-1', 'Secret123!');
     expect(result.deleted).toBe(true);
-    expect(result.purgeStatus).toBe('pending');
+    expect(result.purgeStatus).toBe('storage_pending');
     expect(tx.user.delete).toHaveBeenCalledWith({ where: { id: 'bar-owner-1' } });
     expect(tx.bar.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ ownerUserId: null, isActive: false }),
       }),
     );
+  });
+
+  it('1b. bloquea hard-delete BAR con Stripe vinculado (409)', async () => {
+    tx.barSubscription.findUnique.mockResolvedValue({
+      id: 'sub-1',
+      status: SubscriptionStatus.ACTIVE,
+      stripeSubscriptionId: 'sub_stripe',
+      stripeCustomerId: 'cus_1',
+    });
+    await expect(service.deleteOwnBarAccount('bar-owner-1', 'Secret123!')).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(tx.user.delete).not.toHaveBeenCalled();
+    expect(accessRevocation.markRevoked).not.toHaveBeenCalled();
+  });
+
+  it('1c. solicitud asistida no elimina la cuenta', async () => {
+    const res = await service.requestAssistedDeletion('bar-owner-1', 'Secret123!', 'ayuda');
+    expect(res.requested).toBe(true);
+    expect(res.requestId).toBeTruthy();
+    expect(prisma.barDeletionAssistanceRequest.create).toHaveBeenCalled();
+    expect(tx.user.delete).not.toHaveBeenCalled();
   });
 
   it('2. rechaza contraseña incorrecta', async () => {
@@ -165,7 +227,7 @@ describe('BarAccountDeletionService', () => {
     );
   });
 
-  it('6. cancela suscripción local y encola proveedor (mock)', async () => {
+  it('6. cancela suscripción local y encola proveedor (mock) sin Stripe id', async () => {
     await service.deleteOwnBarAccount('bar-owner-1', 'Secret123!');
     expect(tx.barSubscription.update).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -180,13 +242,6 @@ describe('BarAccountDeletionService', () => {
   });
 
   it('7. sin Stripe id → purge sin subscription_pending si no hay storage', async () => {
-    tx.barSubscription.findUnique.mockResolvedValue({
-      id: 'sub-1',
-      status: SubscriptionStatus.TRIAL,
-      canceledAt: null,
-      stripeSubscriptionId: null,
-      stripeCustomerId: null,
-    });
     subscriptionCancellation.enqueueForBar.mockResolvedValue('completed');
     storageDeletion.enqueueKeys.mockResolvedValue(0);
     const result = await service.deleteOwnBarAccount('bar-owner-1', 'Secret123!');
@@ -263,16 +318,31 @@ describe('BarAccountDeletionService', () => {
     );
   });
 
-  it('auditoría marca SUBSCRIPTION_PENDING', async () => {
+  it('auditoría marca STORAGE_PENDING cuando solo hay outbox de archivos', async () => {
     await service.deleteOwnBarAccount('bar-owner-1', 'Secret123!');
     expect(tx.accountDeletionAudit.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           accountRole: Role.BAR,
           formerBarId: 'bar-1',
-          status: AccountDeletionStatus.SUBSCRIPTION_PENDING,
+          status: AccountDeletionStatus.STORAGE_PENDING,
         }),
       }),
     );
+  });
+
+  it('override BAR_HARD_DELETE_ALLOW_STRIPE_LINKED permite delete con Stripe', async () => {
+    process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED = '1';
+    tx.barSubscription.findUnique.mockResolvedValue({
+      id: 'sub-1',
+      status: SubscriptionStatus.ACTIVE,
+      canceledAt: null,
+      stripeSubscriptionId: 'sub_stripe',
+      stripeCustomerId: 'cus_1',
+    });
+    subscriptionCancellation.enqueueForBar.mockResolvedValue('pending');
+    const result = await service.deleteOwnBarAccount('bar-owner-1', 'Secret123!');
+    expect(result.deleted).toBe(true);
+    expect(result.purgeStatus).toBe('pending');
   });
 });

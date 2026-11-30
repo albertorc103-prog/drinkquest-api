@@ -4,6 +4,7 @@ import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { BarDeletionAssistanceDto } from './dto/bar-deletion-assistance.dto';
 import { SyncGamificationDto } from './dto/user-gamification.dto';
 import { DeleteAccountDto } from './dto/delete-account.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
@@ -35,11 +36,27 @@ export class UsersController {
   @ApiOperation({
     summary: 'Eliminar la cuenta propia USER o BAR (requiere contraseña; irreversible)',
     description:
-      'USER: hard delete personal. BAR: cierre comercial del establecimiento + hard delete del titular. ADMIN rechazado. Respuesta `{ deleted: true }` mantiene compatibilidad Android. `purgeStatus` indica outboxes pendientes (storage / suscripción).',
+      'USER: hard delete personal. BAR: cierre comercial + hard delete del titular solo si no hay suscripción Stripe pendiente de política. Si hay Stripe vinculado sin cancelación operativa → 409 BAR_DELETION_REQUIRES_ASSISTANCE. ADMIN rechazado. `{ deleted: true, purgeStatus }` compatible con Android.',
   })
   deleteAccount(@CurrentUser() user: JwtPayload, @Body() body: DeleteAccountDto) {
     // El userId sale exclusivamente del JWT (CurrentUser), nunca del body.
     return this.users.deleteOwnAccount(user.sub, body.password);
+  }
+
+  @Post('me/bar-deletion-assistance-request')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @Throttle({ default: { limit: 5, ttl: 600_000 } })
+  @ApiOperation({
+    summary: 'Solicitar cierre asistido de cuenta BAR (no elimina)',
+    description:
+      'Registra una solicitud para revisión operativa cuando el hard-delete automático está bloqueado por compromiso Stripe. No cancela Stripe ni borra la cuenta.',
+  })
+  requestBarDeletionAssistance(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: BarDeletionAssistanceDto,
+  ) {
+    return this.users.requestBarDeletionAssistance(user.sub, body.password, body.note);
   }
 
   @Post('me/daily-login')

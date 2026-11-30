@@ -53,9 +53,15 @@ export class AccountDeletionService {
     private readonly barAccountDeletion: BarAccountDeletionService,
   ) {}
 
+  /** Proxy a solicitud asistida BAR (no elimina). */
+  requestBarDeletionAssistance(userId: string, password: string, note?: string) {
+    return this.barAccountDeletion.requestAssistedDeletion(userId, password, note);
+  }
+
   /**
    * Dispatcher: USER → hard delete personal; BAR → cierre comercial + hard delete titular.
    * ADMIN/SUPER_ADMIN rechazados. El userId sale del JWT (nunca del body).
+   * BAR con Stripe vinculado y sin cancelación operativa → 409 (ver BarAccountDeletionService).
    */
   async deleteOwnAccount(userId: string, password: string): Promise<DeleteOwnAccountResult> {
     const plain = password?.trim() ?? '';

@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -7,8 +8,10 @@ import {
   UnauthorizedException,
   forwardRef,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import {
   AccountDeletionStatus,
+  BarDeletionAssistanceStatus,
   BarMissionSeasonStatus,
   BarReservationStatus,
   NotificationType,
@@ -26,11 +29,20 @@ import { createHash, randomUUID } from 'crypto';
 import { AccessRevocationService } from '../../common/auth/access-revocation.service';
 import { verifyPassword } from '../../common/utils/crypto.util';
 import { PrismaService } from '../../database/prisma.service';
+import { DEFAULT_COMMERCIAL_NOTIFY_TO } from '../commercial-leads/commercial-lead.constants';
+import { MailService } from '../notifications/mail.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SubscriptionCancellationService } from '../subscriptions/subscription-cancellation.service';
 import { StorageDeletionService } from '../uploads/storage-deletion.service';
 import { extractOwnedObjectKey } from '../uploads/utils/storage-key.util';
 import { AccountDeletionService, DeleteOwnAccountResult } from './account-deletion.service';
+
+export type BarDeletionAssistanceResult = {
+  requested: true;
+  requestId: string;
+  /** Mensaje seguro para UI (sin secretos). */
+  message: string;
+};
 
 const ANON_GUEST_NAME = 'Usuario eliminado';
 const ACTIVE_RESERVATION_STATUSES: BarReservationStatus[] = [
@@ -52,9 +64,78 @@ export class BarAccountDeletionService {
     private readonly accessRevocation: AccessRevocationService,
     private readonly subscriptionCancellation: SubscriptionCancellationService,
     private readonly notifications: NotificationsService,
+    private readonly mail: MailService,
+    private readonly config: ConfigService,
     @Inject(forwardRef(() => AccountDeletionService))
     private readonly userDeletion: AccountDeletionService,
   ) {}
+
+  /**
+   * Solicitud asistida de cierre BAR (no elimina la cuenta).
+   * Usar cuando el hard-delete automático está bloqueado por compromiso Stripe.
+   */
+  async requestAssistedDeletion(
+    userId: string,
+    password: string,
+    note?: string,
+  ): Promise<BarDeletionAssistanceResult> {
+    const plain = password?.trim() ?? '';
+    if (!plain) throw new UnauthorizedException('Contraseña incorrecta');
+
+    const user = await this.prisma.user.findFirst({
+      where: { id: userId, deletedAt: null },
+      select: { id: true, passwordHash: true, role: true, email: true },
+    });
+    if (!user) throw new NotFoundException('Usuario no encontrado');
+    if (user.role !== Role.BAR) {
+      throw new ForbiddenException('Solo cuentas BAR pueden solicitar cierre asistido.');
+    }
+    if (!(await verifyPassword(plain, user.passwordHash))) {
+      throw new UnauthorizedException('Contraseña incorrecta');
+    }
+
+    const bar = await this.prisma.bar.findFirst({
+      where: { ownerUserId: user.id },
+      select: { id: true, businessName: true },
+    });
+    if (!bar) throw new NotFoundException('Establecimiento asociado no encontrado');
+
+    const sub = await this.prisma.barSubscription.findUnique({ where: { barId: bar.id } });
+    const requestId = randomUUID();
+    const trimmedNote = note?.trim()?.slice(0, 1000) || null;
+
+    await this.prisma.barDeletionAssistanceRequest.create({
+      data: {
+        id: requestId,
+        userId: user.id,
+        barId: bar.id,
+        contactEmail: user.email,
+        businessName: bar.businessName,
+        stripeSubscriptionId: sub?.stripeSubscriptionId ?? null,
+        stripeCustomerId: sub?.stripeCustomerId ?? null,
+        subscriptionStatus: sub?.status ?? null,
+        note: trimmedNote,
+        status: BarDeletionAssistanceStatus.OPEN,
+      },
+    });
+
+    await this.tryNotifyAssistanceRequest({
+      requestId,
+      businessName: bar.businessName,
+      contactEmail: user.email,
+      barId: bar.id,
+      stripeSubscriptionId: sub?.stripeSubscriptionId ?? null,
+      subscriptionStatus: sub?.status ?? null,
+      note: trimmedNote,
+    });
+
+    return {
+      requested: true,
+      requestId,
+      message:
+        'Solicitud de cierre asistido registrada. DrinkQuest revisará la suscripción antes de proceder.',
+    };
+  }
 
   async deleteOwnBarAccount(userId: string, password: string): Promise<DeleteOwnAccountResult> {
     const plain = password?.trim() ?? '';
@@ -105,6 +186,10 @@ export class BarAccountDeletionService {
           if (!bar) {
             throw new NotFoundException('Establecimiento asociado no encontrado');
           }
+
+          // Bloqueo de seguridad: no hard-delete automático con Stripe vinculado
+          // mientras la cancelación en proveedor no esté autorizada y operativa.
+          await this.assertHardDeleteAllowedForBilling(tx, bar.id);
 
           // Un solo ownerUserId en el esquema: no hay co-titulares que transferir.
           await this.accessRevocation.markRevoked(user.id);
@@ -235,6 +320,105 @@ export class BarAccountDeletionService {
   private advisoryLockKey(userId: string): number {
     const hex = createHash('sha256').update(`account-delete:${userId}`).digest('hex').slice(0, 8);
     return Number.parseInt(hex, 16) | 0;
+  }
+
+  /**
+   * Impide hard-delete BAR vía web/Android/API directa si hay suscripción Stripe
+   * y la cancelación automática no está operativa. Override de emergencia:
+   * BAR_HARD_DELETE_ALLOW_STRIPE_LINKED=1 (solo ops tras cancelar en Stripe manualmente).
+   */
+  private async assertHardDeleteAllowedForBilling(
+    tx: Prisma.TransactionClient,
+    barId: string,
+  ): Promise<void> {
+    const sub = await tx.barSubscription.findUnique({
+      where: { barId },
+      select: { stripeSubscriptionId: true, status: true },
+    });
+    if (!sub?.stripeSubscriptionId?.trim()) return;
+
+    if (this.isStripeLinkedHardDeleteAllowed()) return;
+
+    throw new ConflictException({
+      statusCode: 409,
+      error: 'BAR_DELETION_REQUIRES_ASSISTANCE',
+      message:
+        'No se puede eliminar automáticamente esta cuenta BAR: existe una suscripción vinculada a Stripe y la cancelación en el proveedor aún no está autorizada. Usa POST /users/me/bar-deletion-assistance-request para solicitar cierre asistido.',
+    });
+  }
+
+  private isStripeLinkedHardDeleteAllowed(): boolean {
+    if (process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED === '1') return true;
+    // La cancelación saliente real aún no está implementada; el flag solo no basta.
+    const cancelEnabled =
+      this.config.get<string>('STRIPE_CANCEL_ENABLED') === 'true' ||
+      this.config.get<boolean>('payments.stripeCancelEnabled') === true;
+    const cancelImplemented =
+      this.config.get<string>('STRIPE_CANCEL_IMPLEMENTED') === 'true' ||
+      process.env.STRIPE_CANCEL_IMPLEMENTED === 'true';
+    return cancelEnabled && cancelImplemented;
+  }
+
+  private async tryNotifyAssistanceRequest(input: {
+    requestId: string;
+    businessName: string;
+    contactEmail: string;
+    barId: string;
+    stripeSubscriptionId: string | null;
+    subscriptionStatus: string | null;
+    note: string | null;
+  }): Promise<void> {
+    const to =
+      this.config.get<string>('commercialLeads.notifyTo') ||
+      process.env.COMMERCIAL_LEADS_NOTIFY_TO?.trim() ||
+      process.env.BAR_DELETION_ASSIST_NOTIFY_TO?.trim() ||
+      DEFAULT_COMMERCIAL_NOTIFY_TO;
+
+    if (!this.mail.isMailEnabled() || !this.mail.isConfigured()) {
+      await this.prisma.barDeletionAssistanceRequest.update({
+        where: { id: input.requestId },
+        data: { notifyError: 'mail_disabled_or_unconfigured' },
+      });
+      return;
+    }
+
+    const subject = `[DrinkQuest] Solicitud asistida de cierre BAR — ${input.businessName}`;
+    const text = [
+      'Solicitud de cierre asistido (hard-delete automático bloqueado por Stripe).',
+      '',
+      `Request ID: ${input.requestId}`,
+      `Bar ID: ${input.barId}`,
+      `Negocio: ${input.businessName}`,
+      `Contacto: ${input.contactEmail}`,
+      `Stripe subscription: ${input.stripeSubscriptionId ?? 'n/a'}`,
+      `Estado local: ${input.subscriptionStatus ?? 'n/a'}`,
+      input.note ? `Nota: ${input.note}` : null,
+      '',
+      'No se eliminó la cuenta. Revisar cancelación en Stripe antes de autorizar el cierre.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      await this.mail.sendOperationalEmail(to, subject, text);
+      await this.prisma.barDeletionAssistanceRequest.update({
+        where: { id: input.requestId },
+        data: { notifiedAt: new Date(), notifyError: null },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'unknown';
+      await this.prisma.barDeletionAssistanceRequest.update({
+        where: { id: input.requestId },
+        data: { notifyError: message.slice(0, 500) },
+      });
+      this.logger.warn(
+        JSON.stringify({
+          event: 'bar_deletion_assistance_notify_failed',
+          requestIdHash: createHash('sha256').update(input.requestId).digest('hex').slice(0, 12),
+          error: message.slice(0, 200),
+        }),
+      );
+    }
   }
 
   private async closeCommercialSurface(
