@@ -64,6 +64,36 @@ enum ReportTargetType {
   REVIEW
 }
 
+/// Cola persistente de borrado de objetos en storage (outbox).
+enum StorageDeletionJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  /// Agotó reintentos; requiere revisión operativa (no se reintenta automáticamente).
+  ABANDONED
+}
+
+/// Estado técnico no-PII de una eliminación voluntaria de cuenta (USER o BAR).
+enum AccountDeletionStatus {
+  DB_COMPLETED
+  STORAGE_PENDING
+  /// Outbox de cancelación en proveedor de pagos pendiente o bloqueado por política.
+  SUBSCRIPTION_PENDING
+  COMPLETED
+}
+
+/// Cola persistente de cancelación de suscripción en proveedor externo (Stripe).
+enum SubscriptionCancellationJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  ABANDONED
+  /// Cancelación real en proveedor no autorizada en este entorno (Fase 2.2).
+  BLOCKED_AWAITING_POLICY
+}
+
 enum NotificationType {
   FRIEND_REQUEST
   FRIEND_ACCEPTED
@@ -1482,7 +1512,8 @@ model ChatParticipant {
 model ChatMessage {
   id              String    @id @default(uuid()) @db.Uuid
   roomId          String    @map("room_id") @db.Uuid
-  senderId        String    @map("sender_id") @db.Uuid
+  /// Nullable tras eliminación de cuenta (mensaje anonimizado; historial de terceros intacto).
+  senderId        String?   @map("sender_id") @db.Uuid
   body            String?
   imageUrl        String?   @map("image_url")
   imageKey        String?   @map("image_key")
@@ -1494,7 +1525,7 @@ model ChatMessage {
   deletedAt       DateTime? @map("deleted_at")
 
   room      ChatRoom          @relation(fields: [roomId], references: [id], onDelete: Cascade)
-  sender    User              @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  sender    User?             @relation(fields: [senderId], references: [id], onDelete: SetNull)
   replyTo   ChatMessage?      @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
   replies   ChatMessage[]     @relation("MessageReplies")
   reads     MessageRead[]
@@ -1652,6 +1683,70 @@ model Report {
   @@index([reporterId, targetType, targetReviewId])
   @@index([reporterId, targetType, targetMessageId])
   @@map("reports")
+}
+
+/// Auditoría mínima no identificable de eliminaciones voluntarias USER/BAR.
+model AccountDeletionAudit {
+  id           String                @id @default(uuid()) @db.Uuid
+  /// UUID del usuario eliminado (sin email ni PII). Solo soporte técnico.
+  formerUserId String                @map("former_user_id") @db.Uuid
+  /// Rol al momento de la eliminación (USER o BAR). No es anónimo.
+  accountRole  Role                  @default(USER) @map("account_role")
+  /// Local cerrado asociado (solo BAR). Correlacionable — retención 90 días.
+  formerBarId  String?               @map("former_bar_id") @db.Uuid
+  status       AccountDeletionStatus @default(DB_COMPLETED)
+  createdAt    DateTime              @default(now()) @map("created_at")
+  updatedAt    DateTime              @updatedAt @map("updated_at")
+  completedAt  DateTime?             @map("completed_at")
+
+  @@index([formerUserId])
+  @@index([formerBarId])
+  @@index([status])
+  @@map("account_deletion_audits")
+}
+
+/// Outbox de cancelación de suscripción hacia el proveedor de pagos.
+model SubscriptionCancellationJob {
+  id                   String                            @id @default(uuid()) @db.Uuid
+  barId                String                            @map("bar_id") @db.Uuid
+  formerUserId         String?                           @map("former_user_id") @db.Uuid
+  stripeSubscriptionId String?                           @map("stripe_subscription_id")
+  stripeCustomerId     String?                           @map("stripe_customer_id")
+  status               SubscriptionCancellationJobStatus @default(PENDING)
+  attempts             Int                               @default(0)
+  lastError            String?                           @map("last_error")
+  nextAttemptAt        DateTime                          @default(now()) @map("next_attempt_at")
+  createdAt            DateTime                          @default(now()) @map("created_at")
+  updatedAt            DateTime                          @updatedAt @map("updated_at")
+  completedAt          DateTime?                         @map("completed_at")
+
+  @@unique([barId])
+  @@index([status, nextAttemptAt])
+  @@index([formerUserId])
+  @@map("subscription_cancellation_jobs")
+}
+
+/// Outbox persistente para borrar objetos personales en S3/R2/MinIO.
+model StorageDeletionJob {
+  id           String                   @id @default(uuid()) @db.Uuid
+  objectKey    String                   @map("object_key")
+  reason       String                   @default("user_account_deletion")
+  /// Correlación técnica con AccountDeletionAudit.formerUserId (sin email).
+  /// No es anónimo: puede cruzarse con logs/backups. Retención recomendada: 90 días.
+  formerUserId String?                  @map("former_user_id") @db.Uuid
+  status       StorageDeletionJobStatus @default(PENDING)
+  attempts     Int                      @default(0)
+  lastError    String?                  @map("last_error")
+  /// Backoff: no reclamar antes de este instante.
+  nextAttemptAt DateTime                @default(now()) @map("next_attempt_at")
+  createdAt    DateTime                 @default(now()) @map("created_at")
+  updatedAt    DateTime                 @updatedAt @map("updated_at")
+  completedAt  DateTime?                @map("completed_at")
+
+  @@unique([objectKey, reason])
+  @@index([status, nextAttemptAt])
+  @@index([formerUserId])
+  @@map("storage_deletion_jobs")
 }
 
 model Notification {
