@@ -1,314 +1,322 @@
-import { UnauthorizedException, ServiceUnavailableException } from '@nestjs/common';
-import { BarReservationStatus, ChatRoomType, Role, SubscriptionStatus } from '@prisma/client';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { AccountDeletionStatus, BarReservationStatus, Role } from '@prisma/client';
+
+const verifyPassword = jest.fn();
+
+jest.mock('../../common/utils/crypto.util', () => ({
+  verifyPassword: (...args: unknown[]) => verifyPassword(...args),
+}));
+
 import { AccountDeletionService } from './account-deletion.service';
 
 describe('AccountDeletionService', () => {
-  const userId = '11111111-1111-1111-1111-111111111111';
-  const barId = '22222222-2222-2222-2222-222222222222';
+  const passwordHash = 'hash';
+  let prisma: any;
+  let storageDeletion: { enqueueKeys: jest.Mock };
+  let accessRevocation: {
+    markRevoked: jest.Mock;
+    forceDisconnect: jest.Mock;
+    isRevoked: jest.Mock;
+    clearRevoked: jest.Mock;
+  };
+  let service: AccountDeletionService;
 
-  function buildPrismaMock(overrides: Record<string, unknown> = {}) {
+  const userRow = {
+    id: 'user-1',
+    passwordHash,
+    role: Role.USER,
+    avatarUrl: 'https://cdn.example.com/avatars/u1.jpg',
+  };
+
+  beforeEach(() => {
+    verifyPassword.mockReset();
+    verifyPassword.mockResolvedValue(true);
+
     const tx = {
-      bar: { update: jest.fn() },
-      barReservation: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      report: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      qrSession: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      promotionAnalyticsEvent: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      placeVisit: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      placeReview: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      postLike: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      postCommentLike: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      feedPost: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      postComment: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userDrinkUnlock: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      drinkHistoryEntry: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userFavoriteDrink: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userMission: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userAchievement: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userBarMissionProgress: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userBarMedal: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userGlobalEventProgress: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userGlobalEventMedal: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      gamificationReward: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      uploadAsset: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      notification: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userPromotionActivation: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      chatParticipant: {
-        findMany: jest.fn().mockResolvedValue([]),
-        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
-      },
-      chatRoom: {
-        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
-        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
-      },
-      messageRead: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      messageReaction: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      chatMessage: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      friendship: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      friendRequest: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userBlock: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      refreshToken: {
-        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
-        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
-      },
-      emailVerification: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      passwordReset: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      deviceToken: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      userNotificationPreferences: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      user: { delete: jest.fn().mockResolvedValue({}) },
-    };
-
-    return {
+      $executeRaw: jest.fn().mockResolvedValue(undefined),
       user: {
-        findFirst: jest.fn(),
-        findUnique: jest.fn(),
+        findFirst: jest.fn().mockResolvedValue(userRow),
+        delete: jest.fn().mockResolvedValue(userRow),
+        update: jest.fn(),
       },
-      barSubscription: {
-        findUnique: jest.fn().mockResolvedValue(null),
+      feedPost: {
+        findMany: jest.fn().mockResolvedValue([
+          { imageUrl: 'https://cdn.example.com/feed/p1.jpg', imageKey: 'feed/p1.jpg' },
+        ]),
+        deleteMany: jest.fn(),
       },
-      feedPost: { findMany: jest.fn().mockResolvedValue([]) },
-      chatMessage: { findMany: jest.fn().mockResolvedValue([]) },
+      chatMessage: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'm1',
+            imageKey: 'chat/img1.jpg',
+            imageUrl: null,
+            audioUrl: 'https://cdn.example.com/chat/a1.m4a',
+          },
+        ]),
+        updateMany: jest.fn(),
+      },
+      barReservation: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'r-future',
+            status: BarReservationStatus.CONFIRMED,
+            reservedFor: new Date(Date.now() + 86_400_000),
+          },
+          {
+            id: 'r-past',
+            status: BarReservationStatus.COMPLETED,
+            reservedFor: new Date(Date.now() - 86_400_000),
+          },
+        ]),
+        update: jest.fn(),
+      },
+      messageReaction: { deleteMany: jest.fn() },
+      messageRead: { deleteMany: jest.fn() },
+      chatParticipant: { deleteMany: jest.fn() },
+      chatRoom: { updateMany: jest.fn() },
+      placeVisit: { deleteMany: jest.fn() },
+      placeReview: { deleteMany: jest.fn() },
+      gamificationReward: { deleteMany: jest.fn() },
+      uploadAsset: { deleteMany: jest.fn() },
+      userNotificationPreferences: { deleteMany: jest.fn() },
+      promotionAnalyticsEvent: { updateMany: jest.fn() },
+      postLike: { deleteMany: jest.fn() },
+      postCommentLike: { deleteMany: jest.fn() },
+      postComment: { deleteMany: jest.fn() },
+      userDrinkUnlock: { deleteMany: jest.fn() },
+      drinkHistoryEntry: { deleteMany: jest.fn() },
+      userFavoriteDrink: { deleteMany: jest.fn() },
+      userMission: { deleteMany: jest.fn() },
+      userAchievement: { deleteMany: jest.fn() },
+      userBarMissionProgress: { deleteMany: jest.fn() },
+      userBarMedal: { deleteMany: jest.fn() },
+      userGlobalEventProgress: { deleteMany: jest.fn() },
+      userGlobalEventMedal: { deleteMany: jest.fn() },
+      notification: { deleteMany: jest.fn() },
+      userPromotionActivation: { deleteMany: jest.fn() },
+      friendship: { deleteMany: jest.fn() },
+      friendRequest: { deleteMany: jest.fn() },
+      userBlock: { deleteMany: jest.fn() },
+      refreshToken: { updateMany: jest.fn(), deleteMany: jest.fn() },
+      deviceToken: { deleteMany: jest.fn() },
+      passwordReset: { deleteMany: jest.fn() },
+      emailVerification: { deleteMany: jest.fn() },
+      report: { updateMany: jest.fn() },
+      qrSession: { updateMany: jest.fn() },
+      accountDeletionAudit: { create: jest.fn() },
+      storageDeletionJob: { create: jest.fn() },
+    };
+
+    prisma = {
       $transaction: jest.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)),
-      __tx: tx,
-      ...overrides,
+      user: tx.user,
     };
-  }
+    (prisma as any).__tx = tx;
 
-  function buildService(prisma: ReturnType<typeof buildPrismaMock>) {
-    const redis = { del: jest.fn().mockResolvedValue(1) };
-    const storage = {
-      tryExtractObjectKey: jest.fn((v: string | null) => (v?.startsWith('avatars/') ? v : null)),
-      deleteObjectsBestEffort: jest.fn().mockResolvedValue({ deleted: 0, failed: 0 }),
+    storageDeletion = {
+      enqueueKeys: jest.fn().mockResolvedValue(3),
     };
-    const stripe = {
-      enabled: jest.fn().mockReturnValue(false),
-      requireClient: jest.fn(),
-      logDisabledOnce: jest.fn(),
+    accessRevocation = {
+      markRevoked: jest.fn().mockResolvedValue(true),
+      forceDisconnect: jest.fn().mockResolvedValue(undefined),
+      isRevoked: jest.fn().mockResolvedValue(false),
+      clearRevoked: jest.fn().mockResolvedValue(undefined),
     };
-    const subscriptions = {
-      mutate: jest.fn().mockResolvedValue({}),
-    };
-    const service = new AccountDeletionService(
-      prisma as never,
-      redis as never,
-      storage as never,
-      stripe as never,
-      subscriptions as never,
+
+    service = new AccountDeletionService(
+      prisma,
+      storageDeletion as any,
+      accessRevocation as any,
+      { deleteOwnBarAccount: jest.fn() } as any,
     );
-    return { service, redis, storage, stripe, subscriptions, prisma };
-  }
+  });
 
-  it('TEST 9: password incorrecto no elimina', async () => {
-    const prisma = buildPrismaMock();
-    prisma.user.findFirst.mockResolvedValue({
-      id: userId,
-      passwordHash: '$2b$12$invalidhashxxxxxxxxxxxxxxxxxxxxxxx',
-      role: Role.USER,
-      email: 'a@b.com',
-    });
-    const { service, prisma: p } = buildService(prisma);
-    // verifyPassword will fail on invalid hash format — use real bcrypt mismatch via mock
-    jest.spyOn(require('../../common/utils/crypto.util'), 'verifyPassword').mockResolvedValue(false);
+  it('1. elimina con contraseña correcta (USER hard delete)', async () => {
+    const result = await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(result.deleted).toBe(true);
+    expect(result.purgeStatus).toBe('storage_pending');
+    expect(prisma.__tx.user.delete).toHaveBeenCalledWith({ where: { id: 'user-1' } });
+    expect(accessRevocation.markRevoked).toHaveBeenCalledWith('user-1');
+    expect(accessRevocation.forceDisconnect).toHaveBeenCalledWith('user-1');
+  });
 
-    await expect(service.deleteOwnAccountWithPassword(userId, 'wrong')).rejects.toBeInstanceOf(
+  it('2. rechaza contraseña incorrecta', async () => {
+    verifyPassword.mockResolvedValue(false);
+    await expect(service.deleteOwnUserAccount('user-1', 'wrong')).rejects.toBeInstanceOf(
       UnauthorizedException,
     );
-    expect(p.$transaction).not.toHaveBeenCalled();
+    expect(prisma.__tx.user.delete).not.toHaveBeenCalled();
   });
 
-  it('TEST 1/5/7: USER sin bar elimina visitas y hard-delete', async () => {
-    jest.spyOn(require('../../common/utils/crypto.util'), 'verifyPassword').mockResolvedValue(true);
-    const prisma = buildPrismaMock();
-    prisma.user.findFirst.mockResolvedValue({
-      id: userId,
-      passwordHash: 'hash',
-      role: Role.USER,
-      email: 'u@test.com',
+  it('5-6. limpia progreso y encola archivos personales propios', async () => {
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(prisma.__tx.userDrinkUnlock.deleteMany).toHaveBeenCalled();
+    expect(prisma.__tx.feedPost.deleteMany).toHaveBeenCalledWith({
+      where: { authorId: 'user-1' },
     });
-    prisma.user.findUnique.mockResolvedValue({
-      id: userId,
-      role: Role.USER,
-      avatarUrl: 'avatars/x.jpg',
-      deletedAt: null,
-      bar: null,
-    });
-    const { service, redis, storage, prisma: p } = buildService(prisma);
-
-    const result = await service.deleteOwnAccountWithPassword(userId, 'secret');
-    expect(result.deleted).toBe(true);
-    expect(result.mode).toBe('hard_delete');
-    expect(p.__tx.placeVisit.deleteMany).toHaveBeenCalledWith({ where: { userId } });
-    expect(p.__tx.placeReview.deleteMany).toHaveBeenCalledWith({ where: { userId } });
-    expect(p.__tx.user.delete).toHaveBeenCalledWith({ where: { id: userId } });
-    expect(redis.del).toHaveBeenCalledWith(`online:${userId}`);
-    expect(storage.deleteObjectsBestEffort).toHaveBeenCalled();
+    expect(storageDeletion.enqueueKeys).toHaveBeenCalled();
+    const keys: string[] = [...storageDeletion.enqueueKeys.mock.calls[0][1]];
+    expect(keys.some((k) => k.startsWith('avatars/'))).toBe(true);
+    expect(keys.some((k) => k.startsWith('feed/'))).toBe(true);
+    expect(keys.some((k) => k.startsWith('chat/'))).toBe(true);
   });
 
-  it('TEST 2: GROUP chat — no borra sala group, sí mensajes propios', async () => {
-    jest.spyOn(require('../../common/utils/crypto.util'), 'verifyPassword').mockResolvedValue(true);
-    const prisma = buildPrismaMock();
-    prisma.user.findFirst.mockResolvedValue({
-      id: userId,
-      passwordHash: 'hash',
-      role: Role.USER,
-      email: 'u@test.com',
-    });
-    prisma.user.findUnique.mockResolvedValue({
-      id: userId,
-      role: Role.USER,
-      avatarUrl: null,
-      deletedAt: null,
-      bar: null,
-    });
-    const groupRoomId = '33333333-3333-3333-3333-333333333333';
-    prisma.__tx.chatParticipant.findMany.mockResolvedValue([
-      { roomId: groupRoomId, room: { type: ChatRoomType.GROUP } },
-    ]);
-    const { service, prisma: p } = buildService(prisma);
-    await service.deleteOwnAccountWithPassword(userId, 'secret');
-    expect(p.__tx.chatRoom.deleteMany).not.toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: { in: [groupRoomId] } } }),
-    );
-    expect(p.__tx.chatMessage.deleteMany).toHaveBeenCalledWith({ where: { senderId: userId } });
-    expect(p.__tx.chatParticipant.deleteMany).toHaveBeenCalledWith({ where: { userId } });
-  });
-
-  it('TEST 3: DIRECT chat — elimina sala completa', async () => {
-    jest.spyOn(require('../../common/utils/crypto.util'), 'verifyPassword').mockResolvedValue(true);
-    const prisma = buildPrismaMock();
-    prisma.user.findFirst.mockResolvedValue({
-      id: userId,
-      passwordHash: 'hash',
-      role: Role.USER,
-      email: 'u@test.com',
-    });
-    prisma.user.findUnique.mockResolvedValue({
-      id: userId,
-      role: Role.USER,
-      avatarUrl: null,
-      deletedAt: null,
-      bar: null,
-    });
-    const directId = '44444444-4444-4444-4444-444444444444';
-    prisma.__tx.chatParticipant.findMany.mockResolvedValue([
-      { roomId: directId, room: { type: ChatRoomType.DIRECT } },
-    ]);
-    const { service, prisma: p } = buildService(prisma);
-    await service.deleteOwnAccountWithPassword(userId, 'secret');
-    expect(p.__tx.chatRoom.deleteMany).toHaveBeenCalledWith({
-      where: { id: { in: [directId] } },
+  it('7. revoca y borra refresh tokens', async () => {
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(prisma.__tx.refreshToken.updateMany).toHaveBeenCalled();
+    expect(prisma.__tx.refreshToken.deleteMany).toHaveBeenCalledWith({
+      where: { userId: 'user-1' },
     });
   });
 
-  it('TEST 8: BAR con Stripe activo — cancela y desactiva bar', async () => {
-    jest.spyOn(require('../../common/utils/crypto.util'), 'verifyPassword').mockResolvedValue(true);
-    const prisma = buildPrismaMock();
-    prisma.user.findFirst.mockResolvedValue({
-      id: userId,
-      passwordHash: 'hash',
-      role: Role.BAR,
-      email: 'bar@test.com',
+  it('8. marca revocación inmediata de access (sin ventana residual)', async () => {
+    const order: string[] = [];
+    accessRevocation.markRevoked.mockImplementation(async () => {
+      order.push('revoke');
     });
-    prisma.user.findUnique.mockResolvedValue({
-      id: userId,
-      role: Role.BAR,
-      avatarUrl: null,
-      deletedAt: null,
-      bar: { id: barId, deletedAt: null },
+    prisma.__tx.user.delete.mockImplementation(async () => {
+      order.push('delete');
+      return userRow;
     });
-    prisma.barSubscription.findUnique.mockResolvedValue({
-      id: 'sub',
-      barId,
-      status: SubscriptionStatus.ACTIVE,
-      stripeSubscriptionId: 'sub_123',
-      stripeCustomerId: 'cus_1',
-    });
-    const { service, stripe, subscriptions, prisma: p } = buildService(prisma);
-    stripe.enabled.mockReturnValue(true);
-    const cancel = jest.fn().mockResolvedValue({});
-    stripe.requireClient.mockReturnValue({ subscriptions: { cancel } });
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(order.indexOf('revoke')).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf('revoke')).toBeLessThan(order.indexOf('delete'));
+  });
 
-    const result = await service.deleteOwnAccountWithPassword(userId, 'secret');
-    expect(cancel).toHaveBeenCalledWith('sub_123');
-    expect(subscriptions.mutate).toHaveBeenCalled();
-    expect(p.__tx.bar.update).toHaveBeenCalledWith(
+  it('9. fuerza desconexión WebSocket', async () => {
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(accessRevocation.forceDisconnect).toHaveBeenCalledWith('user-1');
+  });
+
+  it('12-13. no borra salas; anonimiza mensajes propios y retira participación', async () => {
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(prisma.__tx.chatMessage.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: barId },
-        data: expect.objectContaining({
-          ownerUserId: null,
-          isActive: false,
-          phone: null,
-        }),
+        where: { senderId: 'user-1' },
+        data: expect.objectContaining({ senderId: null, body: null }),
       }),
     );
-    expect(result.barDeactivated).toBe(true);
-    expect(result.stripeCanceled).toBe(true);
+    expect(prisma.__tx.chatParticipant.deleteMany).toHaveBeenCalledWith({
+      where: { userId: 'user-1' },
+    });
+    expect(prisma.__tx.chatRoom.deleteMany).toBeUndefined();
   });
 
-  it('TEST 10: fallo Stripe aborta sin transaction', async () => {
-    jest.spyOn(require('../../common/utils/crypto.util'), 'verifyPassword').mockResolvedValue(true);
-    const prisma = buildPrismaMock();
-    prisma.user.findFirst.mockResolvedValue({
-      id: userId,
-      passwordHash: 'hash',
-      role: Role.BAR,
-      email: 'bar@test.com',
-    });
-    prisma.user.findUnique.mockResolvedValue({
-      id: userId,
-      role: Role.BAR,
-      avatarUrl: null,
-      deletedAt: null,
-      bar: { id: barId, deletedAt: null },
-    });
-    prisma.barSubscription.findUnique.mockResolvedValue({
-      id: 'sub',
-      barId,
-      status: SubscriptionStatus.ACTIVE,
-      stripeSubscriptionId: 'sub_123',
-      stripeCustomerId: 'cus_1',
-    });
-    const { service, stripe, prisma: p } = buildService(prisma);
-    stripe.enabled.mockReturnValue(true);
-    stripe.requireClient.mockReturnValue({
-      subscriptions: { cancel: jest.fn().mockRejectedValue(new Error('stripe down')) },
-    });
-
-    await expect(service.deleteOwnAccountWithPassword(userId, 'secret')).rejects.toBeInstanceOf(
-      ServiceUnavailableException,
-    );
-    expect(p.$transaction).not.toHaveBeenCalled();
-  });
-
-  it('cancela reservas futuras y anonimiza', async () => {
-    jest.spyOn(require('../../common/utils/crypto.util'), 'verifyPassword').mockResolvedValue(true);
-    const prisma = buildPrismaMock();
-    prisma.user.findFirst.mockResolvedValue({
-      id: userId,
-      passwordHash: 'hash',
-      role: Role.USER,
-      email: 'u@test.com',
-    });
-    prisma.user.findUnique.mockResolvedValue({
-      id: userId,
-      role: Role.USER,
-      avatarUrl: null,
-      deletedAt: null,
-      bar: null,
-    });
-    const { service, prisma: p } = buildService(prisma);
-    await service.deleteOwnAccountWithPassword(userId, 'secret');
-    expect(p.__tx.barReservation.updateMany).toHaveBeenCalledWith(
+  it('14. cancela reservas futuras y anonimiza históricas del mismo usuario', async () => {
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(prisma.__tx.barReservation.update).toHaveBeenCalledWith(
       expect.objectContaining({
+        where: { id: 'r-future' },
         data: expect.objectContaining({
-          status: BarReservationStatus.CANCELLED,
-          guestName: 'Cliente',
           userId: null,
+          guestName: 'Usuario eliminado',
+          status: BarReservationStatus.CANCELLED,
         }),
       }),
     );
-    expect(p.__tx.qrSession.updateMany).toHaveBeenCalledWith({
-      where: { scannedById: userId },
-      data: { scannedById: null },
-    });
+    expect(prisma.__tx.barReservation.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'r-past' },
+        data: expect.objectContaining({
+          userId: null,
+          guestName: 'Usuario eliminado',
+        }),
+      }),
+    );
+  });
+
+  it('15. solo encola keys personales (no promotions/drinks)', async () => {
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    const keys: string[] = [...storageDeletion.enqueueKeys.mock.calls[0][1]];
+    expect(keys.every((k) => /^(avatars|feed|chat)\//.test(k))).toBe(true);
+  });
+
+  it('19. flujo USER interno rechaza rol BAR', async () => {
+    prisma.__tx.user.findFirst.mockResolvedValue({ ...userRow, role: Role.BAR });
+    await expect(service.deleteOwnUserAccount('user-1', 'Secret123!')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+  });
+
+  it('20. protege cuentas ADMIN en dispatcher', async () => {
+    prisma.user = {
+      findFirst: jest.fn().mockResolvedValue({ id: 'admin-1', role: Role.ADMIN }),
+    };
+    await expect(service.deleteOwnAccount('admin-1', 'Secret123!')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+  });
+
+  it('20b. dispatcher BAR delega a BarAccountDeletionService', async () => {
+    const barDeletion = { deleteOwnBarAccount: jest.fn().mockResolvedValue({ deleted: true, purgeStatus: 'completed' }) };
+    service = new AccountDeletionService(
+      {
+        user: { findFirst: jest.fn().mockResolvedValue({ id: 'bar-1', role: Role.BAR }) },
+      } as any,
+      storageDeletion as any,
+      accessRevocation as any,
+      barDeletion as any,
+    );
+    await service.deleteOwnAccount('bar-1', 'Secret123!');
+    expect(barDeletion.deleteOwnBarAccount).toHaveBeenCalledWith('bar-1', 'Secret123!');
+  });
+
+  it('21. admin soft-delete no hard-deletea', async () => {
+    prisma.__tx.user.findFirst.mockResolvedValue({ id: 'user-1', role: Role.USER });
+    await service.adminDeactivateUser('user-1');
+    expect(prisma.__tx.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ deletedAt: expect.any(Date) }),
+      }),
+    );
+    expect(prisma.__tx.user.delete).not.toHaveBeenCalled();
+  });
+
+  it('10. registro posterior: soft-deleted no se reactiva', () => {
+    expect(() =>
+      service.assertEmailAvailableForNewRegistration({
+        id: 'old',
+        deletedAt: new Date(),
+      }),
+    ).toThrow(ConflictException);
+  });
+
+  it('10b. email libre tras hard delete permite nuevo registro', () => {
+    expect(() => service.assertEmailAvailableForNewRegistration(null)).not.toThrow();
+  });
+
+  it('usuario inexistente', async () => {
+    prisma.__tx.user.findFirst.mockResolvedValue(null);
+    await expect(service.deleteOwnUserAccount('missing', 'x')).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+  });
+
+  it('purgeStatus completed cuando no hay jobs de storage', async () => {
+    storageDeletion.enqueueKeys.mockResolvedValue(0);
+    const result = await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(result.purgeStatus).toBe('completed');
+    expect(prisma.__tx.accountDeletionAudit.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: AccountDeletionStatus.COMPLETED }),
+      }),
+    );
+  });
+
+  it('2.1.1 clearRevoked si la TX falla tras markRevoked (no bloquea usuario activo)', async () => {
+    prisma.__tx.user.delete.mockRejectedValue(new Error('db boom'));
+    await expect(service.deleteOwnUserAccount('user-1', 'Secret123!')).rejects.toThrow('db boom');
+    expect(accessRevocation.clearRevoked).toHaveBeenCalledWith('user-1');
+  });
+
+  it('2.1.1 no clearRevoked si commit OK', async () => {
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    expect(accessRevocation.clearRevoked).not.toHaveBeenCalled();
   });
 });
