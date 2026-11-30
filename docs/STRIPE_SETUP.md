@@ -15,7 +15,7 @@ En **Product catalog → Add product**, crea:
 | Plan        | Precio mensual | Variable env        |
 |-------------|----------------|---------------------|
 | Explorer    | $499 MXN       | `STRIPE_PRICE_EXPLORER` |
-| Intermedio  | $1,000 MXN     | `STRIPE_PRICE_INTERMEDIATE` |
+| Mixologist  | $1,000 MXN     | `STRIPE_PRICE_INTERMEDIATE` |
 | Legend      | $1,500 MXN     | `STRIPE_PRICE_LEGEND` |
 
 Cada precio debe ser **Recurring / Monthly**. Copia el **Price ID** (`price_…`) de cada uno.
