@@ -12,6 +12,24 @@ export const DEFAULT_DEV_CORS_ORIGINS = [
 /** Producción Render (Swagger UI y requests desde el mismo host de la API). */
 export const DEFAULT_RENDER_API_ORIGIN = 'https://drinkquest-api.onrender.com';
 
+/** Orígenes oficiales de la página web (Fase 6.1). También deben figurar en CORS_ORIGINS. */
+export const DEFAULT_WEB_PROD_ORIGINS = [
+  'https://drinkquest.app',
+  'https://www.drinkquest.app',
+] as const;
+
+/** API custom domain (Swagger / same-site tools). */
+export const DEFAULT_API_CUSTOM_ORIGIN = 'https://api.drinkquest.app';
+
+/** Headers que el frontend estático puede enviar en preflight. */
+export const CORS_ALLOWED_HEADERS = [
+  'Authorization',
+  'Content-Type',
+  'Accept',
+  'Idempotency-Key',
+  'X-Request-Id',
+] as const;
+
 function stripTrailingSlash(value: string): string {
   return value.replace(/\/+$/, '');
 }
@@ -25,12 +43,14 @@ export function parseCorsOrigins(raw: string): string[] {
 }
 
 /**
- * Combina CORS_ORIGINS con orígenes de dev y la URL pública de la API (Swagger en /docs).
+ * Combina CORS_ORIGINS con orígenes de dev, web oficial y la URL pública de la API (Swagger en /docs).
  */
 export function mergeCorsOrigins(corsOriginsRaw: string, appPublicUrl?: string): string[] {
   const merged = new Set<string>([
     ...DEFAULT_DEV_CORS_ORIGINS,
     DEFAULT_RENDER_API_ORIGIN,
+    DEFAULT_API_CUSTOM_ORIGIN,
+    ...DEFAULT_WEB_PROD_ORIGINS,
     ...parseCorsOrigins(corsOriginsRaw),
   ]);
   if (appPublicUrl?.trim()) {
@@ -88,6 +108,7 @@ export function buildCorsOptions(
     },
     credentials: true,
     methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
+    allowedHeaders: [...CORS_ALLOWED_HEADERS],
   };
 }
 

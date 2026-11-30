@@ -1,37 +1,53 @@
-import { buildCorsOptions, mergeCorsOrigins } from './cors.util';
+import {
+  DEFAULT_WEB_PROD_ORIGINS,
+  buildCorsOptions,
+  mergeCorsOrigins,
+  parseCorsOrigins,
+} from './cors.util';
 
-describe('cors.util', () => {
-  it('mergeCorsOrigins includes Render API, dev hosts and env list', () => {
-    const merged = mergeCorsOrigins(
-      'https://app.example.com',
-      'https://drinkquest-api.onrender.com',
-    );
-    expect(merged).toContain('https://drinkquest-api.onrender.com');
-    expect(merged).toContain('http://localhost:3000');
-    expect(merged).toContain('https://app.example.com');
+describe('cors.util (Fase 6.1)', () => {
+  it('parsea CORS_ORIGINS por comas y trim', () => {
+    expect(parseCorsOrigins(' https://drinkquest.app , https://www.drinkquest.app ')).toEqual([
+      'https://drinkquest.app',
+      'https://www.drinkquest.app',
+    ]);
   });
 
-  it('allows Swagger origin in production when appPublicUrl is set', (done) => {
-    const options = buildCorsOptions(
-      'production',
-      'https://app.example.com',
-      'https://drinkquest-api.onrender.com',
-    );
-    const originFn = options.origin;
-    expect(typeof originFn).toBe('function');
-    if (typeof originFn !== 'function') {
-      done.fail('origin must be a callback');
-      return;
+  it('incluye orígenes web oficiales en el merge', () => {
+    const merged = mergeCorsOrigins('');
+    for (const o of DEFAULT_WEB_PROD_ORIGINS) {
+      expect(merged).toContain(o);
     }
-    originFn('https://drinkquest-api.onrender.com', (err, allowed) => {
-      expect(err).toBeNull();
-      expect(allowed).toBe(true);
-      done();
-    });
+    expect(merged).toContain('https://api.drinkquest.app');
   });
 
-  it('development with empty CORS_ORIGINS allows any origin', () => {
-    const options = buildCorsOptions('development', '');
-    expect(options.origin).toBe(true);
+  it('producción rechaza wildcard vacío sin appPublicUrl', () => {
+    expect(() => buildCorsOptions('production', '', '')).toThrow(/CORS_ORIGINS/);
+  });
+
+  it('producción permite drinkquest.app vía merge + CORS_ORIGINS', () => {
+    const opts = buildCorsOptions(
+      'production',
+      'https://drinkquest.app,https://www.drinkquest.app',
+      'https://api.drinkquest.app',
+    );
+    expect(opts.credentials).toBe(true);
+    expect(opts.methods).toContain('OPTIONS');
+    expect(opts.allowedHeaders).toEqual(
+      expect.arrayContaining(['Authorization', 'Content-Type', 'Idempotency-Key']),
+    );
+
+    const originFn = opts.origin as (origin: string, cb: (err: Error | null, ok?: boolean) => void) => void;
+    originFn('https://drinkquest.app', (err, ok) => {
+      expect(err).toBeNull();
+      expect(ok).toBe(true);
+    });
+    originFn('https://evil.example', (err) => {
+      expect(err).toBeInstanceOf(Error);
+    });
+    originFn(undefined as unknown as string, (err, ok) => {
+      expect(err).toBeNull();
+      expect(ok).toBe(true);
+    });
   });
 });
