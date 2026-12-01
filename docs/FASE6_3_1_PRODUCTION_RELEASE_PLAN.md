@@ -14,7 +14,8 @@ Confirmación de alcance: este informe cubre los **10 apartados** del brief 6.3.
 |------|--------|
 | Workspace backend | `C:\Users\Beto\Documents\vesper\backend` |
 | Rama candidata | `release/web-integration` |
-| **SHA tip candidata (cierre 6.3.1)** | `8c7ed8b` |
+| **SHA tip candidata (cierre 6.3.1)** | `902df96` |
+| SHA plan 6.3.1 (contenido) | `8c7ed8b` |
 | SHA cierre documental 6.2 | `668f8dc` |
 | SHA código IT validado | `38e969b` (ancestro; tip posterior solo docs) |
 | `main` local | `f0ef74e` (**sin modificar**) |
@@ -23,7 +24,7 @@ Confirmación de alcance: este informe cubre los **10 apartados** del brief 6.3.
 | Merge a `main` | **no** |
 | Untracked local | `backups/` — **excluido de Git** |
 
-**SHA recomendado para la futura Fase 6.3.2:** `8c7ed8b` en `release/web-integration` (salvo commits documentales adicionales autorizados).
+**SHA recomendado para la futura Fase 6.3.2:** tip `902df96` en `release/web-integration` (plan en `8c7ed8b`; salvo commits documentales adicionales autorizados).
 
 ---
 
