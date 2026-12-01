@@ -94,6 +94,10 @@ La herramienta:
 
 ## 5. Commit local
 
-(Ver `git log -1` en la rama tras el commit.)
+- Rama: `hotfix/redis-url-compat-fix`
+- Commit: `077caf94fd7c12394dd7648f744845421dc76d60` (`077caf9`)
+- `main` / `origin/main`: siguen en `39809bd`
 
 **No push. No merge a main. No deploy.**
+
+La incidencia **no** se declara resuelta hasta `PRODUCTION_REDIS_URL_COMPATIBILITY=PASS` con la `REDIS_URL` real.
