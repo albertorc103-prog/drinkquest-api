@@ -161,6 +161,29 @@ Tras estabilizar 24–48 h: se puede dejar `SKIP_DB_SEED=1` de forma permanente 
 
 ## 3. Backup PostgreSQL de producción (`drinkquest-db`)
 
+### 3.0 Respaldo realizado por el propietario (2026-12-01) — verificado estructuralmente
+
+| Campo | Valor |
+|-------|--------|
+| Base | `drinkquest-db` |
+| Plan | **Basic-256mb** |
+| Punto | **2026-12-01 19:48 UTC** |
+| PITR | **3 días** |
+| Exportación lógica | Completada |
+| Archivo | `2026-12-01T19_48Z.dir.tar.gz` |
+| Tamaño | **384348** bytes |
+| SHA-256 | `B94F659BA1A144D002097C8DC3E5D2AC1F1BEB1F86C8F4D11B8911840B1299B6` |
+| Lectura tar | exit code **0** |
+| Entradas totales | **65** |
+| Archivos de datos | **61** |
+| `toc.dat` | presente |
+| Archivo verificación SHA-256 | guardado correctamente |
+| Ubicación (fuera del repo) | `C:\Users\Beto\Documents\DrinkQuest_Backups` |
+
+**Clasificación:** respaldo **verificado estructuralmente** (tar legible, TOC presente, hash registrado).  
+**No** se afirma restauración completa de prueba en esta fase.  
+El agente **no** accedió al contenido del respaldo.
+
 ### 3.1 Qué debe consultar el propietario (si el plan exacto es desconocido)
 
 En Dashboard Render:
@@ -381,14 +404,23 @@ Por eso `SKIP_DB_SEED=1` y Auto-Deploy off son críticos.
 
 ## 8. Acciones manuales del propietario (checklist)
 
-- [ ] Anotar plan exacto de `drinkquest-db` (pantalla Plans/Backups).  
-- [ ] Crear/verificar backup + `pg_dump` con hash.  
-- [ ] Ejecutar SQL RO de migraciones (§3.6) y guardar resultado (sin secretos).  
+- [x] Plan `drinkquest-db` = Basic-256mb; PITR 3 días.  
+- [x] Backup lógico verificado estructuralmente (2026-12-01 19:48 UTC) — ver §3.0.  
+- [ ] Ejecutar diagnóstico RO `tools/fase6-3-production-migrations-readonly.mjs` (Fase 6.3.2A) y pegar salida.  
 - [ ] Confirmar Auto-Deploy off y SHA prod `f0ef74e`.  
 - [ ] Preparar (sin aplicar aún) texto final de `CORS_ORIGINS` preservando legítimos + web.  
 - [ ] Decidir `SKIP_DB_SEED=1` para el primer deploy (recomendado: sí).  
 - [ ] Confirmar testers en APK 12 / 2.0.2.  
-- [ ] Autorizar explícitamente Fase **6.3.2** (merge/push/deploy).
+- [ ] Autorizar explícitamente merge/push/deploy (continuación 6.3.2).
+
+### 8.1 Diagnóstico RO de migraciones (6.3.2A)
+
+Herramienta: `tools/fase6-3-production-migrations-readonly.mjs`  
+Solo usa `DRINKQUEST_PROD_READONLY_DATABASE_URL` (+ expected host/db/user). **No** lee `.env` ni `DATABASE_URL`.
+
+Identidad esperada: el propietario debe copiarla de **Render → drinkquest-db → Info / Connections** (host External, database name, user de **lectura** si existe) y confirmarla en la salida del script.
+
+Comando PowerShell 5.1: ver `docs/FASE6_3_2A_PROD_MIGRATIONS_READONLY.md`.
 
 ---
 
