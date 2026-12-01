@@ -75,14 +75,14 @@ git push origin main
 
 Sin force push.
 
-```text
-git ls-remote origin refs/heads/main
-81050f9296fa7168952cad6c5ba3f6225f2143ea
-```
+Tras el push del hotfix+informe:
 
-**SHA definitivo `origin/main`:** `81050f9296fa7168952cad6c5ba3f6225f2143ea` (`81050f9`)  
-Runtime del fix: `077caf9` (ancestro). Tip validado offline: `0b1400e` (ancestro).  
-Candidato Manual Deploy: **`81050f9`**.
+- Integración FF hasta `81050f9` (informe 6.3.3F).  
+- Commit docs posterior con SHA definitivo: ver tip actual.
+
+**Runtime del fix:** `077caf9`. **Tip validado offline:** `0b1400e`.  
+**Candidato Manual Deploy:** tip actual de `origin/main` (docs-only encima de `81050f9`; mismo runtime que `077caf9`).  
+Confirmar siempre con: `git ls-remote origin refs/heads/main`.
 
 ---
 
