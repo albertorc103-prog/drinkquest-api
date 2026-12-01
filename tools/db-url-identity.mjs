@@ -1,7 +1,25 @@
 /**
- * Utilidades de identidad de DATABASE_URL sin exponer secretos.
- * Uso: importado por guards / scripts de verificación IT.
+ * Identidad de DATABASE_URL sin exponer secretos.
+ * Fase 6.2: instancia temporal Render verificada por el propietario.
  */
+
+/** Host exacto autorizado (verificado 2026-11-30). Sobrescribible solo para rotar IT. */
+export const PINNED_IT_HOST =
+  process.env.DRINKQUEST_IT_EXPECTED_HOST ||
+  'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com';
+
+export const AUTHORIZED_IT_DATABASE =
+  process.env.DRINKQUEST_IT_EXPECTED_DATABASE || 'drinkquest_integration_test';
+
+export const PINNED_IT_USER =
+  process.env.DRINKQUEST_IT_EXPECTED_USER || 'drinkquest_test';
+
+export const NEW_RELEASE_MIGRATIONS = [
+  '20261130120000_user_account_hard_delete',
+  '20261130140000_bar_account_hard_delete',
+  '20261130160000_commercial_leads',
+  '20261130210000_bar_deletion_assistance',
+];
 
 export function parseDatabaseUrl(raw) {
   if (!raw || typeof raw !== 'string') {
@@ -22,26 +40,23 @@ export function parseDatabaseUrl(raw) {
   }
 }
 
-/** Nombre autorizado de la base temporal de integración (Fase 6.2). */
-export const AUTHORIZED_IT_DATABASE = 'drinkquest_integration_test';
-
-/**
- * Permite hosts Render/dpg solo si el nombre de DB es exactamente el IT autorizado
- * y no parece el volumen de producción (drinkquest-db).
- */
-export function isAuthorizedIntegrationTarget(identity) {
-  if (!identity?.ok) return false;
-  const { host, database } = identity;
-  if (!database || database.toLowerCase() !== AUTHORIZED_IT_DATABASE) return false;
-  if (host.includes('drinkquest-db')) return false;
-  if (/drinkquest.*prod/i.test(host) || /prod.*drinkquest/i.test(host)) return false;
-  if (process.env.NODE_ENV === 'production') return false;
-  return true;
-}
-
 export function isBlockedProductionLikeHost(host) {
   if (!host) return true;
   if (host.includes('drinkquest-db')) return true;
   if (/drinkquest.*prod/i.test(host) || /prod.*drinkquest/i.test(host)) return true;
   return false;
+}
+
+/**
+ * Solo la instancia IT verificada: host + database exactos.
+ * No acepta otros hosts Render aunque el nombre de DB coincida.
+ */
+export function isAuthorizedIntegrationTarget(identity) {
+  if (!identity?.ok) return false;
+  const { host, database } = identity;
+  if (process.env.NODE_ENV === 'production') return false;
+  if (isBlockedProductionLikeHost(host)) return false;
+  if (host !== PINNED_IT_HOST.toLowerCase()) return false;
+  if (!database || database.toLowerCase() !== AUTHORIZED_IT_DATABASE.toLowerCase()) return false;
+  return true;
 }
