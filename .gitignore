@@ -10,3 +10,4 @@ logs/
 .idea/
 .vscode/
 .fase6-2-seed-safety-snapshot.json
+backups/

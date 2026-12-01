@@ -1,8 +1,8 @@
 # Fase 6.3.2D — Validación Magazine (unpublish demos)
 
-**Estado:** investigación de código + herramienta preview lista.  
-**Producción desde Cursor:** no.  
-**Despliegue:** no autorizado hasta confirmar preview del propietario.
+**Estado: CERRADA** (2026-12-01).  
+Preview propietario: `ALL_SIX_MATCH_HISTORICAL_DEMO_SEEDS` (`unknown_titles=0`).  
+**Migración octubre `20261020154500_unpublish_magazine_demo_seeds`: APROBADA TÉCNICAMENTE** para el próximo migrate deploy (aún no ejecutado).
 
 ## 1. Cierre 6.3.2C (resumen)
 
@@ -79,13 +79,18 @@ Remove-Item Env:DRINKQUEST_PROD_EXPECTED_USER
 
 Buscar: `magazine_preview_status=ALL_SIX_MATCH_HISTORICAL_DEMO_SEEDS` y `magazine_preview_unknown_titles=0`.
 
-## 7. Recomendación para autorizar la migración de octubre
+## 7. Aprobación técnica (evidencia propietario)
 
-| Resultado preview | Recomendación |
-|-------------------|---------------|
-| 6/6 títulos = set demo, `unknown_titles=0` | **Autorizar** `20261020154500_…` en el próximo migrate deploy (idempotente, sin DELETE) |
-| Algún título desconocido | **No** autorizar a ciegas: decidir por fila (enlazar `bar_id`, dejar publicado, o unpublish manual selectivo) |
-| count ≠ 6 | Investigar altas/bajas desde el seed |
+| Campo | Valor |
+|-------|--------|
+| `magazine_preview_count` | 6 |
+| `known_demo_titles` | 6 |
+| `unknown_titles` | 0 |
+| `status` | **ALL_SIX_MATCH_HISTORICAL_DEMO_SEEDS** |
+| Títulos | B-52, Espresso Martini, French 75, Paloma Rosa, Penicillin, Zombie Tiki |
+| `created_at` | 2026-07-19T23:54:38.552Z (las seis) |
+
+**Veredicto:** autorizar la migración de octubre en el deploy futuro. No ejecutar migrate desde esta fase.
 
 ## 8. Restricciones
 
