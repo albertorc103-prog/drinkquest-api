@@ -105,10 +105,11 @@ beea8ee..cf82a6e  main -> main
 
 **Sin force push.**
 
-`git ls-remote origin refs/heads/main` →  
-`cf82a6ee97ebe8f56abfce8bf03e5aa68a8447e7`
+`git ls-remote origin refs/heads/main` (tras push del hotfix FF) →  
+`cf82a6ee97ebe8f56abfce8bf03e5aa68a8447e7` (`cf82a6e`)
 
-**SHA definitivo `origin/main`:** `cf82a6ee97ebe8f56abfce8bf03e5aa68a8447e7` (`cf82a6e`).
+**Tip funcional hotfix:** `cf82a6e` (docs 6.3.3B) · fix `2a2d4be`.  
+Los commits posteriores de solo documentación de esta fase 6.3.3C no cambian runtime; el tip exacto de `origin/main` se confirma con `git ls-remote` al cerrar la fase.
 
 ---
 
@@ -179,4 +180,4 @@ beea8ee..cf82a6e  main -> main
 - No PostgreSQL / migrate / seed.  
 - No Android / web / `NEXT_PUBLIC_API_BASE_URL`.
 
-**Siguiente paso:** autorización explícita para Manual Deploy de `cf82a6e`.
+**Siguiente paso:** autorización explícita para Manual Deploy del tip `origin/main` post-6.3.3C (runtime = hotfix Redis).
