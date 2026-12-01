@@ -14,17 +14,17 @@ Confirmación de alcance: este informe cubre los **10 apartados** del brief 6.3.
 |------|--------|
 | Workspace backend | `C:\Users\Beto\Documents\vesper\backend` |
 | Rama candidata | `release/web-integration` |
-| **SHA tip candidata (cierre 6.3.1)** | `902df96` |
-| SHA plan 6.3.1 (contenido) | `8c7ed8b` |
+| **SHA tip candidata** | HEAD de `release/web-integration` al cierre 6.3.1 (código IT `38e969b` + docs `668f8dc`/`8c7ed8b`+) |
+| SHA código IT validado | `38e969b` |
 | SHA cierre documental 6.2 | `668f8dc` |
-| SHA código IT validado | `38e969b` (ancestro; tip posterior solo docs) |
+| SHA plan 6.3.1 (cuerpo) | `8c7ed8b` |
 | `main` local | `f0ef74e` (**sin modificar**) |
 | Origin | `https://github.com/albertorc103-prog/drinkquest-api.git` |
 | Push | **no** |
 | Merge a `main` | **no** |
 | Untracked local | `backups/` — **excluido de Git** |
 
-**SHA recomendado para la futura Fase 6.3.2:** tip `902df96` en `release/web-integration` (plan en `8c7ed8b`; salvo commits documentales adicionales autorizados).
+**SHA recomendado para la futura Fase 6.3.2:** el HEAD actual de `release/web-integration` tras los commits documentales 6.2/6.3.1 (ancestro de código validado: `38e969b`). Confirmar con `git rev-parse HEAD` antes del merge.
 
 ---
 
