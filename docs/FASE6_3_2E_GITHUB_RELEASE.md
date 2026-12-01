@@ -23,7 +23,7 @@ Magazine preview = 6/6 demos → migración octubre **aprobada técnicamente**.
 | Check | Resultado |
 |-------|-----------|
 | `main` / `origin/main` previos | `f0ef74e` |
-| Candidato `release/web-integration` | `d0b9515` (incluye docs 6.3.2E; tip post-validación) |
+| Candidato `release/web-integration` | `131855e` |
 | merge-base | `f0ef74e` → FF posible |
 | Working tree | limpio (`backups/` ignored) |
 | 5 migraciones pendientes | SHA intactos |
@@ -45,11 +45,12 @@ Magazine preview = 6/6 demos → migración octubre **aprobada técnicamente**.
 
 | Paso | Resultado |
 |------|-----------|
+| SHA anterior producción / main | `f0ef74e` |
 | Ref respaldo | tag local `backup/pre-fase6.3.2e-f0ef74e` → `f0ef74e` |
-| `git merge --ff-only release/web-integration` | OK |
-| SHA final `main` | *(ver tip tras merge)* |
-| `git push origin main` | OK (sin `--force`) |
-| `origin/main` | coincide con `main` local |
+| `git merge --ff-only release/web-integration` | **OK** (fast-forward) |
+| SHA definitivo `main` | **`131855e`** |
+| `git push origin main` | **OK** (sin `--force`) |
+| `origin/main` | **`131855e`** |
 
 ## 6. Archivos / alcance del release
 
