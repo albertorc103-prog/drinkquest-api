@@ -62,12 +62,18 @@ Pasos del script de recuperación:
 Set-Location C:\Users\Beto\Documents\vesper\backend
 git checkout release/web-integration
 git log -1 --oneline
-# Esperado: commit 6.2.1 (BOM + recover) o posterior
+# Esperado: commit 6.2.2 (fix recover-resume StrictMode) o posterior
 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-2-recover-resume.ps1
 ```
 
 Requisito: `$env:DRINKQUEST_TEST_DATABASE_URL` ya definida en esa sesión.
+
+### 7.1 Corrección 6.2.2 (StrictMode / `$Script:FailedMig`)
+
+**Causa:** con `Set-StrictMode -Version Latest`, la expansión de `$Script:FailedMig` **dentro** del scriptblock pasado a `Invoke-Native` falla en Windows PowerShell 5.1 (“variable no establecida”), aunque estuviera asignada en el ámbito del script.
+
+**Fix:** parámetro de script `-FailedMigrationName` (default `20261130120000_user_account_hard_delete`) y `-ArgumentList` explícito hacia el scriptblock de `prisma migrate resolve --rolled-back`.
 
 ## 8. Producción
 
