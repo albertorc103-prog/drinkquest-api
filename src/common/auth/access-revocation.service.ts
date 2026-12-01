@@ -1,4 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import type Redis from 'ioredis';
+import { duplicateRedisClient } from '../redis/redis-url.util';
 import { RedisService } from '../redis/redis.service';
 
 /** Canal Redis para desconectar sockets en todas las instancias. */
@@ -13,15 +15,36 @@ type DisconnectHandler = (userId: string) => void | Promise<void>;
 @Injectable()
 export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AccessRevocationService.name);
-  private subscriber: ReturnType<RedisService['client']['duplicate']> | null = null;
+  private subscriber: Redis | null = null;
   private disconnectHandler: DisconnectHandler | null = null;
 
   constructor(private readonly redis: RedisService) {}
 
   onModuleInit() {
     try {
-      this.subscriber = this.redis.client.duplicate();
-      void this.subscriber.subscribe(AUTH_FORCE_DISCONNECT_CHANNEL);
+      // duplicate + db:0 + error listener ANTES de subscribe/operaciones.
+      this.subscriber = duplicateRedisClient(
+        this.redis.client,
+        'access_revocation_subscriber',
+        (message) => {
+          this.logger.warn(
+            JSON.stringify({
+              event: 'access_revocation_subscriber_error',
+              error: message,
+            }),
+          );
+        },
+      );
+
+      if (this.subscriber.options.db !== 0) {
+        this.logger.error(
+          JSON.stringify({
+            event: 'access_revocation_subscriber_db_invalid',
+            db: this.subscriber.options.db,
+          }),
+        );
+      }
+
       this.subscriber.on('message', (channel, message) => {
         if (channel !== AUTH_FORCE_DISCONNECT_CHANNEL) return;
         const userId = message?.trim();
@@ -36,7 +59,17 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
           );
         });
       });
+
+      void this.subscriber.subscribe(AUTH_FORCE_DISCONNECT_CHANNEL).catch((err) => {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'access_revocation_subscribe_failed',
+            error: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+      });
     } catch (err) {
+      this.subscriber = null;
       this.logger.warn(
         JSON.stringify({
           event: 'access_revocation_subscribe_failed',
@@ -47,14 +80,31 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy() {
-    if (this.subscriber) {
-      try {
-        await this.subscriber.unsubscribe(AUTH_FORCE_DISCONNECT_CHANNEL);
-        this.subscriber.disconnect();
-      } catch {
-        // ignore shutdown races
+    if (!this.subscriber) return;
+    const sub = this.subscriber;
+    this.subscriber = null;
+    try {
+      await sub.unsubscribe(AUTH_FORCE_DISCONNECT_CHANNEL);
+    } catch {
+      // ignore shutdown races
+    }
+    try {
+      sub.removeAllListeners('message');
+      sub.removeAllListeners('error');
+      // quit ordenado; fallback disconnect si el socket ya está roto
+      if (typeof sub.quit === 'function') {
+        await Promise.race([
+          sub.quit(),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
       }
-      this.subscriber = null;
+      sub.disconnect();
+    } catch {
+      try {
+        sub.disconnect();
+      } catch {
+        // ignore
+      }
     }
   }
 

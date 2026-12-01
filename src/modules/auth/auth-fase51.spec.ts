@@ -13,6 +13,9 @@ function sha256(v: string) {
 describe('FASE 5.1 — securityVersion + refresh race', () => {
   const accessSecret = 'test_access_secret_hs256';
   const refreshSecret = 'test_refresh_secret_hs256';
+  const accessRevocationStub = {
+    isRevoked: jest.fn().mockResolvedValue(false),
+  };
 
   function makeService(opts?: { passwordHash?: string }) {
     const tokens: any[] = [];
@@ -234,6 +237,7 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
     const strategy = new JwtStrategy(
       { getOrThrow: () => accessSecret } as any,
       prisma as any,
+      accessRevocationStub as any,
     );
     const payload = await jwt.verifyAsync(stale, {
       secret: accessSecret,
@@ -255,6 +259,7 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
           })),
         },
       } as any,
+      accessRevocationStub as any,
     );
     await expect(
       strategy.validate({ sub: 'u1', email: 'a@test.com', role: Role.USER } as any),
@@ -398,6 +403,7 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
           })),
         },
       } as any,
+      accessRevocationStub as any,
     );
     await expect(
       strategy.validate(await decodeAccess(jwt, a.accessToken) as any),
@@ -421,6 +427,7 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
           })),
         },
       } as any,
+      accessRevocationStub as any,
     );
     await expect(
       strategy.validate(await decodeAccess(jwt, stolen.accessToken) as any),
@@ -446,6 +453,7 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
           })),
         },
       } as any,
+      accessRevocationStub as any,
     );
     await expect(
       strategy.validate(await decodeAccess(jwt, stolen.accessToken) as any),

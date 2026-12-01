@@ -1,9 +1,11 @@
 import { Global, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import Redis from 'ioredis';
 import { REDIS_CLIENT } from './redis.constants';
 import { RedisService } from './redis.service';
-import { createRedisClient } from './redis-url.util';
+import {
+  createRedisClient,
+  createRedisClientFromOptions,
+} from './redis-url.util';
 
 @Global()
 @Module({
@@ -14,14 +16,11 @@ import { createRedisClient } from './redis-url.util';
       useFactory: (config: ConfigService) => {
         const url = config.get<string>('redis.url');
         if (url) return createRedisClient(url);
-        const client = new Redis({
-          host: config.get('redis.host'),
+        return createRedisClientFromOptions({
+          host: config.get<string>('redis.host'),
           port: config.get<number>('redis.port'),
-          password: config.get('redis.password'),
-          db: 0,
+          password: config.get<string>('redis.password'),
         });
-        client.on('error', () => {});
-        return client;
       },
     },
     RedisService,
