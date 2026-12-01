@@ -37,6 +37,17 @@ const FOCUS_MIGRATIONS = [
 
 const SAAS_MIGRATION = '20250625120000_saas_plans_and_banner';
 const OCTOBER_MIGRATION = '20261020154500_unpublish_magazine_demo_seeds';
+const MAGAZINE_SEED_MIGRATION = '20260719200000_magazine_editorials';
+
+/** Títulos exactos del INSERT demo en 20260719200000 (sin bar_id). No hay columna slug. */
+const MAGAZINE_DEMO_TITLES = [
+  'Penicillin',
+  'Zombie Tiki',
+  'B-52',
+  'Espresso Martini',
+  'French 75',
+  'Paloma Rosa',
+];
 
 const URL_ENV = 'DRINKQUEST_PROD_READONLY_DATABASE_URL';
 const HOST_ENV = 'DRINKQUEST_PROD_EXPECTED_HOST';
@@ -335,6 +346,17 @@ async function runSelfTests() {
     if (/DELETE\s+FROM/i.test(sql)) throw new Error('no debe DELETE');
   });
 
+  expectOk('seed magazine histórico inserta exactamente 6 demos conocidas', () => {
+    const sqlPath = path.join(migrationsRoot, MAGAZINE_SEED_MIGRATION, 'migration.sql');
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+    for (const t of MAGAZINE_DEMO_TITLES) {
+      if (!sql.includes(`'${t}'`)) throw new Error(`falta título demo ${t}`);
+    }
+    const valueRows = (sql.match(/gen_random_uuid\(\)/g) || []).length;
+    if (valueRows !== 6) throw new Error(`esperaba 6 gen_random_uuid, got ${valueRows}`);
+    if (MAGAZINE_DEMO_TITLES.length !== 6) throw new Error('lista demo ≠ 6');
+  });
+
   // No debe usar DATABASE_URL como fallback: simular que solo existe DATABASE_URL
   expectOk('no hay fallback a DATABASE_URL en lecturas explícitas', () => {
     const prev = process.env.DATABASE_URL;
@@ -480,6 +502,53 @@ async function runPredeployDetails(tx, localMap) {
   );
 }
 
+async function runMagazinePreview(tx) {
+  info('--- magazine-preview: published barless (SELECT only) ---');
+  info(`demo_seed_titles_expected=${MAGAZINE_DEMO_TITLES.join('|')}`);
+  info('schema_slug_column=absent');
+
+  const rows = await tx.$queryRaw`
+    SELECT
+      id::text AS id,
+      title,
+      published,
+      created_at
+    FROM "magazine_editorials"
+    WHERE "bar_id" IS NULL
+      AND "deleted_at" IS NULL
+      AND "published" = true
+    ORDER BY "created_at" ASC, title ASC
+  `;
+
+  info(`magazine_preview_count=${rows.length}`);
+  let knownDemo = 0;
+  let unknownTitle = 0;
+  for (const r of rows) {
+    const title = String(r.title || '');
+    const isDemo = MAGAZINE_DEMO_TITLES.includes(title);
+    if (isDemo) knownDemo += 1;
+    else unknownTitle += 1;
+    info(
+      `  id=${r.id} title=${JSON.stringify(title)} slug=n/a created_at=${iso(r.created_at)} published=${r.published} demo_seed_title=${isDemo}`,
+    );
+  }
+  info(`magazine_preview_known_demo_titles=${knownDemo}`);
+  info(`magazine_preview_unknown_titles=${unknownTitle}`);
+  if (unknownTitle > 0) {
+    info(
+      'magazine_preview_warn=hay títulos barless publicados fuera del set demo histórico — revisar antes de unpublish',
+    );
+  } else if (rows.length === 6 && knownDemo === 6) {
+    info(
+      'magazine_preview_status=ALL_SIX_MATCH_HISTORICAL_DEMO_SEEDS',
+    );
+  } else {
+    info(
+      `magazine_preview_status=PARTIAL_OR_COUNT_DIFF known=${knownDemo} total=${rows.length}`,
+    );
+  }
+}
+
 async function main() {
   if (process.argv.includes('--self-test')) {
     await runSelfTests();
@@ -487,6 +556,7 @@ async function main() {
   }
 
   const predeployDetails = process.argv.includes('--predeploy-details');
+  const magazinePreview = process.argv.includes('--magazine-preview');
 
   const rawUrl = readExplicitEnv(URL_ENV);
   if (!rawUrl) {
@@ -695,6 +765,9 @@ async function main() {
         if (predeployDetails) {
           await runPredeployDetails(tx, localMap);
         }
+        if (magazinePreview || predeployDetails) {
+          await runMagazinePreview(tx);
+        }
 
         // Política: fallidas / checksum / prod-only → exit 2.
         // Pendientes de las 5 foco son esperables pre-deploy.
@@ -718,7 +791,12 @@ async function main() {
           );
         }
       },
-      { timeout: STATEMENT_TIMEOUT_MS + (predeployDetails ? 10_000 : 5_000), maxWait: 5_000 },
+      {
+        timeout:
+          STATEMENT_TIMEOUT_MS +
+          (predeployDetails || magazinePreview ? 10_000 : 5_000),
+        maxWait: 5_000,
+      },
     );
   } catch (err) {
     exitCode = err && err.code === 'MIGRATION_DISCREPANCY' ? 2 : 1;

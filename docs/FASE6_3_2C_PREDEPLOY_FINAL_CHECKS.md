@@ -1,8 +1,7 @@
 # Fase 6.3.2C — Comprobaciones finales previas al despliegue
 
-**Estado:** preparación documental/técnica lista.  
-**Despliegue / merge / push:** **NO ejecutados** — esperar autorización explícita.  
-**Confirmación de prompt:** 7 apartados recibidos completos.
+**Estado: CERRADA** (2026-12-01) tras RO propietario @ `e336412`.  
+**Despliegue / merge / push:** no ejecutados en esta fase. Continuación: **6.3.2D** (Magazine).
 
 ## 1. Cierre Fase 6.3.2B
 
@@ -52,6 +51,16 @@ Interpretación esperada (a confirmar con salida del propietario):
 | Checksum exitoso vs local | igual a `a39a9d7e…` |
 
 **No** modificar `_prisma_migrations`. Si existe apply exitoso, el rolled_back histórico **no bloquea** el deploy.
+
+### Cierre SaaS (evidencia propietario)
+
+| Campo | Resultado |
+|-------|-----------|
+| `saas_row_count` | 2 |
+| `saas_rolled_back_rows` | 1 |
+| `saas_applied_ok_rows` | 1 |
+| Checksum apply exitoso | coincidente con local |
+| `saas_status` | **HAS_SUCCESSFUL_APPLY** → **RESUELTO** |
 
 ## 3. Migración octubre — `20261020154500_unpublish_magazine_demo_seeds`
 
