@@ -260,7 +260,7 @@ try {
   });
 
   console.log('[fixtures] OK');
-  console.log(`[fixtures] password_for_all=${PASSWORD}`);
+  console.log('[fixtures] password=REDACTED (ver constante FIX_PASSWORD en suite IT)');
   console.log(`[fixtures] ids_user=${IDS.user}`);
   console.log(`[fixtures] ids_third=${IDS.third}`);
   console.log(`[fixtures] ids_barOwner=${IDS.barOwner}`);

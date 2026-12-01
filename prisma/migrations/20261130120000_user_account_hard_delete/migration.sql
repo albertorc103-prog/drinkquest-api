@@ -1,4 +1,4 @@
-﻿-- DrinkQuest Fase 2.1 / 3.2: hard delete USER — outbox storage, auditoría, chat sender SetNull.
+-- DrinkQuest Fase 2.1 / 3.2: hard delete USER — outbox storage, auditoría, chat sender SetNull.
 -- Adaptada sobre B2 (f0ef74e): FKs de bars/reservations/qr/reports ya aplicadas en 20260924180000.
 -- NO aplicar a producción sin autorización explícita.
 

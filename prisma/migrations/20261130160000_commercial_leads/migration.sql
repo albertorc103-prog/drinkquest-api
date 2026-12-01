@@ -1,4 +1,4 @@
-﻿-- DrinkQuest Fase 4.1: solicitudes comerciales desde la web.
+-- DrinkQuest Fase 4.1: solicitudes comerciales desde la web.
 -- NO crear usuarios BAR / establecimientos / suscripciones.
 -- NO aplicar a producción sin autorización explícita.
 

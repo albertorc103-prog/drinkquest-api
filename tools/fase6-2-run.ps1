@@ -56,7 +56,8 @@ function Invoke-Native([string]$Label, [scriptblock]$Block) {
 }
 
 function Set-IsolationEnv {
-  # Aísla servicios externos: no producción.
+  # Aísla servicios externos: valores presentes en el proceso ganan sobre .env de Prisma.
+  # No dejar claves vacías/ausentes o .env de producción podría reaparecer.
   $pairs = @{
     'NODE_ENV'                    = 'test'
     'MAIL_ENABLED'                = 'false'
@@ -67,16 +68,21 @@ function Set-IsolationEnv {
     'ACCOUNT_DELETION_IT'         = '1'
     'COMMERCIAL_LEADS_IT'         = '1'
     'REDIS_URL'                   = 'redis://127.0.0.1:6399'
-    'BREVO_API_KEY'               = ''
-    'SMTP_HOST'                   = ''
-    'SMTP_USER'                   = ''
-    'SMTP_PASS'                   = ''
-    'FCM_PROJECT_ID'              = ''
-    'FIREBASE_CLIENT_EMAIL'       = ''
+    'BREVO_API_KEY'               = 'disabled-it'
+    'SMTP_HOST'                   = '127.0.0.1'
+    'SMTP_PORT'                   = '9'
+    'SMTP_USER'                   = 'disabled-it'
+    'SMTP_PASS'                   = 'disabled-it'
+    'FCM_PROJECT_ID'              = 'disabled-it'
+    'FIREBASE_CLIENT_EMAIL'       = 'disabled-it@example.test'
     'GOOGLE_APPLICATION_CREDENTIALS' = ''
     'MINIO_ENDPOINT'              = 'http://127.0.0.1:9'
     'MINIO_ACCESS_KEY'            = 'it-local-not-used'
     'MINIO_SECRET_KEY'            = 'it-local-not-used'
+    'AWS_ACCESS_KEY_ID'           = 'it-local-not-used'
+    'AWS_SECRET_ACCESS_KEY'       = 'it-local-not-used'
+    'STRIPE_SECRET_KEY'           = 'sk_test_disabled_it'
+    'STRIPE_WEBHOOK_SECRET'       = 'whsec_disabled_it'
     'SEED_ADMIN_EMAIL'            = 'it-admin@example.test'
     'SEED_ADMIN_PASSWORD'         = 'ItAdminPass123!'
     'SEED_ADMIN_RESET_PASSWORD'   = 'false'
@@ -183,10 +189,14 @@ try {
     node tools/fase6-2-fixtures.mjs
   }
 
-  # 6) Restaurar y aplicar 4 migraciones nuevas
+  # 6) Restaurar y aplicar 4 migraciones nuevas (BOM check obligatorio)
   Restore-HeldMigrations
   Assert-Identity 'before-new-migrate'
+  Invoke-Native 'bom-check-new-migrations' {
+    node tools/check-new-migration-bom.mjs
+  }
   Invoke-Native 'migrate-new-four' {
+    $env:DATABASE_URL = $env:DRINKQUEST_TEST_DATABASE_URL
     npx prisma migrate deploy
   }
 

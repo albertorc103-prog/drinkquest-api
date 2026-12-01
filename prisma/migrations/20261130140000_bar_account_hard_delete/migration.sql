@@ -1,4 +1,4 @@
-﻿-- DrinkQuest Fase 2.2 / 3.2: hard delete BAR — outbox suscripción, auditoría ampliada.
+-- DrinkQuest Fase 2.2 / 3.2: hard delete BAR — outbox suscripción, auditoría ampliada.
 -- Adaptada sobre B2: owner_user_id nullable ya aplicado en 20260924180000.
 -- NO aplicar a producción sin autorización explícita.
 -- NO cancela suscripciones reales en Stripe.
