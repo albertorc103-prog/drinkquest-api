@@ -54,8 +54,8 @@ $env:DRINKQUEST_PROD_EXPECTED_HOST = 'HOST-TAL-CUAL-EN-RENDER'
 $env:DRINKQUEST_PROD_EXPECTED_DATABASE = 'NOMBRE-DB'
 $env:DRINKQUEST_PROD_EXPECTED_USER = 'USER-LECTURA-O-EXTERNAL'
 
-# 4) Ejecutar diagnóstico
-node .\tools\fase6-3-production-migrations-readonly.mjs
+# 4) Diagnóstico (+ detalle saas/octubre en una sola TX READ ONLY)
+node .\tools\fase6-3-production-migrations-readonly.mjs --predeploy-details
 
 # 5) Limpiar secretos de la sesión
 Remove-Item Env:DRINKQUEST_PROD_READONLY_DATABASE_URL
@@ -64,7 +64,8 @@ Remove-Item Env:DRINKQUEST_PROD_EXPECTED_DATABASE
 Remove-Item Env:DRINKQUEST_PROD_EXPECTED_USER
 ```
 
-Pegar en el chat **solo** la salida del script (ya no incluye contraseñas). Si exit code = 2, hay discrepancias bloqueantes.
+Pegar en el chat **solo** la salida del script (ya no incluye contraseñas). Si exit code = 2, hay discrepancias bloqueantes.  
+Ver también `docs/FASE6_3_2C_PREDEPLOY_FINAL_CHECKS.md`.
 
 ## Códigos de salida
 

@@ -1,7 +1,8 @@
 # Fase 6.3.2B — Auditoría de checksums históricos de Prisma
 
-**Estado:** causa identificada; **despliegue sigue suspendido** hasta re-diagnóstico RO con checksum canónico.  
-**Prompt del propietario:** listado truncado en el ítem 17; los ítems 18–21 se inferieron por correlación exacta CRLF (ver §3).
+**Estado: CERRADA** (2026-12-01).  
+Re-diagnóstico RO del propietario con checksum canónico: **`checksum_mismatches=0`**. Las 21 discrepancias iniciales fueron **falsos positivos CRLF/LF**.  
+Despliegue: no autorizado en 6.3.2B; continuación en **6.3.2C**.
 
 ## 1. Hallazgos del diagnóstico RO (propietario)
 

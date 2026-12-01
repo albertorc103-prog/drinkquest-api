@@ -35,6 +35,9 @@ const FOCUS_MIGRATIONS = [
   '20261130210000_bar_deletion_assistance',
 ];
 
+const SAAS_MIGRATION = '20250625120000_saas_plans_and_banner';
+const OCTOBER_MIGRATION = '20261020154500_unpublish_magazine_demo_seeds';
+
 const URL_ENV = 'DRINKQUEST_PROD_READONLY_DATABASE_URL';
 const HOST_ENV = 'DRINKQUEST_PROD_EXPECTED_HOST';
 const DB_ENV = 'DRINKQUEST_PROD_EXPECTED_DATABASE';
@@ -296,6 +299,42 @@ async function runSelfTests() {
     }
   });
 
+  expectOk('agrupa filas Prisma por nombre (saas puede tener rolled_back + applied)', () => {
+    const groups = groupMigrationRows([
+      {
+        migration_name: SAAS_MIGRATION,
+        checksum: 'aaa',
+        finished_at: null,
+        rolled_back_at: new Date('2025-01-01'),
+        started_at: new Date('2025-01-01'),
+      },
+      {
+        migration_name: SAAS_MIGRATION,
+        checksum: 'bbb',
+        finished_at: new Date('2025-01-02'),
+        rolled_back_at: null,
+        started_at: new Date('2025-01-02'),
+      },
+    ]);
+    const rows = groups.get(SAAS_MIGRATION);
+    if (!rows || rows.length !== 2) throw new Error('esperaba 2 filas');
+    const ok = pickSuccessfulRow(rows);
+    if (!ok || String(ok.checksum) !== 'bbb') throw new Error('successful row incorrecta');
+  });
+
+  expectOk('SQL octubre es UPDATE condicional publicado+bar_id null', () => {
+    const sqlPath = path.join(
+      migrationsRoot,
+      OCTOBER_MIGRATION,
+      'migration.sql',
+    );
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+    if (!/UPDATE\s+"magazine_editorials"/i.test(sql)) throw new Error('tabla inesperada');
+    if (!/"bar_id"\s+IS\s+NULL/i.test(sql)) throw new Error('falta bar_id IS NULL');
+    if (!/"published"\s*=\s*true/i.test(sql)) throw new Error('falta published=true');
+    if (/DELETE\s+FROM/i.test(sql)) throw new Error('no debe DELETE');
+  });
+
   // No debe usar DATABASE_URL como fallback: simular que solo existe DATABASE_URL
   expectOk('no hay fallback a DATABASE_URL en lecturas explícitas', () => {
     const prev = process.env.DATABASE_URL;
@@ -356,11 +395,98 @@ async function runSelfTests() {
   process.exit(0);
 }
 
+function groupMigrationRows(migs) {
+  const byName = new Map();
+  for (const m of migs) {
+    const name = String(m.migration_name);
+    if (!byName.has(name)) byName.set(name, []);
+    byName.get(name).push(m);
+  }
+  return byName;
+}
+
+function pickSuccessfulRow(rows) {
+  if (!rows || rows.length === 0) return null;
+  return (
+    rows.find((r) => r.finished_at != null && r.rolled_back_at == null) || null
+  );
+}
+
+function iso(v) {
+  if (v == null) return 'null';
+  try {
+    return new Date(v).toISOString();
+  } catch {
+    return String(v);
+  }
+}
+
+async function runPredeployDetails(tx, localMap) {
+  info('--- predeploy-details: saas rolled_back ---');
+  const saasRows = await tx.$queryRaw`
+    SELECT
+      id::text AS id,
+      migration_name,
+      checksum,
+      started_at,
+      finished_at,
+      rolled_back_at,
+      applied_steps_count
+    FROM "_prisma_migrations"
+    WHERE migration_name = ${SAAS_MIGRATION}
+    ORDER BY started_at ASC NULLS LAST
+  `;
+  info(`saas_row_count=${saasRows.length}`);
+  const localSaas = localMap.get(SAAS_MIGRATION);
+  const localChecksum = localSaas ? localSaas.checksum : null;
+  info(`saas_local_checksum=${localChecksum || 'MISSING_LOCAL'}`);
+
+  let rolled = 0;
+  let appliedOk = 0;
+  for (const r of saasRows) {
+    const isRb = r.rolled_back_at != null;
+    const isOk = r.finished_at != null && r.rolled_back_at == null;
+    if (isRb) rolled += 1;
+    if (isOk) appliedOk += 1;
+    const checksumMatch =
+      localChecksum && r.checksum ? String(r.checksum) === localChecksum : false;
+    info(
+      `  row id=${r.id} finished=${iso(r.finished_at)} rolled_back=${iso(r.rolled_back_at)} steps=${r.applied_steps_count} checksum_match_local=${checksumMatch}`,
+    );
+    info(`    checksum=${r.checksum || 'null'}`);
+  }
+  info(`saas_rolled_back_rows=${rolled}`);
+  info(`saas_applied_ok_rows=${appliedOk}`);
+  if (appliedOk >= 1) {
+    info('saas_status=HAS_SUCCESSFUL_APPLY (rolled_back histórico no bloquea)');
+  } else if (rolled >= 1) {
+    info('saas_status=ONLY_ROLLED_BACK_NO_SUCCESS — revisar antes de deploy');
+  } else {
+    info('saas_status=NO_ROWS');
+  }
+
+  info('--- predeploy-details: october magazine unpublish impact (SELECT only) ---');
+  const impact = await tx.$queryRaw`
+    SELECT count(*)::int AS affected_published_barless
+    FROM "magazine_editorials"
+    WHERE "bar_id" IS NULL
+      AND "deleted_at" IS NULL
+      AND "published" = true
+  `;
+  const affected = Array.isArray(impact) ? impact[0].affected_published_barless : 0;
+  info(`october_affected_published_barless=${affected}`);
+  info(
+    'october_note=UPDATE sets published=false for bar_id IS NULL AND deleted_at IS NULL AND published=true; no DELETE; no PII printed',
+  );
+}
+
 async function main() {
   if (process.argv.includes('--self-test')) {
     await runSelfTests();
     return;
   }
+
+  const predeployDetails = process.argv.includes('--predeploy-details');
 
   const rawUrl = readExplicitEnv(URL_ENV);
   if (!rawUrl) {
@@ -475,25 +601,24 @@ async function main() {
           ORDER BY started_at ASC NULLS LAST, migration_name ASC
         `;
 
+        const byName = groupMigrationRows(migs);
         const applied = [];
         const failed = [];
         const rolledBack = [];
-        const byName = new Map();
 
-        for (const m of migs) {
-          const name = String(m.migration_name);
-          byName.set(name, m);
-          const finished = m.finished_at != null;
-          const rb = m.rolled_back_at != null;
-          if (rb) rolledBack.push(name);
-          else if (!finished) failed.push(name);
-          else applied.push(name);
+        for (const [name, rows] of byName) {
+          const ok = pickSuccessfulRow(rows);
+          const hasFailed = rows.some((r) => r.finished_at == null && r.rolled_back_at == null);
+          const hasRb = rows.some((r) => r.rolled_back_at != null);
+          if (ok) applied.push(name);
+          if (hasFailed) failed.push(name);
+          if (hasRb) rolledBack.push(name);
         }
 
         info(`prisma_migrations_rows=${migs.length}`);
-        info(`applied_ok=${applied.length}`);
+        info(`applied_ok_unique=${applied.length}`);
         info(`failed_unresolved=${failed.length}`);
-        info(`rolled_back=${rolledBack.length}`);
+        info(`rolled_back_names=${rolledBack.length}`);
 
         if (failed.length) {
           info('failed_list:');
@@ -509,20 +634,17 @@ async function main() {
         const prodExtra = [];
 
         for (const [name, meta] of localMap) {
-          const row = byName.get(name);
-          if (!row) {
-            pending.push(name);
+          if (name === '_meta') continue;
+          const rows = byName.get(name);
+          const ok = pickSuccessfulRow(rows);
+          if (!ok) {
+            // Sin apply exitoso: pendiente (aunque exista fila rolled_back).
+            if (!rows || !rows.some((r) => r.finished_at == null && r.rolled_back_at == null)) {
+              pending.push(name);
+            }
             continue;
           }
-          if (row.rolled_back_at != null) {
-            pending.push(name);
-            continue;
-          }
-          if (row.finished_at == null) {
-            // ya en failed
-            continue;
-          }
-          const remoteChecksum = String(row.checksum || '');
+          const remoteChecksum = String(ok.checksum || '');
           if (remoteChecksum && remoteChecksum !== meta.checksum) {
             checksumMismatch.push({
               name,
@@ -533,7 +655,7 @@ async function main() {
         }
 
         for (const name of byName.keys()) {
-          if (!localMap.has(name) && byName.get(name).finished_at != null && byName.get(name).rolled_back_at == null) {
+          if (!localMap.has(name) && pickSuccessfulRow(byName.get(name))) {
             prodExtra.push(name);
           }
         }
@@ -553,29 +675,35 @@ async function main() {
 
         info('focus_migrations:');
         for (const name of FOCUS_MIGRATIONS) {
-          const row = byName.get(name);
+          const rows = byName.get(name);
           const local = localMap.get(name);
+          const ok = pickSuccessfulRow(rows);
           let status = 'MISSING_IN_PROD';
-          if (row) {
-            if (row.rolled_back_at) status = 'ROLLED_BACK';
-            else if (!row.finished_at) status = 'FAILED_UNRESOLVED';
-            else if (local && row.checksum && row.checksum !== local.checksum) status = 'APPLIED_CHECKSUM_MISMATCH';
+          if (ok) {
+            if (local && ok.checksum && ok.checksum !== local.checksum) status = 'APPLIED_CHECKSUM_MISMATCH';
             else status = 'APPLIED_OK';
+          } else if (rows && rows.some((r) => r.finished_at == null && r.rolled_back_at == null)) {
+            status = 'FAILED_UNRESOLVED';
+          } else if (rows && rows.some((r) => r.rolled_back_at != null)) {
+            status = 'ROLLED_BACK_ONLY';
           } else if (!local) {
             status = 'MISSING_IN_CANDIDATE_AND_PROD';
           }
           info(`  ${name} => ${status}`);
         }
 
-        // Política brief: si hay discrepancias de checksum o fallidas → detener (exit 2).
-        // Pendientes de las 5 foco son esperables pre-deploy (reportar, exit 0 con resumen PENDING).
+        if (predeployDetails) {
+          await runPredeployDetails(tx, localMap);
+        }
+
+        // Política: fallidas / checksum / prod-only → exit 2.
+        // Pendientes de las 5 foco son esperables pre-deploy.
         if (failed.length > 0 || checksumMismatch.length > 0) {
           throw Object.assign(new Error('Discrepancias bloqueantes en migraciones'), {
             code: 'MIGRATION_DISCREPANCY',
           });
         }
 
-        // Discrepancia adicional: prod tiene migraciones aplicadas que el candidato no conoce
         if (prodExtra.length > 0) {
           throw Object.assign(
             new Error('Producción tiene migraciones aplicadas ausentes del candidato'),
@@ -590,7 +718,7 @@ async function main() {
           );
         }
       },
-      { timeout: STATEMENT_TIMEOUT_MS + 5_000, maxWait: 5_000 },
+      { timeout: STATEMENT_TIMEOUT_MS + (predeployDetails ? 10_000 : 5_000), maxWait: 5_000 },
     );
   } catch (err) {
     exitCode = err && err.code === 'MIGRATION_DISCREPANCY' ? 2 : 1;
