@@ -73,8 +73,16 @@ git merge --ff-only hotfix/redis-url-compat-fix
 git push origin main
 ```
 
-Sin force push.  
-SHA definitivo `origin/main`: confirmar con `git ls-remote` al cierre (sección actualizada post-push).
+Sin force push.
+
+```text
+git ls-remote origin refs/heads/main
+81050f9296fa7168952cad6c5ba3f6225f2143ea
+```
+
+**SHA definitivo `origin/main`:** `81050f9296fa7168952cad6c5ba3f6225f2143ea` (`81050f9`)  
+Runtime del fix: `077caf9` (ancestro). Tip validado offline: `0b1400e` (ancestro).  
+Candidato Manual Deploy: **`81050f9`**.
 
 ---
 
