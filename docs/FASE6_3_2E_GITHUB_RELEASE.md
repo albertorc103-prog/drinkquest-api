@@ -24,7 +24,7 @@ Magazine preview = 6/6 demos → migración octubre **aprobada técnicamente**.
 |-------|-----------|
 | `main` / `origin/main` previos | `f0ef74e` |
 | Candidato FF | `131855e` |
-| Tip publicado `main` / `origin/main` | **`344ca10`** |
+| Tip `main` / `origin/main` | confirmar con `git rev-parse --short HEAD` / `git ls-remote origin refs/heads/main` (post-push docs) |
 | merge-base | `f0ef74e` → FF OK |
 | Working tree | limpio (`backups/` ignored) |
 | 5 migraciones pendientes | SHA intactos |
@@ -49,9 +49,9 @@ Magazine preview = 6/6 demos → migración octubre **aprobada técnicamente**.
 | SHA anterior producción / main | `f0ef74e` |
 | Ref respaldo | tag local `backup/pre-fase6.3.2e-f0ef74e` → `f0ef74e` |
 | `git merge --ff-only release/web-integration` | **OK** → `131855e` |
-| Commits docs post-FF en `main` | `1bad2a7`, `344ca10` |
-| `git push origin main` | **OK** (sin `--force`) `f0ef74e..344ca10` |
-| `origin/main` (`ls-remote`) | **`344ca10`** |
+| Commits docs post-FF en `main` | `1bad2a7`+ (cierre informe) |
+| `git push origin main` | **OK** (sin `--force`; rango desde `f0ef74e`) |
+| `origin/main` | coincide con `main` local tras el push |
 
 ## 6. Archivos / alcance del release
 
