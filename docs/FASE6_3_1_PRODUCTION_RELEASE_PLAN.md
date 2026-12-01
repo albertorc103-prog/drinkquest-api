@@ -413,12 +413,12 @@ Por eso `SKIP_DB_SEED=1` y Auto-Deploy off son críticos.
 - [ ] Confirmar testers en APK 12 / 2.0.2.  
 - [ ] Autorizar explícitamente merge/push/deploy (continuación 6.3.2).
 
-### 8.1 Diagnóstico RO de migraciones (6.3.2A)
+### 8.1 Diagnóstico RO de migraciones (6.3.2A / 6.3.2B)
 
 Herramienta: `tools/fase6-3-production-migrations-readonly.mjs`  
 Solo usa `DRINKQUEST_PROD_READONLY_DATABASE_URL` (+ expected host/db/user). **No** lee `.env` ni `DATABASE_URL`.
 
-Identidad esperada: el propietario debe copiarla de **Render → drinkquest-db → Info / Connections** (host External, database name, user de **lectura** si existe) y confirmarla en la salida del script.
+**6.3.2B:** el primer RO reportó 21 checksum mismatches — **falsos positivos** por CRLF en working tree Windows vs blobs LF (ver `docs/FASE6_3_2B_CHECKSUM_AUDIT.md`). El comparador ahora usa checksum canónico (git blob / LF). **Despliegue suspendido** hasta re-RO con `checksum_mismatches=0`.
 
 Comando PowerShell 5.1: ver `docs/FASE6_3_2A_PROD_MIGRATIONS_READONLY.md`.
 

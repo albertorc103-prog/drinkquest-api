@@ -15,6 +15,7 @@
  * No ejecuta migrate/seed/DDL/DML de escritura.
  */
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -115,6 +116,20 @@ function assertMatchesExpected(identity, expected) {
   }
 }
 
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function normalizeLf(buf) {
+  const text = buf.toString('utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  return Buffer.from(text, 'utf8');
+}
+
+/**
+ * Checksum canónico para comparar con producción / Render:
+ * contenido del blob Git (LF vía .gitattributes) si existe; si no, WT normalizado a LF.
+ * Evita falsos positivos por CRLF del working tree en Windows.
+ */
 function listLocalMigrations() {
   const dirs = fs
     .readdirSync(migrationsRoot, { withFileTypes: true })
@@ -122,14 +137,43 @@ function listLocalMigrations() {
     .map((d) => d.name)
     .sort();
   const map = new Map();
+  let crlfWorkingTree = 0;
   for (const name of dirs) {
+    const rel = path.posix.join('prisma/migrations', name, 'migration.sql');
     const sqlPath = path.join(migrationsRoot, name, 'migration.sql');
     if (!fs.existsSync(sqlPath)) continue;
-    const content = fs.readFileSync(sqlPath);
-    // Prisma checksum = sha256 hex del contenido del archivo tal cual en disco.
-    const checksum = createHash('sha256').update(content).digest('hex');
-    map.set(name, { checksum, bytes: content.length });
+    const wt = fs.readFileSync(sqlPath);
+    const wtHasCr = wt.includes(0x0d);
+    if (wtHasCr) crlfWorkingTree += 1;
+    const checksumWt = sha256(wt);
+    const checksumLf = sha256(normalizeLf(wt));
+
+    let checksumGit = null;
+    let source = 'wt-lf-normalized';
+    try {
+      const blob = execFileSync('git', ['cat-file', '-p', `HEAD:${rel}`], {
+        cwd: repoRoot,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      checksumGit = sha256(blob);
+      source = 'git-blob';
+    } catch {
+      checksumGit = null;
+    }
+
+    const checksum = checksumGit || checksumLf;
+    map.set(name, {
+      checksum,
+      checksumWt,
+      checksumLf,
+      checksumGit,
+      source,
+      bytes: wt.length,
+      wtHasCr,
+      wtMatchesCanonical: checksumWt === checksum,
+    });
   }
+  map._meta = { crlfWorkingTree, total: map.size };
   return map;
 }
 
@@ -238,6 +282,17 @@ async function runSelfTests() {
   expectOk('candidato tiene las 5 migraciones foco', () => {
     for (const m of FOCUS_MIGRATIONS) {
       if (!locals.has(m)) throw new Error(`falta ${m}`);
+    }
+  });
+
+  expectOk('checksum canónico usa git-blob o LF (no CRLF crudo si difiere)', () => {
+    const sample = locals.get('20260713120000_bar_coordinates');
+    if (!sample) throw new Error('sample migration ausente');
+    if (sample.wtHasCr && sample.checksum === sample.checksumWt) {
+      throw new Error('checksum canónico no debería ser el WT CRLF');
+    }
+    if (sample.checksumGit && sample.checksum !== sample.checksumGit) {
+      throw new Error('checksum canónico debería preferir git-blob');
     }
   });
 
@@ -351,6 +406,14 @@ async function main() {
 
   const localMap = listLocalMigrations();
   info(`local_migrations=${localMap.size}`);
+  if (localMap._meta) {
+    info(`working_tree_crlf_files=${localMap._meta.crlfWorkingTree}`);
+    if (localMap._meta.crlfWorkingTree > 0) {
+      info(
+        'NOTA: hay migration.sql con CRLF en el working tree; la comparación usa blob Git/LF (canónico).',
+      );
+    }
+  }
 
   // Forzar ssl en el cliente si la URL ya lo pide (Prisma respeta sslmode).
   const prisma = new PrismaClient({
