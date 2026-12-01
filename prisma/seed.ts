@@ -15,7 +15,8 @@ async function seedDemoDrinksIfEmpty(): Promise<number> {
     await prisma.drinkCategory.upsert({
       where: { slug: cat.slug },
       create: cat,
-      update: { name: cat.name, sortOrder: cat.sortOrder },
+      // Existente: conservar name/sortOrder ya configurados.
+      update: {},
     });
   }
 
@@ -86,7 +87,8 @@ async function seedMissionsAndAchievements(): Promise<void> {
     await prisma.mission.upsert({
       where: { slug: m.slug },
       create: m,
-      update: m,
+      // Existente: no sobrescribir título/descripción/config personalizada.
+      update: {},
     });
   }
 
@@ -110,7 +112,8 @@ async function seedMissionsAndAchievements(): Promise<void> {
     await prisma.achievement.upsert({
       where: { slug: a.slug },
       create: a,
-      update: a,
+      // Existente: no sobrescribir título/descripción/config personalizada.
+      update: {},
     });
   }
 }
@@ -124,33 +127,59 @@ async function seedAdminUser(): Promise<string> {
   const adminEmail = process.env.SEED_ADMIN_EMAIL ?? 'admin@drinkquest.app';
   const adminPass = process.env.SEED_ADMIN_PASSWORD ?? 'ChangeMeAdmin123!';
   const resetPassword = process.env.SEED_ADMIN_RESET_PASSWORD === 'true';
-  const passwordHash = await hashPassword(adminPass);
   const existing = await prisma.user.findUnique({ where: { email: adminEmail } });
-  if (existing && existing.role === Role.USER) {
-    console.warn(
-      `⚠️  ${adminEmail} tenía rol USER; se actualizará a SUPER_ADMIN en este seed.`,
-    );
+
+  // Alta nueva: solo aquí se aplica el hash del bootstrap.
+  if (!existing) {
+    const passwordHash = await hashPassword(adminPass);
+    await prisma.user.create({
+      data: {
+        email: adminEmail,
+        passwordHash,
+        displayName: 'DrinkQuest Admin',
+        role: Role.SUPER_ADMIN,
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
+      },
+    });
+    console.log(`✅ Admin creado: ${adminEmail} rol=SUPER_ADMIN`);
+    return adminEmail;
   }
-  await prisma.user.upsert({
-    where: { email: adminEmail },
-    create: {
-      email: adminEmail,
-      passwordHash,
-      displayName: 'DrinkQuest Admin',
-      role: Role.SUPER_ADMIN,
-      emailVerified: true,
-      emailVerifiedAt: new Date(),
-    },
-    // Siempre fija rol admin (corrige cuentas USER/BAR creadas por error).
-    update: {
-      role: Role.SUPER_ADMIN,
-      displayName: 'DrinkQuest Admin',
-      emailVerified: true,
-      emailVerifiedAt: existing?.emailVerifiedAt ?? new Date(),
-      ...(resetPassword ? { passwordHash } : {}),
-    },
+
+  // Existente: no tocar passwordHash salvo SEED_ADMIN_RESET_PASSWORD=true.
+  // No degradar ni forzar displayName. Solo elevar USER → SUPER_ADMIN.
+  const update: {
+    role?: Role;
+    emailVerified?: boolean;
+    emailVerifiedAt?: Date | null;
+    passwordHash?: string;
+  } = {
+    emailVerified: true,
+    emailVerifiedAt: existing.emailVerifiedAt ?? new Date(),
+  };
+
+  if (existing.role === Role.USER || existing.role === Role.BAR) {
+    console.warn(
+      `⚠️  ${adminEmail} tenía rol ${existing.role}; se elevará a SUPER_ADMIN (sin reset de password salvo flag).`,
+    );
+    update.role = Role.SUPER_ADMIN;
+  }
+  // ADMIN / SUPER_ADMIN: conservar rol tal cual (permisos derivados del rol).
+
+  if (resetPassword) {
+    update.passwordHash = await hashPassword(adminPass);
+    console.warn(`⚠️  SEED_ADMIN_RESET_PASSWORD=true — password hash renovado para ${adminEmail}`);
+  }
+
+  await prisma.user.update({
+    where: { id: existing.id },
+    data: update,
   });
-  console.log(`✅ Admin listo: ${adminEmail} rol=SUPER_ADMIN (${existing ? 'actualizado' : 'creado'})`);
+  console.log(
+    `✅ Admin existente conservado: ${adminEmail} rol=${existing.role}` +
+      (update.role ? `→${update.role}` : '') +
+      (resetPassword ? ' (password reset)' : ' (password intacto)'),
+  );
   return adminEmail;
 }
 

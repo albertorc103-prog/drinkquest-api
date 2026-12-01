@@ -224,7 +224,8 @@ try {
   }
 
   Invoke-Native -Label 'jest-unit-related' -Block {
-    npx jest --testPathPattern='account-deletion|bar-account-deletion|commercial-lead|subscription-cancellation|subscription-provider|storage-deletion|cors.util' --runInBand --no-coverage
+    # Excluye *.integration.spec.ts y fuerza ACCOUNT_DELETION_IT/COMMERCIAL_LEADS_IT=0
+    node tools/jest-unit-related.mjs
   }
 
   Invoke-Native -Label 'prisma-validate' -Block { npx prisma validate }

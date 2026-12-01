@@ -226,9 +226,9 @@ try {
     npx jest --testPathPattern=account-deletion.integration --runInBand --no-coverage
   }
 
-  # 11) Unitarias relacionadas
+  # 11) Unitarias relacionadas (excluye integración PostgreSQL)
   Invoke-Native 'jest-unit-related' {
-    npx jest --testPathPattern='account-deletion|bar-account-deletion|commercial-lead|subscription-cancellation|subscription-provider|storage-deletion|cors.util' --runInBand --no-coverage
+    node tools/jest-unit-related.mjs
   }
 
   # 12) validate / generate / build
