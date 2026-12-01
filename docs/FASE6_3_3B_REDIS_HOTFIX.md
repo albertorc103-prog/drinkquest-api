@@ -109,7 +109,7 @@ Sin conexión a Redis de producción. Sin infra local nueva.
 ## 8. Commit local
 
 Rama: `hotfix/redis-db-zero`  
-Commit: (rellenar SHA tras `git commit`)  
+Commit: `2a2d4be35a7bd2ba864aecf0b5e88afa0a221b16` (`2a2d4be`)  
 Mensaje: `fix(redis): force db 0 and handle revocation subscriber errors`
 
 **No push. No merge a main.**
