@@ -67,23 +67,30 @@
  */
 
 const enabled = process.env.ACCOUNT_DELETION_IT === '1';
+const AUTHORIZED_IT_DATABASE = 'drinkquest_integration_test';
 
 function assertNotProductionDatabaseUrl(): void {
   const raw = process.env.DATABASE_URL ?? '';
   let host = '';
+  let database = '';
   try {
-    host = new URL(raw.replace(/^postgresql:/i, 'http:').replace(/^postgres:/i, 'http:')).hostname;
+    const u = new URL(raw.replace(/^postgresql:/i, 'http:').replace(/^postgres:/i, 'http:'));
+    host = u.hostname.toLowerCase();
+    database = decodeURIComponent(u.pathname.replace(/^\//, '').split('/')[0] || '');
   } catch {
     throw new Error('DATABASE_URL inválida para integración');
   }
-  const blocked =
-    /\.onrender\.com$/i.test(host) ||
-    /\.render\.com$/i.test(host) ||
-    /^dpg-/i.test(host) ||
-    host.includes('drinkquest-db') ||
-    process.env.NODE_ENV === 'production';
-  if (blocked) {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Refusing integration with NODE_ENV=production');
+  }
+  if (host.includes('drinkquest-db') || /drinkquest.*prod/i.test(host)) {
     throw new Error(`Refusing integration against production-like host: ${host}`);
+  }
+  // Render temporal IT: solo si el nombre de base es el autorizado.
+  if (database !== AUTHORIZED_IT_DATABASE) {
+    throw new Error(
+      `Refusing integration: expected database ${AUTHORIZED_IT_DATABASE}, got ${database || '(empty)'}`,
+    );
   }
 }
 

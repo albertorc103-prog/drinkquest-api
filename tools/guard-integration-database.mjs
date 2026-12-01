@@ -1,25 +1,25 @@
 /**
- * Impide que suites de integración destructivas usen DATABASE_URL de producción.
+ * Impide que suites/migraciones de integración usen la DB de producción.
+ *
+ * Permite explícitamente la base temporal autorizada:
+ *   database name = drinkquest_integration_test
+ * (aunque el host sea *.onrender.com / dpg-*), porque Fase 6.2 usa Postgres
+ * temporal en Render distinto del volumen drinkquest-db.
  *
  * Uso:
+ *   $env:DATABASE_URL = $env:DRINKQUEST_TEST_DATABASE_URL
+ *   $env:ACCOUNT_DELETION_IT = '1'
  *   node tools/guard-integration-database.mjs
- *   ACCOUNT_DELETION_IT=1 node tools/guard-integration-database.mjs && ...
  *
  * Override de emergencia (no usar en prod):
  *   ALLOW_DESTRUCTIVE_DATABASE=1
  */
-function safeHostFromDatabaseUrl(raw) {
-  if (!raw || typeof raw !== 'string') return null;
-  try {
-    const normalized = raw.replace(/^postgresql:/i, 'http:').replace(/^postgres:/i, 'http:');
-    return new URL(normalized).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
-const url = process.env.DATABASE_URL;
-const host = safeHostFromDatabaseUrl(url);
+import {
+  AUTHORIZED_IT_DATABASE,
+  isAuthorizedIntegrationTarget,
+  isBlockedProductionLikeHost,
+  parseDatabaseUrl,
+} from './db-url-identity.mjs';
 
 if (process.env.ALLOW_DESTRUCTIVE_DATABASE === '1') {
   console.warn(
@@ -28,41 +28,32 @@ if (process.env.ALLOW_DESTRUCTIVE_DATABASE === '1') {
   process.exit(0);
 }
 
-if (!host) {
+const identity = parseDatabaseUrl(process.env.DATABASE_URL);
+if (!identity.ok) {
   console.error('[guard-integration-database] DATABASE_URL ausente o inválida. Abortando.');
   process.exit(1);
 }
 
-const blockedPatterns = [
-  /\.render\.com$/i,
-  /\.onrender\.com$/i,
-  /^dpg-/i,
-];
+const { host, database } = identity;
 
-/** Hostnames/fragmentos típicos de drinkquest-db de producción. */
-const blockedExact = new Set(
-  (process.env.PRODUCTION_DATABASE_HOSTS || '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean),
-);
-
-const looksProdName =
-  /drinkquest.*prod/i.test(host) ||
-  /prod.*drinkquest/i.test(host) ||
-  host.includes('drinkquest-db');
-
-const blocked =
-  blockedPatterns.some((re) => re.test(host)) ||
-  blockedExact.has(host) ||
-  looksProdName ||
-  process.env.NODE_ENV === 'production';
-
-if (blocked) {
-  console.error('[guard-integration-database] BLOQUEADO: parece DATABASE_URL de producción.');
+if (isBlockedProductionLikeHost(host)) {
+  console.error('[guard-integration-database] BLOQUEADO: host con patrón de producción.');
   console.error(`[guard-integration-database] host=${host}`);
+  process.exit(1);
+}
+
+if (process.env.NODE_ENV === 'production') {
+  console.error('[guard-integration-database] BLOQUEADO: NODE_ENV=production.');
+  process.exit(1);
+}
+
+if (!isAuthorizedIntegrationTarget(identity)) {
   console.error(
-    '[guard-integration-database] Usa una instancia PostgreSQL 14+ aislada (cloud/CI) distinta de prod.',
+    '[guard-integration-database] BLOQUEADO: se requiere database exacta ' +
+      `"${AUTHORIZED_IT_DATABASE}" (recibido: "${database}" @ ${host}).`,
+  );
+  console.error(
+    '[guard-integration-database] Asigna DATABASE_URL solo desde DRINKQUEST_TEST_DATABASE_URL.',
   );
   process.exit(1);
 }
@@ -74,5 +65,7 @@ if (process.env.ACCOUNT_DELETION_IT !== '1' && process.env.COMMERCIAL_LEADS_IT !
   process.exit(1);
 }
 
-console.log(`[guard-integration-database] OK host=${host}`);
+console.log(
+  `[guard-integration-database] OK host=${host} database=${database} (IT autorizada)`,
+);
 process.exit(0);

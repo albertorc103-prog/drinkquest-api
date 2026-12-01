@@ -104,13 +104,14 @@ Riesgo de bloqueo: `ALTER COLUMN … DROP NOT NULL` en `chat_messages` (lock cor
 | Requisito | Detalle |
 |-----------|---------|
 | Versión | PostgreSQL **14+** |
-| Aislamiento | Host distinto de prod; no `*.onrender.com` / `dpg-*` / `drinkquest-db` |
+| Aislamiento | Distinto de prod (`drinkquest-db`). Fase 6.2 autoriza Postgres temporal Render con DB exacta `drinkquest_integration_test` |
 | Datos | Solo ficticios |
-| Env | `DATABASE_URL`, `ACCOUNT_DELETION_IT=1`, `COMMERCIAL_LEADS_IT=1`, `NODE_ENV=test` |
+| Env | `DRINKQUEST_TEST_DATABASE_URL` → copiar a `DATABASE_URL` solo en sesión IT; `ACCOUNT_DELETION_IT=1`; `NODE_ENV=test` |
+| Identidad | `node tools/verify-integration-database-identity.mjs` (solo lectura; no imprime secretos) |
 | Migrar | `node tools/guard-integration-database.mjs` luego `npx prisma migrate deploy` |
 | Tests | `ACCOUNT_DELETION_IT=1 npx jest --testPathPattern=account-deletion.integration --runInBand` |
-| Anti-prod | `guard-integration-database.mjs` + `guard-nonprod-database.mjs` + assert en `beforeAll` |
-| Limpieza | Destruir instancia IT o reset schema; nunca volumen prod |
+| Anti-prod | Guard exige nombre `drinkquest_integration_test`; bloquea `drinkquest-db` / `NODE_ENV=production` |
+| Limpieza | Destruir instancia IT temporal; nunca volumen prod |
 
 **No se contrató ni creó** ninguna instancia en esta fase.
 
