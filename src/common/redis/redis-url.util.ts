@@ -1,88 +1,208 @@
+import { createHash } from 'node:crypto';
+import { parse as legacyUrlParse } from 'node:url';
 import type { RedisOptions } from 'ioredis';
 import Redis from 'ioredis';
 
 export type DrinkQuestRedisOptions = RedisOptions & { db: 0 };
 
+export type RedisUrlParseMeta = {
+  scheme: 'redis' | 'rediss' | 'unknown';
+  tls: boolean;
+  hostPresent: boolean;
+  port: number;
+  hasUsername: boolean;
+  hasPassword: boolean;
+  /** Índice lógico detectado por el parser legacy (path/query); nunca se usa para SELECT. */
+  originalDb: string | null;
+  /** Siempre 0 en opciones efectivas. */
+  effectiveDb: 0;
+};
+
 /**
- * Render Redis / Upstash solo soportan DB 0.
- * URLs tipo redis://host:6379/22 o ?db=22 provocan
- * ERR Only 0th database is supported.
- *
+ * Render/Upstash solo soportan DB 0.
  * Nunca construir con `new Redis(urlString, { db: 0 })`:
- * ioredis aplica defaults() y el db de la URL gana sobre el objeto.
+ * ioredis `defaults()` hace que el db de la URL gane sobre el objeto.
+ *
+ * El parseo replica el contrato de `ioredis/built/utils.parseURL`
+ * (Node legacy `url.parse`), que acepta URLs que WHATWG rechaza.
  */
 
-function stripTrailingSlashes(value: string): string {
-  return value.replace(/\/+$/, '');
-}
-
-/**
- * Quita el índice lógico del path (`/22`, `/0`) y el query `db=`.
- * No registra ni devuelve secretos.
- */
-export function normalizeRedisUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  try {
-    const parsed = new URL(trimmed);
-    parsed.pathname = '';
-    parsed.searchParams.delete('db');
-    return stripTrailingSlashes(parsed.toString());
-  } catch {
-    return stripTrailingSlashes(
-      trimmed
-        .replace(/\/\d+(?=[?#]|$)/, '')
-        .replace(/([?&])db=\d+(&)?/i, (_, pre: string, post?: string) =>
-          post ? pre : '',
-        )
-        .replace(/\?$/, '')
-        .replace(/&&/g, '&'),
-    );
+export function sanitizeRedisUrlInput(rawUrl: string): string {
+  let s = String(rawUrl ?? '');
+  if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+  s = s.trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+    (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
+  ) {
+    s = s.slice(1, -1).trim();
   }
+  return s;
+}
+
+function detectScheme(sanitized: string): 'redis' | 'rediss' | 'unknown' {
+  if (/^rediss:\/\//i.test(sanitized)) return 'rediss';
+  if (/^redis:\/\//i.test(sanitized)) return 'redis';
+  return 'unknown';
 }
 
 /**
- * Opciones explícitas con db: 0. Única vía segura hacia ioredis.
- * Lanza si la URL no se puede interpretar (mejor fallar en boot que SELECT 22).
+ * Equivalente funcional a ioredis `parseURL` (misma base: legacy url.parse).
+ * No loguea ni expone secretos.
  */
-export function redisOptionsFromUrl(rawUrl: string): DrinkQuestRedisOptions {
-  const normalized = normalizeRedisUrl(rawUrl);
-  let parsed: URL;
+export function parseRedisUrlLikeIoredis(url: string): Record<string, unknown> {
+  let input = url;
+  let parsed = legacyUrlParse(input, true, true);
+  if (!parsed.slashes && input[0] !== '/') {
+    input = `//${input}`;
+    parsed = legacyUrlParse(input, true, true);
+  }
+
+  const query = (parsed.query || {}) as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+
+  if (parsed.auth) {
+    const index = parsed.auth.indexOf(':');
+    result.username = index === -1 ? parsed.auth : parsed.auth.slice(0, index);
+    result.password = index === -1 ? '' : parsed.auth.slice(index + 1);
+  }
+
+  if (parsed.pathname) {
+    if (parsed.protocol === 'redis:' || parsed.protocol === 'rediss:') {
+      if (parsed.pathname.length > 1) {
+        result.db = parsed.pathname.slice(1);
+      }
+    } else {
+      result.path = parsed.pathname;
+    }
+  }
+
+  if (parsed.host) {
+    result.host = parsed.hostname;
+  }
+  if (parsed.port) {
+    result.port = parsed.port;
+  }
+
+  if (typeof query.family === 'string') {
+    const intFamily = Number.parseInt(query.family, 10);
+    if (!Number.isNaN(intFamily)) {
+      result.family = intFamily;
+    }
+  }
+
+  // Igual que ioredis: query rellena campos ausentes (incl. db=).
+  for (const [key, value] of Object.entries(query)) {
+    if (result[key] === undefined) {
+      result[key] = value;
+    }
+  }
+
+  return result;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (value == null) return undefined;
+  const s = String(value);
+  return s.length > 0 ? s : undefined;
+}
+
+function asPort(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.trunc(value);
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number.parseInt(value, 10);
+    if (!Number.isNaN(n) && n > 0) return n;
+  }
+  return 6379;
+}
+
+function asFamily(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number.parseInt(value, 10);
+    if (!Number.isNaN(n)) return n;
+  }
+  return undefined;
+}
+
+/** Fingerprint no reversible para comparar secretos sin imprimirlos. */
+export function sensitiveFingerprint(value: string | undefined | null): string {
+  if (value == null || value === '') return 'empty';
+  return createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16);
+}
+
+/**
+ * Parseo compatible con ioredis. No usa WHATWG como puerta de fallo.
+ * No aplica decodeURIComponent (evita doble decodificación respecto al legacy parse).
+ */
+export function parseRedisUrlCompatible(rawUrl: string): {
+  options: DrinkQuestRedisOptions;
+  meta: RedisUrlParseMeta;
+} {
+  const sanitized = sanitizeRedisUrlInput(rawUrl);
+  if (!sanitized) {
+    throw new Error('redis_url_empty');
+  }
+
+  const scheme = detectScheme(sanitized);
+  let parsed: Record<string, unknown>;
   try {
-    parsed = new URL(normalized);
+    parsed = parseRedisUrlLikeIoredis(sanitized);
   } catch {
     throw new Error('redis_url_invalid');
   }
 
-  if (!parsed.hostname) {
+  const host = asNonEmptyString(parsed.host);
+  if (!host) {
     throw new Error('redis_url_missing_host');
   }
 
+  const username = asNonEmptyString(parsed.username);
+  const password = asNonEmptyString(parsed.password);
+  const port = asPort(parsed.port);
+  const family = asFamily(parsed.family);
+  const originalDb =
+    parsed.db != null && String(parsed.db).length > 0 ? String(parsed.db) : null;
+
+  const tls = scheme === 'rediss';
+  // tls: {} → TLS con verificación de certificados por defecto de Node.
+  // Nunca rejectUnauthorized: false.
+
   const options: DrinkQuestRedisOptions = {
-    host: parsed.hostname,
-    port: parsed.port ? parseInt(parsed.port, 10) : 6379,
+    host,
+    port,
     db: 0,
-    // Conservar comportamiento ioredis por defecto (reconexión).
-    // maxRetriesPerRequest permanece en default del cliente.
   };
+  if (username !== undefined) options.username = username;
+  if (password !== undefined) options.password = password;
+  if (family !== undefined) options.family = family;
+  if (tls) options.tls = {};
 
-  if (parsed.username) {
-    options.username = decodeURIComponent(parsed.username);
-  }
-  if (parsed.password) {
-    options.password = decodeURIComponent(parsed.password);
-  }
-  if (parsed.protocol === 'rediss:') {
-    options.tls = {};
-  }
+  return {
+    options,
+    meta: {
+      scheme,
+      tls,
+      hostPresent: true,
+      port,
+      hasUsername: username !== undefined,
+      hasPassword: password !== undefined,
+      originalDb,
+      effectiveDb: 0,
+    },
+  };
+}
 
-  // family / otros query params no sensibles conocidos
-  const family = parsed.searchParams.get('family');
-  if (family != null && family !== '') {
-    const n = Number.parseInt(family, 10);
-    if (!Number.isNaN(n)) options.family = n;
-  }
+/** Sanitización superficial; el parseo canónico es parseRedisUrlCompatible. */
+export function normalizeRedisUrl(rawUrl: string): string {
+  const sanitized = sanitizeRedisUrlInput(rawUrl);
+  return sanitized.replace(/\/\d+(?=[?#]|$)/, '').replace(/[?&]db=\d+/gi, '');
+}
 
-  return options;
+export function redisOptionsFromUrl(rawUrl: string): DrinkQuestRedisOptions {
+  return parseRedisUrlCompatible(rawUrl).options;
 }
 
 export function redisOptionsFromHostPort(input: {
@@ -104,7 +224,6 @@ export function redisOptionsFromHostPort(input: {
   return options;
 }
 
-/** Adjunta listener para evitar Unhandled error event; mensaje sin credenciales. */
 export function attachRedisErrorHandler(
   client: Redis,
   source: string,
@@ -112,12 +231,10 @@ export function attachRedisErrorHandler(
 ): void {
   client.on('error', (err: unknown) => {
     const message = err instanceof Error ? err.message : 'unknown';
-    // Nunca incluir host/password/URL.
     if (onError) {
       onError(message);
       return;
     }
-    // Fallback mínimo observable en stdout (Nest logger cubre el subscriber).
     // eslint-disable-next-line no-console
     console.warn(
       JSON.stringify({
@@ -133,11 +250,23 @@ export function createRedisClient(
   rawUrl: string,
   overrides: Omit<RedisOptions, 'db'> = {},
 ): Redis {
+  const { options: base } = parseRedisUrlCompatible(rawUrl);
   const options: DrinkQuestRedisOptions = {
-    ...redisOptionsFromUrl(rawUrl),
+    ...base,
     ...overrides,
     db: 0,
   };
+  if (base.tls) {
+    const tlsOverride = options.tls;
+    if (tlsOverride && typeof tlsOverride === 'object') {
+      const typed = tlsOverride as { rejectUnauthorized?: boolean };
+      if (typed.rejectUnauthorized === false) {
+        options.tls = { ...typed, rejectUnauthorized: true };
+      }
+    } else if (!tlsOverride) {
+      options.tls = {};
+    }
+  }
   const client = new Redis(options);
   attachRedisErrorHandler(client, 'primary');
   return client;
@@ -163,7 +292,6 @@ export function createRedisClientFromOptions(
   return client;
 }
 
-/** Duplica conservando db:0 y registra error antes de cualquier comando. */
 export function duplicateRedisClient(
   client: Redis,
   source = 'duplicate',
