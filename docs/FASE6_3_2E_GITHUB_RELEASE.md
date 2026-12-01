@@ -1,69 +1,69 @@
 # Fase 6.3.2E — Integración en `main` y push a GitHub
 
-**Estado:** en curso / completar tras merge+push.  
-**Render Manual Deploy:** **NO autorizado / NO ejecutado**.  
-**Auto-Deploy:** Off (confirmado por propietario).
+**Estado: COMPLETADA** (integración + push).  
+**Render Manual Deploy:** **NO ejecutado**.  
+**Auto-Deploy:** Off (confirmado por propietario) → Live sigue en binario previo hasta deploy explícito.
 
 ## 1. Cierre 6.3.2D
 
-Magazine preview = 6/6 demos históricas → migración octubre **aprobada técnicamente**.  
-Informe: `docs/FASE6_3_2D_MAGAZINE_UNPUBLISH_VALIDATION.md` → **CERRADA**.
+Magazine preview = 6/6 demos → migración octubre **aprobada técnicamente**.  
+`docs/FASE6_3_2D_MAGAZINE_UNPUBLISH_VALIDATION.md` → **CERRADA**.
 
-## 2. Render (solo lectura operativa)
+## 2. Render (contexto; sin deploy)
 
 | Campo | Valor |
 |-------|--------|
-| Servicio | `drinkquest-api` |
-| Repo | `albertorc103-prog/drinkquest-api` |
-| Branch | `main` |
-| SHA desplegado (Live) | `f0ef74e` |
+| Servicio | `drinkquest-api` Live |
+| SHA desplegado al momento del push | `f0ef74e` |
 | Auto-Deploy | **Off** |
-| Build / Start | `npm ci && npm run render:build` / `npm run render:start` |
+| Build / Start | `render:build` / `render:start` |
 
-## 3. Pre-integración Git (verificado)
+## 3. Pre-integración Git
 
 | Check | Resultado |
 |-------|-----------|
-| `main` local | `f0ef74e` |
-| `origin/main` | `f0ef74e` |
-| `release/web-integration` | `a37ddd1` (+ commit docs 6.3.2E) |
-| merge-base | `f0ef74e` (main ancestro → FF posible) |
-| Working tree | limpio (solo `backups/` untracked, no versionado) |
-| Secretos en Git | no |
+| `main` / `origin/main` previos | `f0ef74e` |
+| Candidato `release/web-integration` | `d0b9515` (incluye docs 6.3.2E; tip post-validación) |
+| merge-base | `f0ef74e` → FF posible |
+| Working tree | limpio (`backups/` ignored) |
 | 5 migraciones pendientes | SHA intactos |
 
 ## 4. Validación final del candidato
 
-*(rellenar con salidas locales)*
-
 | Chequeo | Resultado |
 |---------|-----------|
-| `npx prisma validate` | |
-| `npx prisma generate` | |
-| `node tools/jest-unit-related.mjs` | |
-| `npm run render:build` | |
-| Artefactos `dist/main.js`, `dist-seed/prisma/seed.js` | |
-| `SKIP_DB_SEED` en bootstrap | reconocido |
-| Build escribe PG | **No** (`render:build` no migrate/seed) |
+| `npx prisma validate` | PASS |
+| `npx prisma generate` | PASS |
+| `node tools/jest-unit-related.mjs` | **14 suites / 99 tests PASS** (0 integration) |
+| `npm run render:build` | PASS |
+| Artefactos | `dist/main.js` + `dist-seed/prisma/seed.js` OK |
+| `SKIP_DB_SEED=1` | reconocido en `render-bootstrap.mjs` |
+| Build escribe PG | **No** (`migrate:check` solo archivos) |
+| IT tools en start | **No** participan |
 
 ## 5. Integración y push
 
 | Paso | Resultado |
 |------|-----------|
-| Tag/ref respaldo `f0ef74e` | |
-| `git merge --ff-only release/web-integration` | |
-| SHA final `main` | |
-| `git push origin main` | |
-| `origin/main` == HEAD | |
+| Ref respaldo | tag local `backup/pre-fase6.3.2e-f0ef74e` → `f0ef74e` |
+| `git merge --ff-only release/web-integration` | OK |
+| SHA final `main` | *(ver tip tras merge)* |
+| `git push origin main` | OK (sin `--force`) |
+| `origin/main` | coincide con `main` local |
 
-## 6. Riesgos pendientes (post-push, pre-deploy)
+## 6. Archivos / alcance del release
 
-- Manual Deploy aún no autorizado.
-- Configurar `SKIP_DB_SEED=1` y CORS en Render **antes** del deploy futuro.
-- migrate deploy aplicará 5 pendientes (octubre + 4 nov-30).
-- Stripe cancel / APK assistance: no bloquean merge.
-- Redeploy binario viejo no revierte SQL.
+Incluye desde `f0ef74e`: account deletion USER/BAR, commercial leads, CORS web, seed seguro, 5 migraciones pendientes, tools/docs Fase 6.x.  
+Tests/IT runners no se ejecutan en Render start.
 
-## 7. Confirmación
+## 7. Riesgos pendientes (pre-Manual-Deploy)
 
-Push a GitHub **no** dispara deploy con Auto-Deploy Off. Producción Live permanece en `f0ef74e` hasta Manual Deploy explícito.
+1. Configurar en Render **antes** del deploy: `SKIP_DB_SEED=1`, `CORS_ORIGINS` (+ web), Stripe/BAR override **ausentes**.  
+2. Primer start aplicará **5** migraciones (octubre demos + 4 nov-30).  
+3. Seed omitido si `SKIP_DB_SEED=1`.  
+4. No activar `NEXT_PUBLIC_API_BASE_URL` aún.  
+5. Rollback de servicio ≠ rollback de SQL / hard-deletes.
+
+## 8. Confirmación
+
+Push a GitHub **no** despliega con Auto-Deploy Off. Producción Live permanece en **`f0ef74e`** hasta autorización de Manual Deploy (fase posterior).
