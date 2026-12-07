@@ -1,8 +1,47 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { ReportStatus, Role, SubscriptionPlan, SubscriptionStatus } from '@prisma/client';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
+import {
+  BarDeletionAssistanceStatus,
+  ReportStatus,
+  Role,
+  SubscriptionPlan,
+  SubscriptionStatus,
+} from '@prisma/client';
+import { AccessRevocationService } from '../../common/auth/access-revocation.service';
+import { RealtimeHub } from '../../common/realtime/realtime-hub.service';
 import { PrismaService } from '../../database/prisma.service';
 import { UsersService } from '../users/users.service';
+import {
+  AdminRolePolicyError,
+  ROLE_GOVERNANCE_ADVISORY_LOCK_KEY,
+  assertRoleHierarchyPolicy,
+  assertRoleTransitionInvariants,
+  auditEntityFingerprint,
+  isAdministrativeRole,
+  isUuidString,
+  isValidRoleValue,
+  toAdminUserRoleResponse,
+  userAccountAdvisoryLockKey,
+} from './admin-role-policy.util';
 import { mapAdminBarRow } from './mappers/admin-bar.mapper';
+
+export const ADMIN_USER_ROLE_SELECT = {
+  id: true,
+  email: true,
+  displayName: true,
+  role: true,
+  securityVersion: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
 
 const barAdminInclude = {
   owner: { select: { email: true, displayName: true } },
@@ -25,6 +64,8 @@ export class AdminService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly users: UsersService,
+    @Optional() private readonly realtime?: RealtimeHub,
+    @Optional() private readonly accessRevocation?: AccessRevocationService,
   ) {}
 
   async analytics() {
@@ -226,11 +267,357 @@ export class AdminService {
     return updated;
   }
 
-  async setUserRole(userId: string, role: Role) {
-    return this.prisma.user.update({ where: { id: userId }, data: { role } });
+  async setUserRole(actorUserId: string, userId: string, role: Role) {
+    const normalizedActorId = typeof actorUserId === 'string' ? actorUserId.trim() : '';
+    const normalizedTargetId = typeof userId === 'string' ? userId.trim() : '';
+
+    try {
+      if (!isUuidString(normalizedActorId)) {
+        throw new AdminRolePolicyError(
+          'invalid_actor',
+          HttpStatus.FORBIDDEN,
+          'No tienes permisos administrativos para modificar roles.',
+        );
+      }
+
+      if (!isUuidString(normalizedTargetId)) {
+        throw new AdminRolePolicyError(
+          'invalid_target_id',
+          HttpStatus.BAD_REQUEST,
+          'Identificador de usuario inválido.',
+        );
+      }
+
+      if (!isValidRoleValue(role)) {
+        throw new AdminRolePolicyError(
+          'invalid_role',
+          HttpStatus.BAD_REQUEST,
+          'role debe ser uno de: USER, BAR, ADMIN, SUPER_ADMIN',
+        );
+      }
+
+      const canonicalActorId = normalizedActorId.toLowerCase();
+      const canonicalTargetId = normalizedTargetId.toLowerCase();
+
+      if (canonicalActorId === canonicalTargetId) {
+        throw new AdminRolePolicyError(
+          'self_role_change_forbidden',
+          HttpStatus.FORBIDDEN,
+          'No se permite modificar el propio rol mediante esta ruta.',
+        );
+      }
+
+      const outcome = await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ROLE_GOVERNANCE_ADVISORY_LOCK_KEY})`;
+        const targetLockKey = userAccountAdvisoryLockKey(canonicalTargetId);
+        if (targetLockKey !== ROLE_GOVERNANCE_ADVISORY_LOCK_KEY) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(${targetLockKey})`;
+        }
+
+        const actor = await tx.user.findFirst({
+          where: { id: canonicalActorId, deletedAt: null },
+          select: { id: true, role: true },
+        });
+        if (!actor) {
+          throw new AdminRolePolicyError(
+            'invalid_actor',
+            HttpStatus.FORBIDDEN,
+            'No tienes permisos administrativos para modificar roles.',
+          );
+        }
+
+        const target = await tx.user.findFirst({
+          where: { id: canonicalTargetId, deletedAt: null },
+          select: ADMIN_USER_ROLE_SELECT,
+        });
+        if (!target) {
+          throw new AdminRolePolicyError(
+            'target_not_found',
+            HttpStatus.NOT_FOUND,
+            'Usuario no encontrado',
+            { actorRole: actor.role },
+          );
+        }
+
+        assertRoleHierarchyPolicy({
+          actorId: actor.id,
+          actorRole: actor.role,
+          targetId: target.id,
+          targetRole: target.role,
+          newRole: role,
+        });
+
+        if (target.role === role) {
+          return {
+            user: target,
+            changed: false as const,
+            actorRole: actor.role,
+            previousRole: target.role,
+            revokedRefreshTokens: 0,
+          };
+        }
+
+        const [activeSuperAdmins, activeBar, linkedBar, openAssistance] = await Promise.all([
+          target.role === Role.SUPER_ADMIN
+            ? tx.user.findMany({
+                where: { role: Role.SUPER_ADMIN, deletedAt: null },
+                select: { id: true },
+              })
+            : Promise.resolve([]),
+          role === Role.BAR
+            ? tx.bar.findFirst({
+                where: { ownerUserId: target.id, deletedAt: null, isActive: true },
+                select: {
+                  id: true,
+                  subscription: { select: { status: true } },
+                },
+              })
+            : Promise.resolve(null),
+          role !== Role.BAR
+            ? tx.bar.findFirst({
+                where: { ownerUserId: target.id },
+                select: { id: true },
+              })
+            : Promise.resolve(null),
+          role !== Role.BAR
+            ? tx.barDeletionAssistanceRequest.findFirst({
+                where: {
+                  userId: target.id,
+                  status: {
+                    in: [
+                      BarDeletionAssistanceStatus.OPEN,
+                      BarDeletionAssistanceStatus.IN_REVIEW,
+                    ],
+                  },
+                },
+                select: { id: true },
+              })
+            : Promise.resolve(null),
+        ]);
+
+        assertRoleTransitionInvariants({
+          actorRole: actor.role,
+          targetId: target.id,
+          targetRole: target.role,
+          newRole: role,
+          activeSuperAdminIds: activeSuperAdmins.map((u) => u.id),
+          activeBarForTarget: activeBar
+            ? {
+                id: activeBar.id,
+                subscriptionStatus: activeBar.subscription?.status ?? null,
+              }
+            : null,
+          hasAnyLinkedBar: linkedBar != null,
+          hasOpenDeletionAssistance: openAssistance != null,
+        });
+
+        const now = new Date();
+        const updatedCount = await tx.user.updateMany({
+          where: {
+            id: target.id,
+            deletedAt: null,
+            role: target.role,
+            securityVersion: target.securityVersion,
+          },
+          data: {
+            role,
+            securityVersion: { increment: 1 },
+          },
+        });
+        if (updatedCount.count !== 1) {
+          throw new AdminRolePolicyError(
+            'concurrent_modification_conflict',
+            HttpStatus.CONFLICT,
+            'El estado del usuario cambió concurrentemente. Reintenta la operación.',
+            { actorRole: actor.role, targetRole: target.role },
+          );
+        }
+
+        const revoked = await tx.refreshToken.updateMany({
+          where: { userId: target.id, revokedAt: null },
+          data: { revokedAt: now },
+        });
+
+        const updatedUser = await tx.user.findFirst({
+          where: { id: target.id, deletedAt: null },
+          select: ADMIN_USER_ROLE_SELECT,
+        });
+        if (!updatedUser) {
+          throw new AdminRolePolicyError(
+            'concurrent_modification_conflict',
+            HttpStatus.CONFLICT,
+            'El usuario dejó de estar activo durante la actualización.',
+            { actorRole: actor.role, targetRole: target.role },
+          );
+        }
+
+        if (target.role === Role.SUPER_ADMIN) {
+          const remainingSuperAdmins = await tx.user.count({
+            where: { role: Role.SUPER_ADMIN, deletedAt: null },
+          });
+          if (remainingSuperAdmins < 1) {
+            throw new AdminRolePolicyError(
+              'last_super_admin_protected',
+              HttpStatus.CONFLICT,
+              'No se puede cambiar el rol del último SUPER_ADMIN activo.',
+              { actorRole: actor.role, targetRole: target.role },
+            );
+          }
+        }
+
+        return {
+          user: updatedUser,
+          changed: true as const,
+          actorRole: actor.role,
+          previousRole: target.role,
+          revokedRefreshTokens: revoked.count,
+        };
+      });
+
+      if (!outcome.changed) {
+        this.logger.log(
+          JSON.stringify({
+            event: 'admin_user_role_unchanged',
+            actorIdHash: auditEntityFingerprint(canonicalActorId),
+            actorRole: outcome.actorRole,
+            targetIdHash: auditEntityFingerprint(outcome.user.id),
+            role: outcome.user.role,
+            timestamp: new Date().toISOString(),
+          }),
+        );
+        return toAdminUserRoleResponse(outcome.user);
+      }
+
+      try {
+        this.realtime?.disconnectUser(outcome.user.id);
+      } catch (disconnectErr) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'admin_role_change_local_disconnect_failed',
+            targetIdHash: auditEntityFingerprint(outcome.user.id),
+            error: disconnectErr instanceof Error ? disconnectErr.message : 'unknown',
+          }),
+        );
+      }
+
+      if (this.accessRevocation) {
+        try {
+          await this.accessRevocation.forceDisconnect(outcome.user.id);
+        } catch (distributedErr) {
+          this.logger.warn(
+            JSON.stringify({
+              event: 'admin_role_change_distributed_disconnect_failed',
+              targetIdHash: auditEntityFingerprint(outcome.user.id),
+              error: distributedErr instanceof Error ? distributedErr.message : 'unknown',
+            }),
+          );
+        }
+      }
+
+      this.logger.log(
+        JSON.stringify({
+          event: 'security_version_increment',
+          userIdHash: auditEntityFingerprint(outcome.user.id),
+          reason: 'admin_role_change',
+          securityVersion: outcome.user.securityVersion,
+        }),
+      );
+
+      this.logger.log(
+        JSON.stringify({
+          event: 'admin_user_role_changed',
+          actorIdHash: auditEntityFingerprint(canonicalActorId),
+          actorRole: outcome.actorRole,
+          targetIdHash: auditEntityFingerprint(outcome.user.id),
+          previousRole: outcome.previousRole,
+          newRole: outcome.user.role,
+          securityVersion: outcome.user.securityVersion,
+          revokedRefreshTokens: outcome.revokedRefreshTokens,
+          timestamp: new Date().toISOString(),
+        }),
+      );
+
+      return toAdminUserRoleResponse(outcome.user);
+    } catch (err) {
+      if (err instanceof AdminRolePolicyError) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'admin_user_role_rejected',
+            reason: err.reason,
+            actorIdHash: auditEntityFingerprint(normalizedActorId),
+            actorRole: err.context.actorRole ?? null,
+            targetIdHash: auditEntityFingerprint(normalizedTargetId),
+            targetRole: err.context.targetRole ?? null,
+            requestedRole: typeof role === 'string' ? role.slice(0, 32) : 'invalid',
+            timestamp: new Date().toISOString(),
+          }),
+        );
+        throw err.toHttpException();
+      }
+      throw err;
+    }
   }
 
-  async softDeleteUser(userId: string) {
-    return this.users.adminDeactivateUser(userId);
+  /**
+   * Desactivación administrativa (no expuesta por HTTP actualmente).
+   * Impide eliminar/desactivar cuentas ADMIN o SUPER_ADMIN (protegiendo siempre al último SUPER_ADMIN)
+   * o cuentas con establecimiento comercial vinculado sin pasar por el flujo de gobierno respectivo.
+   */
+  async softDeleteUser(userId: string, actorUserId?: string) {
+    const normalizedTargetId = typeof userId === 'string' ? userId.trim().toLowerCase() : '';
+    if (!isUuidString(normalizedTargetId)) {
+      throw new BadRequestException('Identificador de usuario inválido.');
+    }
+
+    if (actorUserId !== undefined) {
+      const normalizedActorId = actorUserId.trim().toLowerCase();
+      if (!isUuidString(normalizedActorId) || normalizedActorId === normalizedTargetId) {
+        throw new ForbiddenException('Operación administrativa no permitida.');
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ROLE_GOVERNANCE_ADVISORY_LOCK_KEY})`;
+      const targetLockKey = userAccountAdvisoryLockKey(normalizedTargetId);
+      if (targetLockKey !== ROLE_GOVERNANCE_ADVISORY_LOCK_KEY) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${targetLockKey})`;
+      }
+
+      if (actorUserId !== undefined) {
+        const actor = await tx.user.findFirst({
+          where: { id: actorUserId.trim().toLowerCase(), deletedAt: null },
+          select: { id: true, role: true },
+        });
+        if (!actor || !isAdministrativeRole(actor.role)) {
+          throw new ForbiddenException('No tienes permisos administrativos para esta acción.');
+        }
+      }
+
+      const target = await tx.user.findFirst({
+        where: { id: normalizedTargetId, deletedAt: null },
+        select: { id: true, role: true },
+      });
+      if (!target) {
+        throw new NotFoundException('Usuario no encontrado');
+      }
+
+      if (isAdministrativeRole(target.role)) {
+        throw new ForbiddenException(
+          'Las cuentas administrativas no pueden desactivarse directamente; un SUPER_ADMIN debe revocar primero su rol administrativo.',
+        );
+      }
+
+      const linkedBar = await tx.bar.findFirst({
+        where: { ownerUserId: target.id },
+        select: { id: true },
+      });
+      if (linkedBar || target.role === Role.BAR) {
+        throw new ConflictException(
+          'Las cuentas BAR o con establecimiento comercial vinculado requieren cierre comercial explícito.',
+        );
+      }
+    });
+
+    return this.users.adminDeactivateUser(normalizedTargetId);
   }
 }

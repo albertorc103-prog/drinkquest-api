@@ -1,6 +1,16 @@
-import { Body, Controller, Get, Param, Patch, Put, Query, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Put,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { ReportStatus, Role } from '@prisma/client';
+import { ReportStatus } from '@prisma/client';
 import { ApiAuthForbiddenResponses } from '../../common/decorators/api-auth-forbidden.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -11,6 +21,7 @@ import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { AdminService } from './admin.service';
 import { AdminBarsMenuService } from './admin-bars-menu.service';
 import { AdminSetBarMenuDto } from './dto/admin-set-bar-menu.dto';
+import { SetUserRoleDto } from './dto/set-user-role.dto';
 
 @ApiTags('admin')
 @ApiBearerAuth()
@@ -92,8 +103,15 @@ export class AdminController {
 
   @Patch('users/:id/role')
   @RequirePermissions(AuthPermission.MANAGE_USERS)
-  @ApiOperation({ summary: 'Cambiar rol de usuario (requiere manage_users)' })
-  setRole(@Param('id') id: string, @Body() body: { role: Role }) {
-    return this.admin.setUserRole(id, body.role);
+  @ApiOperation({
+    summary:
+      'Cambiar rol de usuario con control jerárquico (requiere manage_users; roles administrativos exclusivos de SUPER_ADMIN)',
+  })
+  setRole(
+    @CurrentUser() user: JwtPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: SetUserRoleDto,
+  ) {
+    return this.admin.setUserRole(user?.sub, id, body.role);
   }
 }
