@@ -9,6 +9,7 @@ import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { PrismaService } from '../../database/prisma.service';
 import { BarStripeCheckoutService } from '../payments/bar-stripe-checkout.service';
 import { CreateBarCheckoutDto } from '../payments/dto/create-bar-checkout.dto';
+import { SyncBarSubscriptionDto } from '../payments/dto/sync-bar-subscription.dto';
 import { BarAccessStateService } from '../subscriptions/bar-access-state.service';
 import { isExplorerPlan, normalizeSubscriptionPlan } from '../subscriptions/subscription-plan.util';
 import { BarsService } from './bars.service';
@@ -55,7 +56,7 @@ export class BarsController {
   })
   syncSubscription(
     @CurrentUser() user: JwtPayload,
-    @Body() body: { sessionId?: string },
+    @Body() body: SyncBarSubscriptionDto,
   ) {
     return this.stripeCheckout.syncSubscriptionFromStripe(user.sub, body?.sessionId);
   }

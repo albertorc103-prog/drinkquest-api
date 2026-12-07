@@ -1,6 +1,7 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  BarSubscription,
   SubscriptionEventType,
   SubscriptionPlan,
   SubscriptionStatus,
@@ -12,7 +13,24 @@ import {
   normalizeSubscriptionPlan,
   promotionsEnabledForPlan,
 } from '../subscriptions/subscription-plan.util';
+import {
+  STRIPE_OWNERSHIP_DENIED_MESSAGE,
+  StripeOwnershipError,
+  resolveConsistentBarId,
+  stripeMetadataValue,
+  stripeRefId,
+} from './stripe-ownership.util';
 import { planForStripePriceId } from './stripe-plan.util';
+
+/**
+ * - `webhook`: evento firmado por Stripe; `claimedBarId` viene de la Checkout Session.
+ * - `owner_sync`: BAR autenticado; `authorizedBarId` sale de PostgreSQL, nunca del cliente.
+ */
+export type StripeSyncContext =
+  | { source: 'webhook'; claimedBarId?: string | null }
+  | { source: 'owner_sync'; authorizedBarId: string };
+
+type OwnedSubscription = { barId: string; local: BarSubscription };
 
 @Injectable()
 export class StripeSubscriptionSyncService {
@@ -26,28 +44,11 @@ export class StripeSubscriptionSyncService {
 
   async applyStripeSubscription(
     stripeSub: Stripe.Subscription,
-    fallbackBarId?: string,
+    context: StripeSyncContext = { source: 'webhook' },
   ): Promise<void> {
-    const barId =
-      stripeSub.metadata?.barId ||
-      fallbackBarId ||
-      (await this.findBarIdByStripeCustomer(String(stripeSub.customer)));
-
-    if (!barId) {
-      this.logger.warn(
-        JSON.stringify({
-          event: 'stripe_subscription_orphan',
-          subscriptionId: stripeSub.id,
-          customerId: stripeSub.customer,
-        }),
-      );
-      return;
-    }
-
-    const local = await this.prisma.barSubscription.findUnique({ where: { barId } });
-    if (!local) {
-      throw new NotFoundException(`Suscripción local no encontrada para bar ${barId}`);
-    }
+    const owned = await this.resolveOwnedSubscription(stripeSub, context, 'throw');
+    if (!owned) return;
+    const { barId, local } = owned;
 
     const priceId = stripeSub.items.data[0]?.price?.id;
     const planFromPrice = priceId ? planForStripePriceId(priceId, this.config) : null;
@@ -72,7 +73,7 @@ export class StripeSubscriptionSyncService {
         plan,
         currentPeriodEnd,
         canceledAt,
-        stripeCustomerId: String(stripeSub.customer),
+        stripeCustomerId: stripeRefId(stripeSub.customer),
         stripeSubscriptionId: stripeSub.id,
         qrEnabled: accessAllowed,
         promoEnabled: accessAllowed && promotionsEnabledForPlan(plan),
@@ -86,13 +87,9 @@ export class StripeSubscriptionSyncService {
   }
 
   async markPastDue(stripeSub: Stripe.Subscription): Promise<void> {
-    const barId =
-      stripeSub.metadata?.barId ||
-      (await this.findBarIdByStripeCustomer(String(stripeSub.customer)));
-    if (!barId) return;
-
-    const local = await this.prisma.barSubscription.findUnique({ where: { barId } });
-    if (!local) return;
+    const owned = await this.resolveOwnedSubscription(stripeSub, { source: 'webhook' }, 'skip');
+    if (!owned) return;
+    const { barId, local } = owned;
 
     await this.subscriptions.mutate(
       barId,
@@ -108,12 +105,94 @@ export class StripeSubscriptionSyncService {
     );
   }
 
-  private async findBarIdByStripeCustomer(customerId: string): Promise<string | undefined> {
+  /**
+   * Resuelve el bar dueño de la suscripción Stripe usando solo lecturas.
+   * Reglas: referencias presentes (metadata, contexto, customer y subscription vinculados
+   * en PostgreSQL) deben coincidir; el barId del contexto por sí solo no basta; el customer
+   * debe coincidir con el vinculado localmente. Si algo falla, no se escribe nada.
+   */
+  private async resolveOwnedSubscription(
+    stripeSub: Stripe.Subscription,
+    context: StripeSyncContext,
+    onMissingLocal: 'throw' | 'skip',
+  ): Promise<OwnedSubscription | null> {
+    const customerId = stripeRefId(stripeSub.customer);
+    try {
+      const metadataBarId = stripeMetadataValue(stripeSub.metadata, 'barId');
+      const contextBarId =
+        context.source === 'owner_sync'
+          ? context.authorizedBarId
+          : context.claimedBarId?.trim() || null;
+      const [linkedByCustomer, linkedBySubscription] = await Promise.all([
+        this.findBarIdByStripeCustomer(customerId),
+        this.findBarIdByStripeSubscription(stripeSub.id),
+      ]);
+
+      const barId = resolveConsistentBarId(
+        [metadataBarId, contextBarId, linkedByCustomer, linkedBySubscription],
+        'subscription_bar_mismatch',
+      );
+      if (!barId) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'stripe_subscription_orphan',
+            subscriptionId: stripeSub.id,
+            customerId,
+          }),
+        );
+        return null;
+      }
+
+      const verifiable =
+        metadataBarId === barId || linkedByCustomer === barId || linkedBySubscription === barId;
+      if (!verifiable || !customerId) {
+        throw new StripeOwnershipError('subscription_unverifiable');
+      }
+
+      const local = await this.prisma.barSubscription.findUnique({ where: { barId } });
+      if (!local) {
+        if (onMissingLocal === 'skip') return null;
+        throw new NotFoundException(`Suscripción local no encontrada para bar ${barId}`);
+      }
+      if (local.stripeCustomerId && local.stripeCustomerId !== customerId) {
+        throw new StripeOwnershipError('subscription_customer_mismatch');
+      }
+
+      return { barId, local };
+    } catch (err) {
+      if (!(err instanceof StripeOwnershipError)) throw err;
+      this.logger.warn(
+        JSON.stringify({
+          event: 'stripe_ownership_rejected',
+          source: context.source,
+          reason: err.reason,
+          subscriptionId: stripeSub.id,
+          authorizedBarId: context.source === 'owner_sync' ? context.authorizedBarId : null,
+        }),
+      );
+      if (context.source === 'owner_sync') {
+        throw new ForbiddenException(STRIPE_OWNERSHIP_DENIED_MESSAGE);
+      }
+      return null;
+    }
+  }
+
+  private async findBarIdByStripeCustomer(customerId: string | null): Promise<string | null> {
+    if (!customerId) return null;
     const row = await this.prisma.barSubscription.findFirst({
       where: { stripeCustomerId: customerId },
       select: { barId: true },
     });
-    return row?.barId;
+    return row?.barId ?? null;
+  }
+
+  private async findBarIdByStripeSubscription(subscriptionId: string): Promise<string | null> {
+    if (!subscriptionId?.trim()) return null;
+    const row = await this.prisma.barSubscription.findFirst({
+      where: { stripeSubscriptionId: subscriptionId },
+      select: { barId: true },
+    });
+    return row?.barId ?? null;
   }
 
   private mapStripeStatus(raw: Stripe.Subscription.Status): SubscriptionStatus {

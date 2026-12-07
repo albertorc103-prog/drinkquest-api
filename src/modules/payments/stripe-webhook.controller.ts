@@ -10,6 +10,11 @@ import {
 import { ApiExcludeController } from '@nestjs/swagger';
 import { Request } from 'express';
 import Stripe from 'stripe';
+import {
+  StripeOwnershipError,
+  claimedBarIdFromCheckoutSession,
+  stripeRefId,
+} from './stripe-ownership.util';
 import { StripeService } from './stripe.service';
 import { StripeSubscriptionSyncService } from './stripe-subscription-sync.service';
 
@@ -48,9 +53,25 @@ export class StripeWebhookController {
     switch (event.type) {
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
-        if (session.mode === 'subscription' && session.subscription) {
-          const sub = await client.subscriptions.retrieve(String(session.subscription));
-          await this.sync.applyStripeSubscription(sub, session.metadata?.barId);
+        const subscriptionId = stripeRefId(session.subscription);
+        if (session.mode === 'subscription' && subscriptionId) {
+          let claimedBarId: string | null;
+          try {
+            claimedBarId = claimedBarIdFromCheckoutSession(session);
+          } catch (err) {
+            if (!(err instanceof StripeOwnershipError)) throw err;
+            this.logger.warn(
+              JSON.stringify({
+                event: 'stripe_ownership_rejected',
+                source: 'webhook',
+                reason: err.reason,
+                subscriptionId,
+              }),
+            );
+            break;
+          }
+          const sub = await client.subscriptions.retrieve(subscriptionId);
+          await this.sync.applyStripeSubscription(sub, { source: 'webhook', claimedBarId });
         }
         break;
       }

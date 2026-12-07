@@ -6,9 +6,19 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type Stripe from 'stripe';
 import { PrismaService } from '../../database/prisma.service';
 import { BarAccessStateService } from '../subscriptions/bar-access-state.service';
 import { normalizeSubscriptionPlan } from '../subscriptions/subscription-plan.util';
+import {
+  CheckoutSessionOwnerContext,
+  STRIPE_OWNERSHIP_DENIED_MESSAGE,
+  StripeOwnershipError,
+  StripeOwnershipFailureReason,
+  assertCheckoutSessionOwnership,
+  normalizeCheckoutSessionId,
+  stripeRefId,
+} from './stripe-ownership.util';
 import { stripePriceIdForPlan } from './stripe-plan.util';
 import { StripeService } from './stripe.service';
 import { StripeSubscriptionSyncService } from './stripe-subscription-sync.service';
@@ -98,7 +108,7 @@ export class BarStripeCheckoutService {
    * Sincroniza la suscripción local con Stripe (por si el webhook aún no llegó).
    * Útil justo después del deep link de checkout exitoso.
    */
-  async syncSubscriptionFromStripe(ownerUserId: string, checkoutSessionId?: string) {
+  async syncSubscriptionFromStripe(ownerUserId: string, checkoutSessionId?: string | null) {
     const stripe = this.stripe.requireClient();
     const bar = await this.prisma.bar.findFirst({
       where: { ownerUserId, deletedAt: null },
@@ -113,17 +123,37 @@ export class BarStripeCheckoutService {
     }
 
     let stripeSubId = local.stripeSubscriptionId ?? undefined;
+    let sessionCustomerId: string | null = null;
 
-    if (checkoutSessionId?.trim()) {
+    const sessionId = normalizeCheckoutSessionId(checkoutSessionId);
+    if (checkoutSessionId != null && checkoutSessionId !== '' && !sessionId) {
+      this.logger.warn(
+        JSON.stringify({ event: 'stripe_sync_session_id_ignored', barId: bar.id }),
+      );
+    }
+
+    if (sessionId) {
+      let session: Stripe.Checkout.Session | null = null;
       try {
-        const session = await stripe.checkout.sessions.retrieve(checkoutSessionId.trim());
-        if (session.subscription) {
-          stripeSubId = String(session.subscription);
-        }
+        session = await stripe.checkout.sessions.retrieve(sessionId);
       } catch (err) {
         this.logger.warn(
-          `No se pudo leer checkout session ${checkoutSessionId}: ${(err as Error).message}`,
+          JSON.stringify({
+            event: 'stripe_sync_session_unreadable',
+            barId: bar.id,
+            error: (err as Error).message,
+          }),
         );
+      }
+      if (session) {
+        this.assertSessionOwnedBy(session, {
+          barId: bar.id,
+          ownerUserId,
+          stripeCustomerId: local.stripeCustomerId,
+        });
+        sessionCustomerId = stripeRefId(session.customer);
+        const sessionSubId = stripeRefId(session.subscription);
+        if (sessionSubId) stripeSubId = sessionSubId;
       }
     }
 
@@ -141,7 +171,13 @@ export class BarStripeCheckoutService {
 
     if (stripeSubId) {
       const sub = await stripe.subscriptions.retrieve(stripeSubId);
-      await this.sync.applyStripeSubscription(sub, bar.id);
+      if (sessionCustomerId && stripeRefId(sub.customer) !== sessionCustomerId) {
+        this.rejectOwnership(bar.id, 'subscription_session_mismatch');
+      }
+      await this.sync.applyStripeSubscription(sub, {
+        source: 'owner_sync',
+        authorizedBarId: bar.id,
+      });
     } else {
       this.logger.warn(
         JSON.stringify({
@@ -153,6 +189,25 @@ export class BarStripeCheckoutService {
     }
 
     return this.accessState.getStateForOwner(ownerUserId);
+  }
+
+  private assertSessionOwnedBy(
+    session: Stripe.Checkout.Session,
+    expected: CheckoutSessionOwnerContext,
+  ): void {
+    try {
+      assertCheckoutSessionOwnership(session, expected);
+    } catch (err) {
+      if (err instanceof StripeOwnershipError) this.rejectOwnership(expected.barId, err.reason);
+      throw err;
+    }
+  }
+
+  private rejectOwnership(barId: string, reason: StripeOwnershipFailureReason): never {
+    this.logger.warn(
+      JSON.stringify({ event: 'stripe_ownership_rejected', source: 'owner_sync', reason, barId }),
+    );
+    throw new ForbiddenException(STRIPE_OWNERSHIP_DENIED_MESSAGE);
   }
 
   /** Evita que un usuario BAR pague por otro local (defensa en profundidad). */
