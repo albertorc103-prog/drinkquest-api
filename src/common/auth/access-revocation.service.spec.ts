@@ -1,7 +1,13 @@
+import { createHash } from 'node:crypto';
 import {
   AccessRevocationService,
   AUTH_FORCE_DISCONNECT_CHANNEL,
 } from './access-revocation.service';
+import {
+  canonicalSessionUserId,
+  shouldDisconnectSocketForVersion,
+  userAccountAdvisoryLockKey,
+} from './session-security.util';
 
 type SubHandler = (...args: unknown[]) => void;
 
@@ -72,7 +78,7 @@ function redisStub(store = new Map<string, string>()) {
   };
 }
 
-describe('AccessRevocationService', () => {
+describe('AccessRevocationService & session-security.util', () => {
   it('marca y consulta denylist Redis (clave auth:revoked:*)', async () => {
     const redis = redisStub();
     const service = new AccessRevocationService(redis as any);
@@ -80,6 +86,16 @@ describe('AccessRevocationService', () => {
     expect(await service.isRevoked('u1')).toBe(true);
     expect(await service.isRevoked('u2')).toBe(false);
     expect(service.revokedKey('u1')).toBe('auth:revoked:u1');
+  });
+
+  it('normaliza UUIDs en mayúsculas/minúsculas para evitar fugas por casing', async () => {
+    const redis = redisStub();
+    const service = new AccessRevocationService(redis as any);
+    const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const lower = upper.toLowerCase();
+    await service.markRevoked(upper, 60);
+    expect(await service.isRevoked(lower)).toBe(true);
+    expect(canonicalSessionUserId(upper)).toBe(lower);
   });
 
   it('clearRevoked elimina la denylist (rollback de eliminación fallida)', async () => {
@@ -105,7 +121,7 @@ describe('AccessRevocationService', () => {
     await expect(service.isRevoked('u1')).resolves.toBe(false);
   });
 
-  it('forceDisconnect publica y ejecuta handler local aunque publish falle', async () => {
+  it('forceDisconnect sin opciones publica texto plano compatible y ejecuta handler local aunque publish falle', async () => {
     const redis = redisStub();
     redis.client.publish = jest.fn().mockRejectedValue(new Error('pub fail'));
     const service = new AccessRevocationService(redis as any);
@@ -115,6 +131,77 @@ describe('AccessRevocationService', () => {
     expect(handler).toHaveBeenCalledWith('u9');
   });
 
+  it('forceDisconnect versionado publica sobre JSON con minSecurityVersion y propaga opciones a otras réplicas', async () => {
+    const bus = new Set<ReturnType<typeof buildSubscriberMock>>();
+    const redisA = redisStub();
+    const redisB = redisStub();
+    bus.add(redisA.subscriber);
+    bus.add(redisB.subscriber);
+
+    redisA.client.publish = jest.fn(async (channel: string, payload: string) => {
+      for (const sub of bus) {
+        sub.emit('message', channel, payload);
+      }
+      return bus.size;
+    });
+
+    const instanceA = new AccessRevocationService(redisA as any);
+    const instanceB = new AccessRevocationService(redisB as any);
+    const handlerA = jest.fn();
+    const handlerB = jest.fn();
+    instanceA.setDisconnectHandler(handlerA);
+    instanceB.setDisconnectHandler(handlerB);
+    instanceA.onModuleInit();
+    instanceB.onModuleInit();
+
+    await instanceA.forceDisconnect('user-77', {
+      minSecurityVersion: 4,
+      reason: 'logout_all',
+    });
+
+    // Instancia origen ejecuta exactamente 1 vez (deduplica su propio eco loopback)
+    expect(handlerA).toHaveBeenCalledTimes(1);
+    expect(handlerA).toHaveBeenCalledWith(
+      'user-77',
+      expect.objectContaining({ minSecurityVersion: 4, reason: 'logout_all' }),
+    );
+
+    // Instancia remota recibe el evento versionado por Redis Pub/Sub
+    expect(handlerB).toHaveBeenCalledTimes(1);
+    expect(handlerB).toHaveBeenCalledWith(
+      'user-77',
+      expect.objectContaining({ minSecurityVersion: 4, reason: 'logout_all' }),
+    );
+  });
+
+  it('subscriber ignora mensajes malformados o con minSecurityVersion inválido sin caerse', () => {
+    const redis = redisStub();
+    const service = new AccessRevocationService(redis as any);
+    const handler = jest.fn();
+    service.setDisconnectHandler(handler);
+    service.onModuleInit();
+
+    redis.subscriber.emit('message', AUTH_FORCE_DISCONNECT_CHANNEL, '{broken-json');
+    redis.subscriber.emit(
+      'message',
+      AUTH_FORCE_DISCONNECT_CHANNEL,
+      JSON.stringify({ v: 1, minSecurityVersion: 2 }),
+    );
+    redis.subscriber.emit(
+      'message',
+      AUTH_FORCE_DISCONNECT_CHANNEL,
+      JSON.stringify({ v: 1, userId: 'u1', minSecurityVersion: -1 }),
+    );
+    redis.subscriber.emit(
+      'message',
+      AUTH_FORCE_DISCONNECT_CHANNEL,
+      JSON.stringify({ v: 1, userId: 'u1', minSecurityVersion: 1.5 }),
+    );
+    redis.subscriber.emit('message', 'other:channel', 'u1');
+
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it('onModuleInit: duplicate con db 0, error listener antes de subscribe', () => {
     const redis = redisStub();
     const service = new AccessRevocationService(redis as any);
@@ -122,35 +209,24 @@ describe('AccessRevocationService', () => {
 
     expect(redis.client.duplicate).toHaveBeenCalledWith({ db: 0 });
     expect(redis.subscriber.options.db).toBe(0);
-    expect(redis.subscriber.on).toHaveBeenCalledWith(
-      'error',
-      expect.any(Function),
-    );
-    expect(redis.subscriber.subscribe).toHaveBeenCalledWith(
-      AUTH_FORCE_DISCONNECT_CHANNEL,
-    );
+    expect(redis.subscriber.on).toHaveBeenCalledWith('error', expect.any(Function));
+    expect(redis.subscriber.subscribe).toHaveBeenCalledWith(AUTH_FORCE_DISCONNECT_CHANNEL);
 
     const order = redis.subscriber.callOrder;
     const errorIdx = order.indexOf('on:error');
-    const subscribeIdx = order.findIndex((x: string) =>
-      x.startsWith('subscribe:'),
-    );
+    const subscribeIdx = order.findIndex((x: string) => x.startsWith('subscribe:'));
     expect(errorIdx).toBeGreaterThanOrEqual(0);
     expect(subscribeIdx).toBeGreaterThan(errorIdx);
   });
 
-  it('canal auth:force_disconnect dispara handler local', () => {
+  it('canal auth:force_disconnect legacy texto plano dispara handler local con 1 argumento', () => {
     const redis = redisStub();
     const service = new AccessRevocationService(redis as any);
     const handler = jest.fn();
     service.setDisconnectHandler(handler);
     service.onModuleInit();
 
-    redis.subscriber.emit(
-      'message',
-      AUTH_FORCE_DISCONNECT_CHANNEL,
-      'user-42',
-    );
+    redis.subscriber.emit('message', AUTH_FORCE_DISCONNECT_CHANNEL, 'user-42');
     expect(handler).toHaveBeenCalledWith('user-42');
   });
 
@@ -159,9 +235,7 @@ describe('AccessRevocationService', () => {
     const service = new AccessRevocationService(redis as any);
     service.onModuleInit();
     await service.onModuleDestroy();
-    expect(redis.subscriber.unsubscribe).toHaveBeenCalledWith(
-      AUTH_FORCE_DISCONNECT_CHANNEL,
-    );
+    expect(redis.subscriber.unsubscribe).toHaveBeenCalledWith(AUTH_FORCE_DISCONNECT_CHANNEL);
     expect(redis.subscriber.quit).toHaveBeenCalled();
     expect(redis.subscriber.disconnect).toHaveBeenCalled();
   });
@@ -177,5 +251,24 @@ describe('AccessRevocationService', () => {
     expect(payload).toContain('access_revocation_subscriber_error');
     expect(payload).toContain('Selected DB: 22');
     expect(payload).not.toMatch(/redis:\/\//i);
+  });
+
+  it('shouldDisconnectSocketForVersion preserva sesiones nuevas y desconecta anteriores', () => {
+    expect(shouldDisconnectSocketForVersion(0, undefined)).toBe(true);
+    expect(shouldDisconnectSocketForVersion(5, undefined)).toBe(true);
+    expect(shouldDisconnectSocketForVersion(undefined, 1)).toBe(true);
+    expect(shouldDisconnectSocketForVersion(2, 3)).toBe(true);
+    expect(shouldDisconnectSocketForVersion(3, 3)).toBe(false);
+    expect(shouldDisconnectSocketForVersion(4, 3)).toBe(false);
+  });
+
+  it('userAccountAdvisoryLockKey coincide exactamente con la semilla account-delete:${uuid}', () => {
+    const id = '11111111-2222-4333-8444-555555555555';
+    const expected =
+      Number.parseInt(
+        createHash('sha256').update(`account-delete:${id}`).digest('hex').slice(0, 8),
+        16,
+      ) | 0;
+    expect(userAccountAdvisoryLockKey(id.toUpperCase())).toBe(expected);
   });
 });

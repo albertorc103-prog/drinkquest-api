@@ -2,12 +2,20 @@ import {
   BadRequestException,
   Injectable,
   Logger,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Prisma, Role } from '@prisma/client';
 import { randomUUID } from 'crypto';
+import { AccessRevocationService } from '../../common/auth/access-revocation.service';
+import {
+  canonicalSessionUserId,
+  SessionRevocationReason,
+  sessionAuditFingerprint,
+  userAccountAdvisoryLockKey,
+} from '../../common/auth/session-security.util';
 import { RealtimeHub } from '../../common/realtime/realtime-hub.service';
 import { PrismaService } from '../../database/prisma.service';
 import {
@@ -58,6 +66,7 @@ export class AuthService {
     private readonly jwtBarClaims: JwtBarClaimsService,
     private readonly users: UsersService,
     private readonly realtime: RealtimeHub,
+    @Optional() private readonly accessRevocation?: AccessRevocationService,
   ) {}
 
   async register(dto: RegisterDto): Promise<AuthSessionResponseDto> {
@@ -203,17 +212,56 @@ export class AuthService {
       throw new UnauthorizedException('Refresh token inválido');
     }
 
+    if (await this.accessRevocation?.isRevoked(stored.userId)) {
+      throw new UnauthorizedException('Sesión revocada');
+    }
+
+    let verifiedRefresh: {
+      sub?: unknown;
+      type?: unknown;
+      fid?: unknown;
+      sv?: unknown;
+    };
     try {
-      await this.jwt.verifyAsync(refreshToken, {
+      verifiedRefresh = await this.jwt.verifyAsync(refreshToken, {
         secret: this.config.getOrThrow<string>('auth.refreshSecret'),
         algorithms: ['HS256'],
+        ignoreExpiration: false,
       });
     } catch {
       throw new UnauthorizedException('Refresh token inválido');
     }
 
-    // Rotación atómica: solo un request puede reclamar el token activo.
-    const session = await this.prisma.$transaction(async (tx) => {
+    if (
+      verifiedRefresh?.type !== 'refresh' ||
+      typeof verifiedRefresh?.sub !== 'string' ||
+      canonicalSessionUserId(verifiedRefresh.sub) !==
+        canonicalSessionUserId(stored.userId) ||
+      typeof verifiedRefresh?.fid !== 'string' ||
+      verifiedRefresh.fid !== stored.familyId ||
+      typeof verifiedRefresh?.sv !== 'number' ||
+      !Number.isInteger(verifiedRefresh.sv) ||
+      verifiedRefresh.sv < 0
+    ) {
+      // Corte limpio idéntico a JwtStrategy (FASE 5.1): un refresh legacy sin `sv`
+      // jamás puede recuperar ni acuñar credenciales tras una revocación o despliegue mixto.
+      throw new UnauthorizedException('Refresh token inválido');
+    }
+
+    const expectedSecurityVersion = verifiedRefresh.sv;
+
+    // Rotación atómica serializada contra cambios concurrentes de securityVersion / rol / baja.
+    const { tokens: session, liveUser } = await this.prisma.$transaction(async (tx) => {
+      await this.acquireUserSessionLock(tx, stored.userId);
+
+      const currentUser = await tx.user.findFirst({
+        where: { id: stored.user.id, deletedAt: null },
+        select: { id: true, email: true, role: true, securityVersion: true },
+      });
+      if (!currentUser || currentUser.securityVersion !== expectedSecurityVersion) {
+        throw new UnauthorizedException('Sesión invalidada');
+      }
+
       const claimed = await tx.refreshToken.updateMany({
         where: { id: stored.id, revokedAt: null },
         data: { revokedAt: new Date() },
@@ -227,10 +275,10 @@ export class AuthService {
       }
 
       const payload = await this.buildJwtPayload(
-        stored.user.id,
-        stored.user.email,
-        stored.user.role,
-        stored.user.securityVersion,
+        currentUser.id,
+        currentUser.email,
+        currentUser.role,
+        currentUser.securityVersion,
       );
       const tokens = await this.issueTokens(payload, stored.familyId, tx);
       const successor = await tx.refreshToken.findFirst({
@@ -243,22 +291,38 @@ export class AuthService {
           data: { replacedById: successor.id },
         });
       }
-      return tokens;
+
+      // Barrera post-emisión antes del COMMIT: si un flujo concurrente alteró
+      // securityVersion, rol o estado activo en paralelo (p. ej. mocks sin lock SQL),
+      // se aborta y revierte toda la transacción sin dejar sucesores activos.
+      const postCheckUser = await tx.user.findFirst({
+        where: { id: currentUser.id, deletedAt: null },
+        select: { role: true, securityVersion: true },
+      });
+      if (
+        !postCheckUser ||
+        postCheckUser.securityVersion !== expectedSecurityVersion ||
+        postCheckUser.role !== currentUser.role
+      ) {
+        throw new UnauthorizedException('Sesión invalidada');
+      }
+
+      return { tokens, liveUser: currentUser };
     });
 
     this.logger.log(
       JSON.stringify({
         event: 'auth_refresh',
-        userIdHash: stored.user.id.slice(0, 8),
-        role: stored.user.role,
+        userIdHash: liveUser.id.slice(0, 8),
+        role: liveUser.role,
       }),
     );
     return {
       ...session,
       user: toAuthUserSummary({
-        id: stored.user.id,
-        email: stored.user.email,
-        role: stored.user.role,
+        id: liveUser.id,
+        email: liveUser.email,
+        role: liveUser.role,
       }),
     };
   }
@@ -328,17 +392,20 @@ export class AuthService {
   }
 
   async logoutAll(userId: string): Promise<{ ok: true; revoked: number }> {
-    const result = await this.bumpSecurityAndRevokeAll(userId, 'logout_all');
+    const { revokedCount, securityVersion } = await this.bumpSecurityAndRevokeAll(
+      userId,
+      'logout_all',
+    );
     await this.prisma.deviceToken.deleteMany({ where: { userId } });
-    this.realtime.disconnectUser(userId);
+    await this.notifySessionRevocation(userId, securityVersion, 'logout_all');
     this.logger.log(
       JSON.stringify({
         event: 'logout_all',
         userIdHash: userId.slice(0, 8),
-        revoked: result,
+        revoked: revokedCount,
       }),
     );
-    return { ok: true, revoked: result };
+    return { ok: true, revoked: revokedCount };
   }
 
   async changePassword(
@@ -358,25 +425,29 @@ export class AuthService {
       throw new BadRequestException('La nueva contraseña debe tener al menos 8 caracteres.');
     }
     const passwordHash = await hashPassword(newPassword);
-    await this.prisma.$transaction(async (tx) => {
-      await tx.user.update({
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await this.acquireUserSessionLock(tx, userId);
+      const nextUser = await tx.user.update({
         where: { id: userId },
         data: {
           passwordHash,
           securityVersion: { increment: 1 },
         },
+        select: { securityVersion: true },
       });
       await tx.refreshToken.updateMany({
         where: { userId, revokedAt: null },
         data: { revokedAt: new Date() },
       });
+      return nextUser;
     });
-    this.realtime.disconnectUser(userId);
+    const nextSecurityVersion = updated?.securityVersion ?? user.securityVersion + 1;
+    await this.notifySessionRevocation(userId, nextSecurityVersion, 'password_change');
     this.logger.log(
       JSON.stringify({
         event: 'password_change_sessions_revoked',
         userIdHash: userId.slice(0, 8),
-        securityVersion: user.securityVersion + 1,
+        securityVersion: nextSecurityVersion,
       }),
     );
     this.logger.log(
@@ -384,10 +455,10 @@ export class AuthService {
         event: 'security_version_increment',
         userIdHash: userId.slice(0, 8),
         reason: 'password_change',
-        securityVersion: user.securityVersion + 1,
+        securityVersion: nextSecurityVersion,
       }),
     );
-    // Sesión nueva limpia; cliente debe persistir tokens.
+    // Sesión nueva limpia (`sv === nextSecurityVersion`); no se ve afectada por la revocación anterior.
     return this.issueTokensForUser(user.id, user.email, user.role);
   }
 
@@ -434,6 +505,7 @@ export class AuthService {
     }
     const passwordHash = await hashPassword(newPassword);
     const updated = await this.prisma.$transaction(async (tx) => {
+      await this.acquireUserSessionLock(tx, row.userId);
       const user = await tx.user.update({
         where: { id: row.userId },
         data: {
@@ -454,7 +526,7 @@ export class AuthService {
       });
       return user;
     });
-    this.realtime.disconnectUser(row.userId);
+    await this.notifySessionRevocation(row.userId, updated.securityVersion, 'password_reset');
     this.logger.log(
       JSON.stringify({
         event: 'password_reset_sessions_revoked',
@@ -641,8 +713,9 @@ export class AuthService {
     const refreshExpires = this.config.get<string>('auth.refreshExpires', '7d');
     const family = familyId ?? randomUUID();
 
+    const effectiveSv = payload.sv ?? 0;
     const accessToken = await this.jwt.signAsync(
-      { ...payload, role: payload.role, sv: payload.sv ?? 0 },
+      { ...payload, role: payload.role, sv: effectiveSv },
       {
         secret: accessSecret,
         algorithm: 'HS256',
@@ -650,7 +723,7 @@ export class AuthService {
       },
     );
     const refreshToken = await this.jwt.signAsync(
-      { sub: payload.sub, type: 'refresh', fid: family, jti: randomUUID() },
+      { sub: payload.sub, type: 'refresh', fid: family, jti: randomUUID(), sv: effectiveSv },
       {
         secret: refreshSecret,
         algorithm: 'HS256',
@@ -686,8 +759,12 @@ export class AuthService {
   }
 
   /** Incrementa securityVersion y revoca todos los refresh (eventos de seguridad globales). */
-  private async bumpSecurityAndRevokeAll(userId: string, reason: string): Promise<number> {
+  private async bumpSecurityAndRevokeAll(
+    userId: string,
+    reason: string,
+  ): Promise<{ revokedCount: number; securityVersion: number }> {
     const result = await this.prisma.$transaction(async (tx) => {
+      await this.acquireUserSessionLock(tx, userId);
       const user = await tx.user.update({
         where: { id: userId },
         data: { securityVersion: { increment: 1 } },
@@ -705,9 +782,69 @@ export class AuthService {
           securityVersion: user.securityVersion,
         }),
       );
-      return revoked.count;
+      return {
+        revokedCount: revoked.count,
+        securityVersion: user.securityVersion,
+      };
     });
     return result;
+  }
+
+  /**
+   * Adquiere el advisory lock transaccional por cuenta (`account-delete:${canonicalUserId}`)
+   * cuando el cliente soporta `$executeRaw`, serializando `refresh`, `logoutAll`,
+   * `changePassword`, `resetPassword`, `setUserRole` y eliminación de cuentas sin ciclos.
+   */
+  private async acquireUserSessionLock(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ): Promise<void> {
+    if (typeof (tx as { $executeRaw?: unknown }).$executeRaw !== 'function') {
+      return;
+    }
+    const lockKey = userAccountAdvisoryLockKey(userId);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockKey})`;
+  }
+
+  /**
+   * Notifica revocación de sesiones por versión (`minSecurityVersion`) tanto localmente
+   * (`RealtimeHub`) como a todas las réplicas (`AccessRevocationService` vía Redis Pub/Sub),
+   * sin reutilizar la denylist de eliminación definitiva (`markRevoked`) para no bloquear
+   * logins nuevos legítimos.
+   */
+  private async notifySessionRevocation(
+    userId: string,
+    minSecurityVersion: number,
+    reason: SessionRevocationReason,
+  ): Promise<void> {
+    const options = { minSecurityVersion, reason };
+    try {
+      this.realtime.disconnectUser(userId, options);
+    } catch (localErr) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'auth_session_local_disconnect_failed',
+          reason,
+          userIdHash: sessionAuditFingerprint(userId),
+          error: localErr instanceof Error ? localErr.message : 'unknown',
+        }),
+      );
+    }
+
+    if (this.accessRevocation) {
+      try {
+        await this.accessRevocation.forceDisconnect(userId, options);
+      } catch (distributedErr) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'auth_session_distributed_disconnect_failed',
+            reason,
+            userIdHash: sessionAuditFingerprint(userId),
+            error: distributedErr instanceof Error ? distributedErr.message : 'unknown',
+          }),
+        );
+      }
+    }
   }
 
   private parseExpiry(exp: string): number {

@@ -1,4 +1,11 @@
-import { ForbiddenException, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  UseFilters,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import {
@@ -6,24 +13,77 @@ import {
   MessageBody,
   OnGatewayConnection,
   OnGatewayDisconnect,
+  OnGatewayInit,
   SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
+  WsException,
 } from '@nestjs/websockets';
-import { Server, Socket } from 'socket.io';
+import { Role } from '@prisma/client';
+import { Namespace, Server, Socket } from 'socket.io';
 import { AccessRevocationService } from '../common/auth/access-revocation.service';
-import { RealtimeHub } from '../common/realtime/realtime-hub.service';
+import {
+  canonicalSessionUserId,
+  ForceDisconnectOptions,
+  sessionAuditFingerprint,
+} from '../common/auth/session-security.util';
+import {
+  leaveAllManagedRooms,
+  RecipientValidationResult,
+  RealtimeHub,
+} from '../common/realtime/realtime-hub.service';
 import { RedisService } from '../common/redis/redis.service';
 import { ChatService } from '../modules/chat/chat.service';
 import { UsersService } from '../modules/users/users.service';
+import { WsGatewayExceptionFilter } from './ws-gateway-exception.filter';
+
+const VALID_ROLES = new Set<string>(Object.values(Role));
+const BEARER_HEADER_REGEX = /^Bearer\s+(\S+)$/i;
+const MAX_PENDING_EVENTS_PER_SOCKET = 32;
+const MAX_NODE_TIMEOUT_MS = 2_147_483_647;
+
+export interface SocketSessionState {
+  userId: string;
+  role: Role;
+  securityVersion: number;
+  /** Epoch en segundos (`exp` obligatorio del access JWT). */
+  tokenExp: number;
+  authenticatedAtMs: number;
+  revoked: boolean;
+  presenceCleaned: boolean;
+  pendingEvents: number;
+  eventTail: Promise<void>;
+  expiryTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface WsHandshakeError extends Error {
+  data?: { code: string; message: string };
+}
+
+function createWsHandshakeError(code: string, message: string): WsHandshakeError {
+  const err = new Error(message) as WsHandshakeError;
+  err.data = { code, message };
+  return err;
+}
 
 /** CORS de Socket.IO se configura en ConfigurableIoAdapter (main.ts) desde CORS_ORIGINS. */
+@UseFilters(WsGatewayExceptionFilter)
 @WebSocketGateway({ namespace: '/chat' })
-export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit {
+export class ChatGateway
+  implements
+    OnGatewayInit,
+    OnGatewayConnection,
+    OnGatewayDisconnect,
+    OnModuleInit,
+    OnModuleDestroy
+{
   @WebSocketServer()
-  server!: Server;
+  server!: Server | Namespace;
 
   private readonly logger = new Logger(ChatGateway.name);
+  private readonly attachedServers = new WeakSet<object>();
+  private readonly socketStates = new WeakMap<Socket, SocketSessionState>();
+  private readonly activeStatesBySocketId = new Map<string, { socket: Socket; state: SocketSessionState }>();
 
   constructor(
     private readonly jwt: JwtService,
@@ -35,75 +95,200 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     private readonly accessRevocation: AccessRevocationService,
   ) {}
 
+  afterInit(server: Server | Namespace) {
+    this.server = server;
+    this.attachServerHooks(server);
+    this.registerRealtimeSecurityHooks();
+  }
+
   onModuleInit() {
-    this.realtime.setServer(this.server);
-    this.accessRevocation.setDisconnectHandler(async (userId) => {
-      this.realtime.disconnectUser(userId);
-      await this.redis.client.del(`online:${userId}`);
+    if (this.server) {
+      this.attachServerHooks(this.server);
+    }
+    this.registerRealtimeSecurityHooks();
+    this.accessRevocation.setDisconnectHandler(async (userId, options) => {
+      await this.handleDistributedDisconnect(userId, options);
     });
   }
 
-  async handleConnection(client: Socket) {
+  onModuleDestroy() {
+    for (const { state } of this.activeStatesBySocketId.values()) {
+      this.clearExpiryTimer(state);
+    }
+    this.activeStatesBySocketId.clear();
+    this.realtime.clearAllTrackedSockets();
+    this.realtime.setRecipientSessionValidator(null);
+    this.realtime.setSocketEvictor(null);
+  }
+
+  private registerRealtimeSecurityHooks(): void {
+    this.realtime.setSocketEvictor(async (socket, reason) => {
+      await this.evictRevokedSocket(socket, reason);
+    });
+    this.realtime.setRecipientSessionValidator(async (userId) => {
+      return this.validateRecipientSessionState(userId);
+    });
+  }
+
+  private async validateRecipientSessionState(
+    userId: string,
+  ): Promise<RecipientValidationResult> {
+    if (await this.accessRevocation.isRevoked(userId)) {
+      return { valid: false };
+    }
     try {
-      const token =
-        (client.handshake.auth?.token as string) ||
-        (client.handshake.headers.authorization?.replace('Bearer ', '') ?? '');
-      const payload = await this.jwt.verifyAsync<{ sub?: string; sv?: number }>(token, {
-        secret: this.config.getOrThrow<string>('auth.accessSecret'),
-        algorithms: ['HS256'],
+      const dbUser = await this.users.findAuthSecurity(userId);
+      if (!dbUser) {
+        return { valid: false };
+      }
+      const role = (dbUser.role ?? Role.USER) as Role;
+      if (!VALID_ROLES.has(role)) {
+        return { valid: false };
+      }
+      return { valid: true, securityVersion: dbUser.securityVersion };
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_outbound_db_unavailable',
+          userIdHash: sessionAuditFingerprint(userId),
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+      return 'unavailable';
+    }
+  }
+
+  private attachServerHooks(server: Server | Namespace) {
+    if (!server || typeof server !== 'object') return;
+    this.realtime.setServer(server);
+    if (this.attachedServers.has(server)) return;
+    this.attachedServers.add(server);
+
+    if (typeof (server as { use?: unknown }).use === 'function') {
+      server.use((client: Socket, next: (err?: Error) => void) => {
+        void this.handleHandshakeMiddleware(client, next);
       });
-      if (!payload?.sub || typeof payload.sv !== 'number') {
-        client.disconnect();
+    }
+  }
+
+  /**
+   * Middleware de handshake Socket.IO: autentica y valida cuenta activa + `securityVersion`
+   * contra PostgreSQL ANTES de aceptar la conexión en `/chat`.
+   */
+  async handleHandshakeMiddleware(
+    client: Socket,
+    next: (err?: Error) => void,
+  ): Promise<void> {
+    try {
+      const state = await this.authenticateSocketHandshake(client);
+      this.bindSocketState(client, state);
+      next();
+    } catch (err) {
+      this.clearClientAuthData(client);
+      const handshakeErr =
+        err instanceof Error && 'data' in err
+          ? (err as WsHandshakeError)
+          : createWsHandshakeError('UNAUTHORIZED', 'No autorizado');
+      next(handshakeErr);
+    }
+  }
+
+  async handleConnection(client: Socket) {
+    let state = this.socketStates.get(client);
+    try {
+      // Defensa en profundidad si `handleConnection` se invoca sin pasar por `server.use`.
+      if (!state) {
+        state = await this.authenticateSocketHandshake(client);
+        this.bindSocketState(client, state);
+      } else {
+        await this.revalidateSocketSession(client, 'connection_post_handshake');
+      }
+
+      if (!this.isSocketAlive(client, state)) {
+        await this.evictRevokedSocket(client, 'closed_during_handshake');
         return;
       }
-      if (await this.accessRevocation.isRevoked(payload.sub)) {
-        client.disconnect(true);
+
+      this.realtime.registerSocket(client, {
+        userId: state.userId,
+        securityVersion: state.securityVersion,
+        tokenExp: state.tokenExp,
+      });
+      this.scheduleSocketExpiryTimer(client, state);
+
+      client.join(`user:${state.userId}`);
+      client.join(`user_sv:${state.userId}:${state.securityVersion}`);
+
+      await this.users.setOnline(state.userId, true);
+
+      try {
+        await this.redis.client.sadd(`online:${state.userId}`, client.id);
+      } catch (redisErr) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'ws_presence_redis_sadd_failed',
+            userIdHash: sessionAuditFingerprint(state.userId),
+            error: redisErr instanceof Error ? redisErr.message : 'unknown',
+          }),
+        );
+      }
+
+      const roomIds = await this.chat.listRoomIdsForUser(state.userId);
+      if (!this.isSocketAlive(client, state)) {
+        await this.cleanupSocketPresenceIdempotent(client, state);
         return;
       }
-      // Misma regla que JwtStrategy: sv debe coincidir con DB.
-      const user = await this.users.findAuthSecurity(payload.sub);
-      if (!user || user.securityVersion !== payload.sv) {
-        client.disconnect();
-        return;
-      }
-      client.data.userId = payload.sub;
-      await this.users.setOnline(payload.sub, true);
-      await this.redis.client.sadd(`online:${payload.sub}`, client.id);
-      client.join(`user:${payload.sub}`);
-      const roomIds = await this.chat.listRoomIdsForUser(payload.sub);
+
       for (const roomId of roomIds) {
         client.join(`room:${roomId}`);
       }
-      this.server.emit('presence', { userId: payload.sub, online: true });
 
-      const summary = await this.chat.getSummary(payload.sub);
+      this.server?.emit('presence', { userId: state.userId, online: true });
+
+      const summary = await this.chat.getSummary(state.userId);
+      if (!this.isSocketAlive(client, state)) {
+        await this.cleanupSocketPresenceIdempotent(client, state);
+        return;
+      }
+
       client.emit('messenger_summary', summary);
     } catch {
-      client.disconnect();
+      await this.evictRevokedSocket(client, 'connection_setup_failed');
     }
   }
 
   async handleDisconnect(client: Socket) {
-    const userId = client.data.userId as string | undefined;
-    if (!userId) return;
-    await this.redis.client.srem(`online:${userId}`, client.id);
-    const still = await this.redis.client.scard(`online:${userId}`);
-    if (still === 0) {
-      await this.users.setOnline(userId, false);
-      this.server.emit('presence', { userId, online: false });
+    const state = this.resolveSocketState(client);
+    if (state) {
+      this.clearExpiryTimer(state);
+    }
+    leaveAllManagedRooms(client);
+    if (client?.id) {
+      this.realtime.unregisterSocket(client.id);
+      this.activeStatesBySocketId.delete(client.id);
+    }
+    this.socketStates.delete(client);
+    if (state) {
+      await this.cleanupSocketPresenceIdempotent(client, state);
+    }
+    if (client?.data && typeof client.data === 'object') {
+      client.data.session = undefined;
     }
   }
 
   @SubscribeMessage('join_room')
   async joinRoom(@ConnectedSocket() client: Socket, @MessageBody() body: { roomId: string }) {
-    const userId = client.data.userId as string;
-    try {
-      await this.chat.assertParticipant(body.roomId, userId);
-    } catch {
-      throw new ForbiddenException('No perteneces a esta sala');
-    }
-    client.join(`room:${body.roomId}`);
-    return { ok: true };
+    return this.executeProtectedEvent(client, 'join_room', async (state) => {
+      const roomId = this.requireNonEmptyString(body?.roomId, 'roomId');
+      try {
+        await this.chat.assertParticipant(roomId, state.userId);
+      } catch {
+        throw new ForbiddenException('No perteneces a esta sala');
+      }
+      this.assertStillActivePostAwait(client, state);
+      client.join(`room:${roomId}`);
+      return { ok: true };
+    });
   }
 
   @SubscribeMessage('typing')
@@ -111,17 +296,22 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     @ConnectedSocket() client: Socket,
     @MessageBody() body: { roomId: string; typing: boolean },
   ) {
-    const userId = client.data.userId as string;
-    if (!body?.roomId || !userId) return;
-    try {
-      await this.chat.assertParticipant(body.roomId, userId);
-    } catch {
-      throw new ForbiddenException('No perteneces a esta sala');
-    }
-    client.to(`room:${body.roomId}`).emit('typing', {
-      userId,
-      roomId: body.roomId,
-      typing: !!body.typing,
+    return this.executeProtectedEvent(client, 'typing', async (state) => {
+      const roomId = typeof body?.roomId === 'string' ? body.roomId.trim() : '';
+      if (!roomId) return;
+      try {
+        await this.chat.assertParticipant(roomId, state.userId);
+      } catch {
+        throw new ForbiddenException('No perteneces a esta sala');
+      }
+      const canBroadcast = await this.realtime.purgeStaleSocketsInRoom(roomId, client.id);
+      this.assertStillActivePostAwait(client, state);
+      if (!canBroadcast) return;
+      client.to(`room:${roomId}`).emit('typing', {
+        userId: state.userId,
+        roomId,
+        typing: Boolean(body?.typing),
+      });
     });
   }
 
@@ -130,17 +320,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     @ConnectedSocket() client: Socket,
     @MessageBody() body: { roomId: string; text?: string; imageUrl?: string; replyToId?: string },
   ) {
-    const userId = client.data.userId as string;
-    const message = await this.chat.sendMessage(
-      body.roomId,
-      userId,
-      body.text,
-      body.imageUrl,
-      undefined,
-      undefined,
-      body.replyToId,
-    );
-    return message;
+    return this.executeProtectedEvent(client, 'send_message', async (state) => {
+      const roomId = this.requireNonEmptyString(body?.roomId, 'roomId');
+      const message = await this.chat.sendMessage(
+        roomId,
+        state.userId,
+        body?.text,
+        body?.imageUrl,
+        undefined,
+        undefined,
+        body?.replyToId,
+      );
+      this.assertStillActivePostAwait(client, state);
+      return message;
+    });
   }
 
   @SubscribeMessage('toggle_reaction')
@@ -148,8 +341,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     @ConnectedSocket() client: Socket,
     @MessageBody() body: { messageId: string; emoji: string },
   ) {
-    const userId = client.data.userId as string;
-    return this.chat.toggleReaction(body.messageId, userId, body.emoji);
+    return this.executeProtectedEvent(client, 'toggle_reaction', async (state) => {
+      const messageId = this.requireNonEmptyString(body?.messageId, 'messageId');
+      const emoji = this.requireNonEmptyString(body?.emoji, 'emoji');
+      const result = await this.chat.toggleReaction(messageId, state.userId, emoji);
+      this.assertStillActivePostAwait(client, state);
+      return result;
+    });
   }
 
   @SubscribeMessage('read_message')
@@ -157,14 +355,543 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     @ConnectedSocket() client: Socket,
     @MessageBody() body: { messageId: string; roomId: string },
   ) {
-    const userId = client.data.userId as string;
-    await this.chat.markRead(body.messageId, userId, body.roomId);
-    return { ok: true };
+    return this.executeProtectedEvent(client, 'read_message', async (state) => {
+      const messageId = this.requireNonEmptyString(body?.messageId, 'messageId');
+      const roomId = typeof body?.roomId === 'string' && body.roomId.trim() ? body.roomId.trim() : undefined;
+      await this.chat.markRead(messageId, state.userId, roomId);
+      this.assertStillActivePostAwait(client, state);
+      return { ok: true };
+    });
   }
 
   @SubscribeMessage('read_room')
   async readRoom(@ConnectedSocket() client: Socket, @MessageBody() body: { roomId: string }) {
-    const userId = client.data.userId as string;
-    return this.chat.markRoomRead(body.roomId, userId);
+    return this.executeProtectedEvent(client, 'read_room', async (state) => {
+      const roomId = this.requireNonEmptyString(body?.roomId, 'roomId');
+      const result = await this.chat.markRoomRead(roomId, state.userId);
+      this.assertStillActivePostAwait(client, state);
+      return result;
+    });
+  }
+
+  private extractBearerToken(client: Socket): string {
+    const rawAuthToken = client?.handshake?.auth?.token;
+    if (typeof rawAuthToken === 'string' && rawAuthToken.trim().length > 0) {
+      const trimmed = rawAuthToken.trim();
+      const bearerMatch = BEARER_HEADER_REGEX.exec(trimmed);
+      return bearerMatch ? bearerMatch[1] : trimmed;
+    }
+
+    const rawHeader = client?.handshake?.headers?.authorization;
+    if (typeof rawHeader === 'string') {
+      const match = BEARER_HEADER_REGEX.exec(rawHeader.trim());
+      if (match?.[1]) {
+        return match[1];
+      }
+    }
+
+    return '';
+  }
+
+  private async authenticateSocketHandshake(client: Socket): Promise<SocketSessionState> {
+    const token = this.extractBearerToken(client);
+    if (!token) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_handshake_rejected',
+          reason: 'missing_token',
+        }),
+      );
+      throw createWsHandshakeError('UNAUTHORIZED', 'Token de autenticación requerido');
+    }
+
+    let payload: {
+      sub?: unknown;
+      sv?: unknown;
+      exp?: unknown;
+      role?: unknown;
+      type?: unknown;
+    };
+    try {
+      payload = await this.jwt.verifyAsync(token, {
+        secret: this.config.getOrThrow<string>('auth.accessSecret'),
+        algorithms: ['HS256'],
+        ignoreExpiration: false,
+      });
+    } catch (err) {
+      const expired = err instanceof Error && err.name === 'TokenExpiredError';
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_handshake_rejected',
+          reason: expired ? 'token_expired' : 'invalid_jwt',
+        }),
+      );
+      throw createWsHandshakeError(
+        expired ? 'TOKEN_EXPIRED' : 'UNAUTHORIZED',
+        expired ? 'Sesión expirada' : 'Token inválido',
+      );
+    }
+
+    if (
+      payload?.type === 'refresh' ||
+      typeof payload?.sub !== 'string' ||
+      !payload.sub.trim() ||
+      typeof payload.sv !== 'number' ||
+      !Number.isInteger(payload.sv) ||
+      payload.sv < 0 ||
+      typeof payload.exp !== 'number' ||
+      !Number.isFinite(payload.exp) ||
+      payload.exp * 1000 <= Date.now()
+    ) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_handshake_rejected',
+          reason: 'invalid_claims',
+        }),
+      );
+      throw createWsHandshakeError('UNAUTHORIZED', 'Credenciales de sesión inválidas');
+    }
+
+    const userId = canonicalSessionUserId(payload.sub);
+    if (!userId) {
+      throw createWsHandshakeError('UNAUTHORIZED', 'Credenciales de sesión inválidas');
+    }
+
+    if (await this.accessRevocation.isRevoked(userId)) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_handshake_rejected',
+          reason: 'account_revoked_denylist',
+          userIdHash: sessionAuditFingerprint(userId),
+        }),
+      );
+      throw createWsHandshakeError('SESSION_REVOKED', 'Sesión revocada');
+    }
+
+    let user: { id: string; role?: Role; securityVersion: number } | null;
+    try {
+      user = await this.users.findAuthSecurity(userId);
+    } catch (dbErr) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_handshake_db_unavailable',
+          userIdHash: sessionAuditFingerprint(userId),
+          error: dbErr instanceof Error ? dbErr.message : 'unknown',
+        }),
+      );
+      throw createWsHandshakeError(
+        'SERVICE_UNAVAILABLE',
+        'No se pudo verificar el estado de la sesión',
+      );
+    }
+
+    if (!user || user.securityVersion !== payload.sv) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_handshake_rejected',
+          reason: !user ? 'user_not_found' : 'security_version_mismatch',
+          userIdHash: sessionAuditFingerprint(userId),
+        }),
+      );
+      throw createWsHandshakeError('SESSION_REVOKED', 'Sesión invalidada');
+    }
+
+    const effectiveRole = (user.role ?? payload.role ?? Role.USER) as Role;
+    if (!VALID_ROLES.has(effectiveRole)) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_handshake_rejected',
+          reason: 'invalid_role',
+          userIdHash: sessionAuditFingerprint(userId),
+        }),
+      );
+      throw createWsHandshakeError('FORBIDDEN', 'Rol de cuenta no autorizado');
+    }
+
+    return {
+      userId: canonicalSessionUserId(user.id),
+      role: effectiveRole,
+      securityVersion: user.securityVersion,
+      tokenExp: payload.exp,
+      authenticatedAtMs: Date.now(),
+      revoked: false,
+      presenceCleaned: false,
+      pendingEvents: 0,
+      eventTail: Promise.resolve(),
+    };
+  }
+
+  private async executeProtectedEvent<T>(
+    client: Socket,
+    eventName: string,
+    handler: (state: SocketSessionState) => Promise<T>,
+  ): Promise<T> {
+    const state = this.socketStates.get(client);
+    if (!client || !state || !this.isSocketAlive(client, state)) {
+      await this.evictRevokedSocket(client, `unauthenticated_event:${eventName}`);
+      throw new WsException({
+        code: 'UNAUTHORIZED',
+        message: 'Sesión no autenticada o revocada',
+      });
+    }
+
+    if (state.pendingEvents >= MAX_PENDING_EVENTS_PER_SOCKET) {
+      throw new WsException({
+        code: 'RATE_LIMITED',
+        message: 'Demasiados eventos simultáneos en la sesión',
+      });
+    }
+
+    state.pendingEvents += 1;
+    const previous = state.eventTail;
+    let release!: () => void;
+    state.eventTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    try {
+      await previous;
+      await this.revalidateSocketSession(client, eventName);
+      const result = await handler(state);
+      this.assertStillActivePostAwait(client, state);
+      return result;
+    } finally {
+      state.pendingEvents = Math.max(0, state.pendingEvents - 1);
+      release();
+    }
+  }
+
+  private async revalidateSocketSession(client: Socket, context: string): Promise<SocketSessionState> {
+    const state = this.socketStates.get(client);
+    if (!state || !this.isSocketAlive(client, state)) {
+      await this.evictRevokedSocket(client, `socket_inactive:${context}`);
+      throw new WsException({
+        code: 'SESSION_REVOKED',
+        message: 'Sesión no autenticada o revocada',
+      });
+    }
+
+    if (!Number.isFinite(state.tokenExp) || state.tokenExp * 1000 <= Date.now()) {
+      await this.evictRevokedSocket(client, `token_expired:${context}`);
+      throw new WsException({
+        code: 'TOKEN_EXPIRED',
+        message: 'Sesión expirada',
+      });
+    }
+
+    if (await this.accessRevocation.isRevoked(state.userId)) {
+      await this.evictRevokedSocket(client, `denylist_revoked:${context}`);
+      throw new WsException({
+        code: 'SESSION_REVOKED',
+        message: 'Sesión revocada',
+      });
+    }
+
+    let dbUser: { id: string; role?: Role; securityVersion: number } | null;
+    try {
+      dbUser = await this.users.findAuthSecurity(state.userId);
+    } catch (dbErr) {
+      // Fail-closed: ante indisponibilidad de PostgreSQL no se ejecuta ningún evento protegido.
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_event_db_unavailable',
+          context,
+          userIdHash: sessionAuditFingerprint(state.userId),
+          error: dbErr instanceof Error ? dbErr.message : 'unknown',
+        }),
+      );
+      throw new WsException({
+        code: 'SERVICE_UNAVAILABLE',
+        message: 'No se pudo verificar el estado de la sesión',
+      });
+    }
+
+    const effectiveRole = (dbUser?.role ?? state.role) as Role;
+    if (!dbUser || dbUser.securityVersion !== state.securityVersion || !VALID_ROLES.has(effectiveRole)) {
+      await this.evictRevokedSocket(client, `security_version_mismatch:${context}`);
+      throw new WsException({
+        code: 'SESSION_REVOKED',
+        message: 'Sesión invalidada',
+      });
+    }
+
+    state.role = effectiveRole;
+    if (client.data && typeof client.data === 'object') {
+      client.data.role = effectiveRole;
+    }
+    return state;
+  }
+
+  private assertStillActivePostAwait(client: Socket, state: SocketSessionState): void {
+    // Nota arquitectónica: esta barrera suprime respuestas ack, uniones a salas y emisiones
+    // tardías hacia un socket cuya sesión fue revocada o expiró mientras la operación estaba en vuelo;
+    // NO constituye un rollback transaccional de escrituras que ya hubieran hecho COMMIT en PostgreSQL.
+    if (
+      !this.isSocketAlive(client, state) ||
+      !Number.isFinite(state.tokenExp) ||
+      state.tokenExp * 1000 <= Date.now()
+    ) {
+      throw new WsException({
+        code: 'SESSION_REVOKED',
+        message: 'Sesión invalidada durante la operación',
+      });
+    }
+  }
+
+  private isSocketAlive(client: Socket | undefined, state: SocketSessionState | undefined): boolean {
+    if (!client || !state) return false;
+    if (state.revoked) return false;
+    if ((client.data as { sessionRevoked?: boolean } | undefined)?.sessionRevoked === true) {
+      state.revoked = true;
+      return false;
+    }
+    if (client.disconnected === true || client.connected === false) {
+      return false;
+    }
+    return true;
+  }
+
+  private bindSocketState(client: Socket, state: SocketSessionState): void {
+    this.socketStates.set(client, state);
+    if (client?.id) {
+      this.activeStatesBySocketId.set(client.id, { socket: client, state });
+    }
+    if (!client.data || typeof client.data !== 'object') {
+      (client as { data: Record<string, unknown> }).data = {};
+    }
+    client.data.userId = state.userId;
+    client.data.securityVersion = state.securityVersion;
+    client.data.role = state.role;
+    client.data.sessionRevoked = false;
+    client.data.session = state;
+  }
+
+  private scheduleSocketExpiryTimer(client: Socket, state: SocketSessionState): void {
+    this.clearExpiryTimer(state);
+    if (!Number.isFinite(state.tokenExp)) return;
+    const delayMs = Math.min(
+      Math.max(0, state.tokenExp * 1000 - Date.now()),
+      MAX_NODE_TIMEOUT_MS,
+    );
+    const timer = setTimeout(() => {
+      void this.evictRevokedSocket(client, 'token_expired_idle');
+    }, delayMs);
+    timer.unref?.();
+    state.expiryTimer = timer;
+  }
+
+  private clearExpiryTimer(state: SocketSessionState | undefined): void {
+    if (state?.expiryTimer) {
+      clearTimeout(state.expiryTimer);
+      state.expiryTimer = undefined;
+    }
+  }
+
+  private clearClientAuthData(client: Socket | undefined): void {
+    if (!client) return;
+    const state = this.socketStates.get(client);
+    this.clearExpiryTimer(state);
+    this.socketStates.delete(client);
+    leaveAllManagedRooms(client);
+    if (client.id) {
+      this.activeStatesBySocketId.delete(client.id);
+      this.realtime.unregisterSocket(client.id);
+    }
+    if (client.data && typeof client.data === 'object') {
+      client.data.userId = undefined;
+      client.data.securityVersion = undefined;
+      client.data.role = undefined;
+      client.data.sessionRevoked = true;
+      client.data.session = undefined;
+    }
+  }
+
+  private resolveSocketState(client: Socket | undefined): SocketSessionState | undefined {
+    if (!client) return undefined;
+    const mapped = this.socketStates.get(client);
+    if (mapped) return mapped;
+    const fallbackUserId = canonicalSessionUserId(
+      (client.data as { userId?: string } | undefined)?.userId ?? '',
+    );
+    if (!fallbackUserId) return undefined;
+    return {
+      userId: fallbackUserId,
+      role: ((client.data as { role?: Role } | undefined)?.role ?? Role.USER) as Role,
+      securityVersion:
+        (client.data as { securityVersion?: number } | undefined)?.securityVersion ?? 0,
+      tokenExp: 0,
+      authenticatedAtMs: 0,
+      revoked: true,
+      presenceCleaned: false,
+      pendingEvents: 0,
+      eventTail: Promise.resolve(),
+    };
+  }
+
+  private async evictRevokedSocket(client: Socket | undefined, reason: string): Promise<void> {
+    if (!client) return;
+    const state = this.socketStates.get(client);
+    if (state) {
+      state.revoked = true;
+      this.clearExpiryTimer(state);
+    }
+    if (client.data && typeof client.data === 'object') {
+      client.data.sessionRevoked = true;
+    }
+    leaveAllManagedRooms(client);
+    if (client.id) {
+      this.realtime.unregisterSocket(client.id);
+      this.activeStatesBySocketId.delete(client.id);
+    }
+    this.socketStates.delete(client);
+
+    if (state) {
+      await this.cleanupSocketPresenceIdempotent(client, state);
+    }
+
+    const alreadyClosed = client.disconnected === true || client.connected === false;
+    if (!alreadyClosed && typeof client.disconnect === 'function') {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_socket_evicted',
+          reason,
+          userIdHash: state ? sessionAuditFingerprint(state.userId) : 'unauthenticated',
+        }),
+      );
+      client.disconnect(true);
+    }
+  }
+
+  private async handleDistributedDisconnect(
+    rawUserId: string,
+    options?: ForceDisconnectOptions,
+  ): Promise<void> {
+    const userId = canonicalSessionUserId(rawUserId);
+    if (!userId) return;
+
+    const minSv = options?.minSecurityVersion;
+    const matchingEntries: Array<{ socket: Socket; state: SocketSessionState }> = [];
+
+    for (const entry of this.activeStatesBySocketId.values()) {
+      if (entry.state.userId !== userId) continue;
+      if (minSv === undefined || entry.state.securityVersion < minSv) {
+        entry.state.revoked = true;
+        matchingEntries.push(entry);
+      }
+    }
+
+    const disconnectedIds = this.realtime.disconnectUser(userId, options);
+    for (const socketId of disconnectedIds) {
+      this.activeStatesBySocketId.delete(socketId);
+    }
+
+    if (minSv !== undefined) {
+      // Revocación por generación (`securityVersion`): limpiamos únicamente los sockets
+      // obsoletos sin tocar la presencia de sesiones nuevas legítimas (`sv >= minSv`).
+      for (const { socket, state } of matchingEntries) {
+        this.activeStatesBySocketId.delete(socket.id);
+        await this.cleanupSocketPresenceIdempotent(socket, state);
+      }
+      if (matchingEntries.length === 0 && disconnectedIds.length > 0) {
+        try {
+          await this.redis.client.srem(`online:${userId}`, ...disconnectedIds);
+        } catch (err) {
+          this.logger.warn(
+            JSON.stringify({
+              event: 'ws_presence_redis_srem_failed',
+              userIdHash: sessionAuditFingerprint(userId),
+              error: err instanceof Error ? err.message : 'unknown',
+            }),
+          );
+        }
+        await this.reconcileOfflineIfNoSocketsRemain(userId);
+      }
+      return;
+    }
+
+    // Revocación total (eliminación de cuenta / formato legacy sin versión).
+    for (const { state } of matchingEntries) {
+      state.presenceCleaned = true;
+    }
+    try {
+      await this.redis.client.del(`online:${userId}`);
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_presence_redis_del_failed',
+          userIdHash: sessionAuditFingerprint(userId),
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+    }
+    if (matchingEntries.length > 0 || disconnectedIds.length > 0) {
+      await this.markUserOfflineSafe(userId);
+    }
+  }
+
+  private async cleanupSocketPresenceIdempotent(
+    client: Socket,
+    state: SocketSessionState,
+  ): Promise<void> {
+    if (state.presenceCleaned) return;
+    state.presenceCleaned = true;
+
+    const userId = state.userId;
+    if (!userId) return;
+
+    if (client?.id) {
+      try {
+        await this.redis.client.srem(`online:${userId}`, client.id);
+      } catch (err) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'ws_presence_redis_srem_failed',
+            userIdHash: sessionAuditFingerprint(userId),
+            error: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+      }
+    }
+
+    await this.reconcileOfflineIfNoSocketsRemain(userId);
+  }
+
+  private async reconcileOfflineIfNoSocketsRemain(userId: string): Promise<void> {
+    const localRemaining = this.realtime.countActiveSocketsForUser(userId);
+    if (localRemaining > 0) {
+      return;
+    }
+
+    try {
+      const stillInRedis = await this.redis.client.scard(`online:${userId}`);
+      if (Number(stillInRedis) === 0) {
+        await this.markUserOfflineSafe(userId);
+      }
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_presence_redis_scard_failed',
+          userIdHash: sessionAuditFingerprint(userId),
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+      await this.markUserOfflineSafe(userId);
+    }
+  }
+
+  private async markUserOfflineSafe(userId: string): Promise<void> {
+    try {
+      await this.users.setOnline(userId, false);
+    } catch {
+      // Si el usuario fue eliminado físicamente (hard-delete), setOnline puede lanzar P2025; se ignora de forma segura.
+    }
+    this.server?.emit('presence', { userId, online: false });
+  }
+
+  private requireNonEmptyString(value: unknown, field: string): string {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      throw new BadRequestException(`El campo ${field} es obligatorio`);
+    }
+    return value.trim();
   }
 }

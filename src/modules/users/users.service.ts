@@ -380,11 +380,13 @@ export class UsersService {
     });
   }
 
-  /** Snapshot mínimo para handshake Socket.IO (securityVersion). */
-  async findAuthSecurity(userId: string): Promise<{ id: string; securityVersion: number } | null> {
+  /** Snapshot mínimo para validación de sesión Socket.IO (rol activo + securityVersion). */
+  async findAuthSecurity(
+    userId: string,
+  ): Promise<{ id: string; role: User['role']; securityVersion: number } | null> {
     return this.prisma.user.findFirst({
       where: { id: userId, deletedAt: null },
-      select: { id: true, securityVersion: true },
+      select: { id: true, role: true, securityVersion: true },
     });
   }
 

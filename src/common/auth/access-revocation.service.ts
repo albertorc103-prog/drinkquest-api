@@ -1,7 +1,13 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import type Redis from 'ioredis';
 import { duplicateRedisClient } from '../redis/redis-url.util';
 import { RedisService } from '../redis/redis.service';
+import {
+  canonicalSessionUserId,
+  ForceDisconnectOptions,
+  sessionAuditFingerprint,
+} from './session-security.util';
 
 /** Canal Redis para desconectar sockets en todas las instancias. */
 export const AUTH_FORCE_DISCONNECT_CHANNEL = 'auth:force_disconnect';
@@ -9,12 +15,35 @@ export const AUTH_FORCE_DISCONNECT_CHANNEL = 'auth:force_disconnect';
 const REVOKED_KEY_PREFIX = 'auth:revoked:';
 /** TTL alineado con access JWT típico (15m) + margen. */
 const DEFAULT_REVOKE_TTL_SECONDS = 20 * 60;
+const LOCAL_ORIGIN_EVENT_RING_MAX = 512;
 
-type DisconnectHandler = (userId: string) => void | Promise<void>;
+export type DisconnectHandler = (
+  userId: string,
+  options?: ForceDisconnectOptions,
+) => void | Promise<void>;
+
+export interface ForceDisconnectWireMessage {
+  v: 1;
+  userId: string;
+  minSecurityVersion?: number;
+  reason?: string;
+  eventId: string;
+  originInstanceId?: string;
+  ts: number;
+}
+
+export interface ParsedForceDisconnectMessage {
+  userId: string;
+  options?: ForceDisconnectOptions;
+  originInstanceId?: string;
+  eventId?: string;
+}
 
 @Injectable()
 export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AccessRevocationService.name);
+  private readonly instanceId = randomUUID();
+  private readonly localOriginEventIds = new Set<string>();
   private subscriber: Redis | null = null;
   private disconnectHandler: DisconnectHandler | null = null;
 
@@ -47,13 +76,30 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
 
       this.subscriber.on('message', (channel, message) => {
         if (channel !== AUTH_FORCE_DISCONNECT_CHANNEL) return;
-        const userId = message?.trim();
-        if (!userId || !this.disconnectHandler) return;
-        void Promise.resolve(this.disconnectHandler(userId)).catch((err) => {
+        const parsed = this.parseForceDisconnectMessage(message);
+        if (!parsed || !this.disconnectHandler) return;
+
+        // Si el mensaje se originó en esta misma instancia y ya se ejecutó
+        // localmente en forceDisconnect(), evitamos doble invocación redundante.
+        if (
+          parsed.originInstanceId === this.instanceId &&
+          parsed.eventId &&
+          this.localOriginEventIds.has(parsed.eventId)
+        ) {
+          this.localOriginEventIds.delete(parsed.eventId);
+          return;
+        }
+
+        const invocation =
+          parsed.options !== undefined
+            ? this.disconnectHandler(parsed.userId, parsed.options)
+            : this.disconnectHandler(parsed.userId);
+
+        void Promise.resolve(invocation).catch((err) => {
           this.logger.warn(
             JSON.stringify({
               event: 'force_disconnect_handler_failed',
-              userId,
+              userIdHash: sessionAuditFingerprint(parsed.userId),
               error: err instanceof Error ? err.message : 'unknown',
             }),
           );
@@ -80,6 +126,7 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy() {
+    this.localOriginEventIds.clear();
     if (!this.subscriber) return;
     const sub = this.subscriber;
     this.subscriber = null;
@@ -95,7 +142,10 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
       if (typeof sub.quit === 'function') {
         await Promise.race([
           sub.quit(),
-          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 1500);
+            timer.unref?.();
+          }),
         ]);
       }
       sub.disconnect();
@@ -114,22 +164,26 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
   }
 
   revokedKey(userId: string): string {
-    return `${REVOKED_KEY_PREFIX}${userId}`;
+    return `${REVOKED_KEY_PREFIX}${canonicalSessionUserId(userId)}`;
   }
 
   /**
-   * Best-effort: si Redis está caído no tumba la eliminación.
-   * Tras hard-delete, JwtStrategy deniega por ausencia de usuario aunque expire el TTL.
+   * Denylist temporal exclusiva para eliminación definitiva de cuentas (`USER`/`BAR`).
+   * PROHIBIDO usar en `logoutAll`, cambio/reset de contraseña o cambios de rol,
+   * ya que bloquearía logins nuevos legítimos durante el TTL; esos flujos usan
+   * `User.securityVersion` en PostgreSQL + `forceDisconnect(userId, { minSecurityVersion })`.
    */
   async markRevoked(userId: string, ttlSeconds = DEFAULT_REVOKE_TTL_SECONDS): Promise<boolean> {
+    const normalized = canonicalSessionUserId(userId);
+    if (!normalized) return false;
     try {
-      await this.redis.client.set(this.revokedKey(userId), '1', 'EX', ttlSeconds);
+      await this.redis.client.set(this.revokedKey(normalized), '1', 'EX', ttlSeconds);
       return true;
     } catch (err) {
       this.logger.warn(
         JSON.stringify({
           event: 'mark_revoked_failed',
-          userId,
+          userIdHash: sessionAuditFingerprint(normalized),
           error: err instanceof Error ? err.message : 'unknown',
         }),
       );
@@ -139,13 +193,15 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
 
   /** Limpia denylist si la transacción de eliminación falló (evita bloquear usuario activo). */
   async clearRevoked(userId: string): Promise<void> {
+    const normalized = canonicalSessionUserId(userId);
+    if (!normalized) return;
     try {
-      await this.redis.client.del(this.revokedKey(userId));
+      await this.redis.client.del(this.revokedKey(normalized));
     } catch (err) {
       this.logger.warn(
         JSON.stringify({
           event: 'clear_revoked_failed',
-          userId,
+          userIdHash: sessionAuditFingerprint(normalized),
           error: err instanceof Error ? err.message : 'unknown',
         }),
       );
@@ -153,18 +209,21 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Fail-open ante Redis caído: delega en comprobación DB (deletedAt / hard-delete).
-   * Fail-closed solo cuando la clave existe explícitamente.
+   * Fail-open ante Redis caído: delega en comprobación autoritativa en PostgreSQL
+   * (`deletedAt`, existencia de usuario y `securityVersion`).
+   * Fail-closed solo cuando la clave de cuenta eliminada existe explícitamente en Redis.
    */
   async isRevoked(userId: string): Promise<boolean> {
+    const normalized = canonicalSessionUserId(userId);
+    if (!normalized) return false;
     try {
-      const value = await this.redis.client.get(this.revokedKey(userId));
+      const value = await this.redis.client.get(this.revokedKey(normalized));
       return value != null;
     } catch (err) {
       this.logger.warn(
         JSON.stringify({
           event: 'is_revoked_redis_unavailable',
-          userId,
+          userIdHash: sessionAuditFingerprint(normalized),
           error: err instanceof Error ? err.message : 'unknown',
         }),
       );
@@ -172,31 +231,167 @@ export class AccessRevocationService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** Publica desconexión a todas las instancias + handler local. Best-effort. */
-  async forceDisconnect(userId: string): Promise<void> {
-    try {
-      await this.redis.client.publish(AUTH_FORCE_DISCONNECT_CHANNEL, userId);
-    } catch (err) {
-      this.logger.warn(
-        JSON.stringify({
-          event: 'force_disconnect_publish_failed',
-          userId,
-          error: err instanceof Error ? err.message : 'unknown',
-        }),
-      );
+  /**
+   * Publica desconexión a todas las instancias + ejecuta handler local de forma idempotente.
+   *
+   * - Con `options.minSecurityVersion`: publica sobre `auth:force_disconnect` un mensaje JSON
+   *   versionado para desconectar únicamente sockets con `securityVersion < minSecurityVersion`,
+   *   preservando sesiones nuevas legítimas.
+   * - Sin `options` (eliminación definitiva / compatibilidad legacy): publica `userId` plano
+   *   y desconecta todas las sesiones del usuario.
+   */
+  async forceDisconnect(userId: string, options?: ForceDisconnectOptions): Promise<void> {
+    const normalized = canonicalSessionUserId(userId);
+    if (!normalized) return;
+
+    const hasVersion =
+      options?.minSecurityVersion !== undefined &&
+      typeof options.minSecurityVersion === 'number' &&
+      Number.isInteger(options.minSecurityVersion) &&
+      options.minSecurityVersion >= 0;
+
+    let wirePayload: string;
+    let normalizedOptions: ForceDisconnectOptions | undefined;
+
+    if (hasVersion || options?.reason !== undefined || options?.eventId !== undefined) {
+      const eventId = options?.eventId?.trim() || randomUUID();
+      this.rememberLocalOriginEvent(eventId);
+      normalizedOptions = {
+        ...(hasVersion ? { minSecurityVersion: options!.minSecurityVersion } : {}),
+        ...(options?.reason ? { reason: options.reason } : {}),
+        eventId,
+      };
+      const envelope: ForceDisconnectWireMessage = {
+        v: 1,
+        userId: normalized,
+        ...(hasVersion ? { minSecurityVersion: options!.minSecurityVersion } : {}),
+        ...(options?.reason ? { reason: options.reason } : {}),
+        eventId,
+        originInstanceId: this.instanceId,
+        ts: Date.now(),
+      };
+      wirePayload = JSON.stringify(envelope);
+    } else {
+      wirePayload = normalized;
     }
+
+    // 1) Desconexión local inmediata (no depende de la disponibilidad de Redis).
     if (this.disconnectHandler) {
       try {
-        await this.disconnectHandler(userId);
+        if (normalizedOptions !== undefined) {
+          await this.disconnectHandler(normalized, normalizedOptions);
+        } else {
+          await this.disconnectHandler(normalized);
+        }
       } catch (err) {
         this.logger.warn(
           JSON.stringify({
             event: 'force_disconnect_local_failed',
-            userId,
+            userIdHash: sessionAuditFingerprint(normalized),
             error: err instanceof Error ? err.message : 'unknown',
           }),
         );
       }
     }
+
+    // 2) Difusión best-effort a las demás réplicas vía Redis Pub/Sub.
+    try {
+      await this.redis.client.publish(AUTH_FORCE_DISCONNECT_CHANNEL, wirePayload);
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'force_disconnect_publish_failed',
+          userIdHash: sessionAuditFingerprint(normalized),
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+    }
+  }
+
+  /**
+   * Parsea mensajes entrantes del canal `auth:force_disconnect`, soportando:
+   * - Formato JSON versionado (`{ v: 1, userId, minSecurityVersion?, reason?, eventId? }`)
+   * - Formato texto plano legacy (`"user-id"`) para revocación total compatible.
+   */
+  parseForceDisconnectMessage(raw: string | null | undefined): ParsedForceDisconnectMessage | null {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) return null;
+
+    if (!trimmed.startsWith('{')) {
+      const normalized = canonicalSessionUserId(trimmed);
+      return normalized ? { userId: normalized } : null;
+    }
+
+    try {
+      const parsed = JSON.parse(trimmed) as Partial<ForceDisconnectWireMessage> | null;
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.userId !== 'string') {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'access_revocation_invalid_message',
+            reason: 'missing_user_id',
+          }),
+        );
+        return null;
+      }
+
+      const userId = canonicalSessionUserId(parsed.userId);
+      if (!userId) return null;
+
+      if (parsed.minSecurityVersion !== undefined) {
+        if (
+          typeof parsed.minSecurityVersion !== 'number' ||
+          !Number.isInteger(parsed.minSecurityVersion) ||
+          parsed.minSecurityVersion < 0
+        ) {
+          this.logger.warn(
+            JSON.stringify({
+              event: 'access_revocation_invalid_message',
+              reason: 'invalid_min_security_version',
+              userIdHash: sessionAuditFingerprint(userId),
+            }),
+          );
+          return null;
+        }
+      }
+
+      const hasOptions =
+        parsed.minSecurityVersion !== undefined ||
+        typeof parsed.reason === 'string' ||
+        typeof parsed.eventId === 'string';
+
+      return {
+        userId,
+        originInstanceId:
+          typeof parsed.originInstanceId === 'string' ? parsed.originInstanceId : undefined,
+        eventId: typeof parsed.eventId === 'string' ? parsed.eventId : undefined,
+        options: hasOptions
+          ? {
+              ...(parsed.minSecurityVersion !== undefined
+                ? { minSecurityVersion: parsed.minSecurityVersion }
+                : {}),
+              ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
+              ...(typeof parsed.eventId === 'string' ? { eventId: parsed.eventId } : {}),
+            }
+          : undefined,
+      };
+    } catch {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'access_revocation_invalid_message',
+          reason: 'malformed_json',
+        }),
+      );
+      return null;
+    }
+  }
+
+  private rememberLocalOriginEvent(eventId: string): void {
+    if (this.localOriginEventIds.size >= LOCAL_ORIGIN_EVENT_RING_MAX) {
+      const oldest = this.localOriginEventIds.values().next().value;
+      if (oldest !== undefined) {
+        this.localOriginEventIds.delete(oldest);
+      }
+    }
+    this.localOriginEventIds.add(eventId);
   }
 }

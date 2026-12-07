@@ -488,8 +488,13 @@ export class AdminService {
         return toAdminUserRoleResponse(outcome.user);
       }
 
+      const revocationOptions = {
+        minSecurityVersion: outcome.user.securityVersion,
+        reason: 'admin_role_change' as const,
+      };
+
       try {
-        this.realtime?.disconnectUser(outcome.user.id);
+        this.realtime?.disconnectUser(outcome.user.id, revocationOptions);
       } catch (disconnectErr) {
         this.logger.warn(
           JSON.stringify({
@@ -502,7 +507,7 @@ export class AdminService {
 
       if (this.accessRevocation) {
         try {
-          await this.accessRevocation.forceDisconnect(outcome.user.id);
+          await this.accessRevocation.forceDisconnect(outcome.user.id, revocationOptions);
         } catch (distributedErr) {
           this.logger.warn(
             JSON.stringify({

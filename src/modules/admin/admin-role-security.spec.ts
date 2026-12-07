@@ -339,11 +339,17 @@ describe('SEC-7A-02 — Seguridad de roles administrativos (AdminController + Ad
       expect(tokensAfter).toHaveLength(2);
       expect(tokensAfter.every((t) => t.revokedAt instanceof Date)).toBe(true);
 
-      // 4) Desconexión local + pub/sub best-effort ejecutadas; markRevoked NO llamado
+      // 4) Desconexión local + pub/sub versionada por securityVersion; markRevoked NO llamado
       expect(realtime.disconnectUser).toHaveBeenCalledTimes(1);
-      expect(realtime.disconnectUser).toHaveBeenCalledWith(USER_1_ID);
+      expect(realtime.disconnectUser).toHaveBeenCalledWith(USER_1_ID, {
+        minSecurityVersion: 5,
+        reason: 'admin_role_change',
+      });
       expect(accessRevocation.forceDisconnect).toHaveBeenCalledTimes(1);
-      expect(accessRevocation.forceDisconnect).toHaveBeenCalledWith(USER_1_ID);
+      expect(accessRevocation.forceDisconnect).toHaveBeenCalledWith(USER_1_ID, {
+        minSecurityVersion: 5,
+        reason: 'admin_role_change',
+      });
       expect(accessRevocation.markRevoked).not.toHaveBeenCalled();
 
       // 5) El access JWT anterior (sv=4) queda inmediatamente invalidado en JwtStrategy
