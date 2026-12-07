@@ -21,17 +21,20 @@ import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { PrismaService } from '../../database/prisma.service';
 import { StorageService } from './storage.service';
 import { detectUploadContent, UPLOAD_SIZE_LIMITS } from './upload-mime.util';
-
-const UPLOAD_FOLDERS = ['avatars', 'chat', 'feed', 'drinks', 'promotions', 'medals'] as const;
-type UploadFolder = (typeof UPLOAD_FOLDERS)[number];
+import {
+  assertUploadFolderAuthorized,
+  isUploadFolder,
+  UPLOAD_FOLDERS,
+  UploadFolder,
+} from './upload-folder-auth.util';
 
 function assertUploadFolder(folder: string): UploadFolder {
-  if (!UPLOAD_FOLDERS.includes(folder as UploadFolder)) {
+  if (!isUploadFolder(folder)) {
     throw new BadRequestException(
       `folder must be one of the following values: ${UPLOAD_FOLDERS.join(', ')}`,
     );
   }
-  return folder as UploadFolder;
+  return folder;
 }
 
 @ApiTags('uploads')
@@ -79,6 +82,13 @@ export class UploadsController {
       throw new BadRequestException('objectKey no permitido; el servidor genera la clave.');
     }
     const folder = assertUploadFolder(folderRaw);
+
+    // Autorización por rol/permisos ANTES de cualquier escritura en storage o BD.
+    assertUploadFolderAuthorized(
+      { role: user.role, permissions: user.permissions },
+      folder,
+    );
+
     if (!file?.buffer?.length) {
       throw new BadRequestException('Archivo requerido (campo file).');
     }
@@ -99,29 +109,35 @@ export class UploadsController {
       user.sub,
     );
 
-    const asset = await this.prisma.uploadAsset.create({
-      data: {
-        ownerUserId: user.sub,
-        folder,
-        objectKey: result.key,
-        publicUrl: result.publicUrl,
-        mimeType: detected.mime,
-        sizeBytes: file.buffer.length,
-      },
-    });
+    try {
+      const asset = await this.prisma.uploadAsset.create({
+        data: {
+          ownerUserId: user.sub,
+          folder,
+          objectKey: result.key,
+          publicUrl: result.publicUrl,
+          mimeType: detected.mime,
+          sizeBytes: file.buffer.length,
+        },
+      });
 
-    this.logger.log(
-      JSON.stringify({
-        event: 'upload_direct_saved',
-        uploadOwnerHash: user.sub.slice(0, 8),
-        folder,
-        key: result.key,
-        size: file.buffer.length,
-        mime: detected.mime,
-        status: 'ok',
-      }),
-    );
-    return { id: asset.id, key: result.key, publicUrl: result.publicUrl };
+      this.logger.log(
+        JSON.stringify({
+          event: 'upload_direct_saved',
+          uploadOwnerHash: user.sub.slice(0, 8),
+          folder,
+          key: result.key,
+          size: file.buffer.length,
+          mime: detected.mime,
+          status: 'ok',
+        }),
+      );
+      return { id: asset.id, key: result.key, publicUrl: result.publicUrl };
+    } catch (err) {
+      // Si falla el registro metadata tras PutObject, intentamos limpiar el objeto huérfano.
+      await this.storage.deleteObjectsBestEffort([result.key]);
+      throw err;
+    }
   }
 
   @Delete(':uploadId')

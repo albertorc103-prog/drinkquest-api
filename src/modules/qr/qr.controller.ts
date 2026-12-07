@@ -33,9 +33,10 @@ export class QrController {
   }
 
   @Post('redeem')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Usuario: canjear QR' })
+  @ApiOperation({ summary: 'Usuario: canjear QR (solo Role.USER)' })
   redeem(@CurrentUser() user: JwtPayload, @Body() dto: RedeemQrDto) {
     return this.qr.redeem(user.sub, dto);
   }

@@ -10,6 +10,7 @@ import {
   FeedPostType,
   NotificationType,
   QrSessionStatus,
+  Role,
   SpecialDrinkApprovalStatus,
   SpecialDrinkStatus,
 } from '@prisma/client';
@@ -163,6 +164,7 @@ export class QrService {
     userId: string,
     payload: Pick<QrPayloadResponse, 'sessionId' | 'businessId' | 'drinkId' | 'token' | 'expiresAt'>,
   ) {
+    const now = new Date();
     if (Date.now() > payload.expiresAt) {
       await this.markExpired(payload.sessionId);
       throw new BadRequestException('Código QR expirado');
@@ -173,6 +175,12 @@ export class QrService {
       select: { id: true, role: true, ageVerifiedAt: true, createdAt: true },
     });
     if (!actor) throw new ForbiddenException('Usuario no autorizado');
+    // Defensa en profundidad: solo Role.USER puede canjear (además de RolesGuard en el controller).
+    if (actor.role !== Role.USER) {
+      throw new ForbiddenException(
+        'Esta acción solo está disponible para cuentas de usuario.',
+      );
+    }
     // Legacy (ageVerifiedAt null) permitido; cuentas nuevas FASE 2 siempre lo tienen.
     assertAgeGateForSensitiveAction(actor);
 
@@ -190,9 +198,16 @@ export class QrService {
     if (session.status === QrSessionStatus.USED) {
       throw new BadRequestException('Este código ya fue utilizado');
     }
-    if (session.status === QrSessionStatus.EXPIRED || session.expiresAt < new Date()) {
+    if (session.status === QrSessionStatus.EXPIRED || session.expiresAt < now) {
       throw new BadRequestException('Código QR expirado');
     }
+    if (session.bar.deletedAt || !session.bar.isActive) {
+      throw new BadRequestException('El establecimiento no está disponible para canjes.');
+    }
+
+    // Estado comercial del local (suscripción + qrEnabled) antes de abrir la transacción.
+    const accessCtx = await this.barAccess.resolveByBarId(session.barId);
+    this.barAccess.assertCanGenerateQr(accessCtx, now);
 
     const menuOk = await this.prisma.barMenuItem.findFirst({
       where: { barId: session.barId, drinkId: session.drinkId, active: true, deletedAt: null },
@@ -207,10 +222,60 @@ export class QrService {
     const xp = session.drink.xpReward;
 
     const result = await this.prisma.$transaction(async (tx) => {
-      await tx.qrSession.update({
-        where: { id: session.id },
-        data: { status: QrSessionStatus.USED, scannedById: userId, usedAt: new Date() },
+      // Revalidación atómica ante cancelación/cierre concurrente del BAR.
+      const liveBar = await tx.bar.findFirst({
+        where: { id: session.barId, deletedAt: null, isActive: true },
+        select: { id: true },
       });
+      if (!liveBar) {
+        throw new BadRequestException('El establecimiento no está disponible para canjes.');
+      }
+
+      const liveSubscription = await tx.barSubscription.findUnique({
+        where: { barId: session.barId },
+      });
+      this.barAccess.assertCanGenerateQr(
+        { bar: accessCtx.bar, subscription: liveSubscription },
+        new Date(),
+      );
+
+      const liveMenu = await tx.barMenuItem.findFirst({
+        where: {
+          barId: session.barId,
+          drinkId: session.drinkId,
+          active: true,
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (!liveMenu) {
+        throw new BadRequestException('Bebida no autorizada');
+      }
+
+      // Reclamo condicional: solo una solicitud concurrente puede completar el canje.
+      const claimed = await tx.qrSession.updateMany({
+        where: {
+          id: session.id,
+          status: QrSessionStatus.ACTIVE,
+          expiresAt: { gt: new Date() },
+        },
+        data: {
+          status: QrSessionStatus.USED,
+          scannedById: userId,
+          usedAt: new Date(),
+        },
+      });
+      if (claimed.count !== 1) {
+        const latest = await tx.qrSession.findUnique({
+          where: { id: session.id },
+          select: { status: true, expiresAt: true },
+        });
+        if (!latest || latest.status === QrSessionStatus.EXPIRED || latest.expiresAt < new Date()) {
+          throw new BadRequestException('Código QR expirado');
+        }
+        throw new BadRequestException('Este código ya fue utilizado');
+      }
+
       await tx.userDrinkUnlock.create({
         data: { userId, drinkId: session.drinkId, barId: session.barId, xpEarned: xp },
       });
@@ -228,32 +293,10 @@ export class QrService {
       });
     });
 
-    await this.missions.onQrUnlock(userId);
-    await this.barMissions.onQrUnlock(userId, session.barId);
-    await this.globalEvents.onQrUnlock(userId, session.barId);
-    await this.notifications.create(
-      userId,
-      NotificationType.QR_UNLOCK,
-      '¡Bebida desbloqueada!',
-      session.drink.name,
-      { drinkId: session.drinkId, barId: session.barId },
-    );
-
-    void this.feed.createSystemPostSafe(
-      userId,
-      FeedPostType.UNLOCK,
-      `Desbloqueó ${session.drink.name} en ${session.bar.businessName} (+${xp} XP)`,
-      {
-        drinkId: session.drinkId,
-        drinkName: session.drink.name,
-        drinkImageUrl: session.drink.imageUrl,
-        rarity: session.drink.rarity,
-        catalogNumber: session.drink.legacyId,
-        barId: session.barId,
-        businessName: session.bar.businessName,
-        xpEarned: xp,
-      },
-    );
+    // Efectos externos best-effort ÚNICAMENTE después del COMMIT.
+    // Un fallo aquí no debe convertir un canje ya confirmado en error HTTP engañoso
+    // ni permitir repetir el canje (sesión USED + unlock único por bebida).
+    await this.runPostCommitSideEffects(userId, session, xp);
 
     this.logger.log(
       JSON.stringify({
@@ -387,5 +430,71 @@ export class QrService {
       where: { id: sessionId, status: QrSessionStatus.ACTIVE },
       data: { status: QrSessionStatus.EXPIRED },
     });
+  }
+
+  private async runPostCommitSideEffects(
+    userId: string,
+    session: {
+      id: string;
+      barId: string;
+      drinkId: string;
+      bar: { businessName: string; logoUrl: string | null; bannerUrl: string | null };
+      drink: {
+        name: string;
+        imageUrl: string | null;
+        rarity: string;
+        legacyId: number | null;
+      };
+    },
+    xp: number,
+  ): Promise<void> {
+    const steps: Array<{ name: string; run: () => Promise<unknown> }> = [
+      { name: 'missions', run: () => this.missions.onQrUnlock(userId) },
+      { name: 'bar_missions', run: () => this.barMissions.onQrUnlock(userId, session.barId) },
+      { name: 'global_events', run: () => this.globalEvents.onQrUnlock(userId, session.barId) },
+      {
+        name: 'notification',
+        run: () =>
+          this.notifications.create(
+            userId,
+            NotificationType.QR_UNLOCK,
+            '¡Bebida desbloqueada!',
+            session.drink.name,
+            { drinkId: session.drinkId, barId: session.barId },
+          ),
+      },
+    ];
+
+    for (const step of steps) {
+      try {
+        await step.run();
+      } catch (err) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'qr_redeem_post_commit_side_effect_failed',
+            step: step.name,
+            sessionId: session.id,
+            userIdHash: userId.slice(0, 8),
+            error: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+      }
+    }
+
+    void this.feed.createSystemPostSafe(
+      userId,
+      FeedPostType.UNLOCK,
+      `Desbloqueó ${session.drink.name} en ${session.bar.businessName} (+${xp} XP)`,
+      {
+        drinkId: session.drinkId,
+        drinkName: session.drink.name,
+        drinkImageUrl: session.drink.imageUrl,
+        rarity: session.drink.rarity,
+        catalogNumber: session.drink.legacyId,
+        barId: session.barId,
+        businessName: session.bar.businessName,
+        xpEarned: xp,
+      },
+    );
   }
 }
