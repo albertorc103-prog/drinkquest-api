@@ -1,5 +1,5 @@
 import * as bcrypt from 'bcrypt';
-import { createHash, randomBytes, randomInt } from 'crypto';
+import { createHash, createHmac, randomBytes, randomInt } from 'crypto';
 
 const SALT_ROUNDS = 12;
 
@@ -33,6 +33,14 @@ export function normalizeVerificationCode(raw: string): string | null {
 
 export function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
+}
+
+/**
+ * Hash autenticado para secretos de baja entropía (OTP 6 dígitos).
+ * Impide tablas arcoíris offline si solo se filtra la BD.
+ */
+export function hmacSha256(pepper: string, value: string): string {
+  return createHmac('sha256', pepper).update(value, 'utf8').digest('hex');
 }
 
 export function slugify(value: string): string {

@@ -26,6 +26,7 @@ import {
   canonicalSessionUserId,
   ForceDisconnectOptions,
   sessionAuditFingerprint,
+  shouldDisconnectSocketForFamily,
 } from '../common/auth/session-security.util';
 import {
   leaveAllManagedRooms,
@@ -46,6 +47,8 @@ export interface SocketSessionState {
   userId: string;
   role: Role;
   securityVersion: number;
+  /** Familia de sesión del access JWT (`fid`); ausente en tokens legacy. */
+  familyId?: string;
   /** Epoch en segundos (`exp` obligatorio del access JWT). */
   tokenExp: number;
   authenticatedAtMs: number;
@@ -212,12 +215,16 @@ export class ChatGateway
       this.realtime.registerSocket(client, {
         userId: state.userId,
         securityVersion: state.securityVersion,
+        familyId: state.familyId,
         tokenExp: state.tokenExp,
       });
       this.scheduleSocketExpiryTimer(client, state);
 
       client.join(`user:${state.userId}`);
       client.join(`user_sv:${state.userId}:${state.securityVersion}`);
+      if (state.familyId) {
+        client.join(`user_fid:${state.userId}:${state.familyId}`);
+      }
 
       await this.users.setOnline(state.userId, true);
 
@@ -411,6 +418,7 @@ export class ChatGateway
       exp?: unknown;
       role?: unknown;
       type?: unknown;
+      fid?: unknown;
     };
     try {
       payload = await this.jwt.verifyAsync(token, {
@@ -468,6 +476,25 @@ export class ChatGateway
       throw createWsHandshakeError('SESSION_REVOKED', 'Sesión revocada');
     }
 
+    const familyId =
+      typeof payload.fid === 'string' && payload.fid.trim()
+        ? payload.fid.trim().toLowerCase()
+        : undefined;
+
+    if (familyId) {
+      if (await this.accessRevocation.isSessionRevoked(familyId)) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'ws_handshake_rejected',
+            reason: 'session_family_revoked',
+            userIdHash: sessionAuditFingerprint(userId),
+            familyIdHash: sessionAuditFingerprint(familyId),
+          }),
+        );
+        throw createWsHandshakeError('SESSION_REVOKED', 'Sesión revocada');
+      }
+    }
+
     let user: { id: string; role?: Role; securityVersion: number } | null;
     try {
       user = await this.users.findAuthSecurity(userId);
@@ -512,6 +539,7 @@ export class ChatGateway
       userId: canonicalSessionUserId(user.id),
       role: effectiveRole,
       securityVersion: user.securityVersion,
+      ...(familyId ? { familyId } : {}),
       tokenExp: payload.exp,
       authenticatedAtMs: Date.now(),
       revoked: false,
@@ -581,6 +609,14 @@ export class ChatGateway
 
     if (await this.accessRevocation.isRevoked(state.userId)) {
       await this.evictRevokedSocket(client, `denylist_revoked:${context}`);
+      throw new WsException({
+        code: 'SESSION_REVOKED',
+        message: 'Sesión revocada',
+      });
+    }
+
+    if (state.familyId && (await this.accessRevocation.isSessionRevoked(state.familyId))) {
+      await this.evictRevokedSocket(client, `session_family_revoked:${context}`);
       throw new WsException({
         code: 'SESSION_REVOKED',
         message: 'Sesión revocada',
@@ -661,6 +697,7 @@ export class ChatGateway
     }
     client.data.userId = state.userId;
     client.data.securityVersion = state.securityVersion;
+    client.data.familyId = state.familyId;
     client.data.role = state.role;
     client.data.sessionRevoked = false;
     client.data.session = state;
@@ -770,14 +807,18 @@ export class ChatGateway
     if (!userId) return;
 
     const minSv = options?.minSecurityVersion;
+    const targetFamilyId =
+      typeof options?.familyId === 'string' && options.familyId.trim()
+        ? options.familyId.trim().toLowerCase()
+        : undefined;
     const matchingEntries: Array<{ socket: Socket; state: SocketSessionState }> = [];
 
     for (const entry of this.activeStatesBySocketId.values()) {
       if (entry.state.userId !== userId) continue;
-      if (minSv === undefined || entry.state.securityVersion < minSv) {
-        entry.state.revoked = true;
-        matchingEntries.push(entry);
-      }
+      if (minSv !== undefined && !(entry.state.securityVersion < minSv)) continue;
+      if (!shouldDisconnectSocketForFamily(entry.state.familyId, targetFamilyId)) continue;
+      entry.state.revoked = true;
+      matchingEntries.push(entry);
     }
 
     const disconnectedIds = this.realtime.disconnectUser(userId, options);
@@ -785,9 +826,8 @@ export class ChatGateway
       this.activeStatesBySocketId.delete(socketId);
     }
 
-    if (minSv !== undefined) {
-      // Revocación por generación (`securityVersion`): limpiamos únicamente los sockets
-      // obsoletos sin tocar la presencia de sesiones nuevas legítimas (`sv >= minSv`).
+    if (minSv !== undefined || targetFamilyId !== undefined) {
+      // Revocación acotada (securityVersion y/o familia): no tumba presencia de otras sesiones.
       for (const { socket, state } of matchingEntries) {
         this.activeStatesBySocketId.delete(socket.id);
         await this.cleanupSocketPresenceIdempotent(socket, state);

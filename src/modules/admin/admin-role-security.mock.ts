@@ -196,15 +196,26 @@ export function createStatefulAdminPrismaMock(seed?: {
       delete: writeSpies.userDelete,
     },
     refreshToken: {
-      findFirst: jest.fn(async ({ where, include }: any) => {
+      findFirst: jest.fn(async ({ where, include, select }: any) => {
         const state = getState();
         for (const row of state.refreshTokens.values()) {
           if (where?.id && row.id !== where.id) continue;
           if (where?.tokenHash && row.tokenHash !== where.tokenHash) continue;
+          if (where?.familyId && row.familyId !== where.familyId) continue;
+          if (where?.userId && row.userId !== where.userId) continue;
+          if (where?.revokedAt === null && row.revokedAt) continue;
+          if (where?.expiresAt?.gt && row.expiresAt <= where.expiresAt.gt) continue;
           const base: Record<string, unknown> = { ...row };
           if (include?.user) {
             const u = state.users.get(row.userId);
             base.user = u ? projectUser(u, include.user.select) : null;
+          }
+          if (select) {
+            const out: Record<string, unknown> = {};
+            for (const key of Object.keys(select)) {
+              if (select[key]) out[key] = base[key];
+            }
+            return out;
           }
           return base;
         }

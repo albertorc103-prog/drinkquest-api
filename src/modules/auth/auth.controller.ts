@@ -1,4 +1,15 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Post,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
+import type { Request } from 'express';
 import { ApiBearerAuth, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -54,7 +65,9 @@ export class AuthController {
   @Post('logout')
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  @ApiOperation({ summary: 'Cerrar sesión actual (revoca refresh token)' })
+  @ApiOperation({
+    summary: 'Cerrar sesión actual (revoca familia de refresh + access residual)',
+  })
   logout(@Body() dto: LogoutDto) {
     return this.auth.logout(dto.refreshToken);
   }
@@ -104,10 +117,28 @@ export class AuthController {
   }
 
   @Post('verify-email')
-  @Throttle({ default: { limit: 20, ttl: 60_000 } })
-  @ApiOperation({ summary: 'Verificar email con token' })
-  verifyEmail(@Body() dto: VerifyEmailDto) {
-    return this.auth.verifyEmail(dto.token);
+  @Throttle({ default: { limit: 5, ttl: 900_000 } })
+  @ApiOperation({
+    summary: 'Verificar email con código de 6 dígitos',
+    description:
+      'Público (Android 2.0.6 no envía Bearer). Si hay Authorization Bearer válido, el código se acota al usuario autenticado.',
+  })
+  verifyEmail(
+    @Body() dto: VerifyEmailDto,
+    @Req() req: Request,
+    @Headers('authorization') authorization?: string,
+  ) {
+    const forwarded = req.headers['x-forwarded-for'];
+    const forwardedIp =
+      typeof forwarded === 'string'
+        ? forwarded.split(',')[0]?.trim()
+        : Array.isArray(forwarded)
+          ? forwarded[0]
+          : undefined;
+    return this.auth.verifyEmail(dto.token, {
+      authorizationHeader: authorization,
+      clientIp: forwardedIp || req.ip || req.socket?.remoteAddress,
+    });
   }
 
   @Post('resend-verification')

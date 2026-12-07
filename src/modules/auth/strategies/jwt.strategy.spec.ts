@@ -8,9 +8,13 @@ describe('JwtStrategy account deletion gates', () => {
       user: {
         findFirst: jest.fn().mockResolvedValue(null),
       },
+      refreshToken: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'rt-1' }),
+      },
     };
     const accessRevocation = {
       isRevoked: jest.fn().mockResolvedValue(false),
+      isSessionRevoked: jest.fn().mockResolvedValue(false),
     };
     const strategy = new JwtStrategy(
       { getOrThrow: () => 'secret' } as any,
@@ -49,9 +53,13 @@ describe('JwtStrategy account deletion gates', () => {
           securityVersion: 0,
         }),
       },
+      refreshToken: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'rt-1' }),
+      },
     };
     const accessRevocation = {
       isRevoked: jest.fn().mockResolvedValue(true),
+      isSessionRevoked: jest.fn().mockResolvedValue(false),
     };
     const strategy = new JwtStrategy(
       { getOrThrow: () => 'secret' } as any,
@@ -64,6 +72,37 @@ describe('JwtStrategy account deletion gates', () => {
         email: 'u@dq.app',
         role: Role.USER,
         sv: 0,
+      } as any),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(prisma.user.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('SEC-7A-19: access con fid revocado (familia sin refresh activo) → 401', async () => {
+    const prisma = {
+      user: {
+        findFirst: jest.fn(),
+      },
+      refreshToken: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+    };
+    const accessRevocation = {
+      isRevoked: jest.fn().mockResolvedValue(false),
+      isSessionRevoked: jest.fn().mockResolvedValue(false),
+    };
+    const strategy = new JwtStrategy(
+      { getOrThrow: () => 'secret' } as any,
+      prisma as any,
+      accessRevocation as any,
+    );
+    await expect(
+      strategy.validate({
+        sub: 'u1',
+        email: 'u@dq.app',
+        role: Role.USER,
+        sv: 0,
+        fid: '11111111-1111-4111-8111-111111111111',
+        jti: 'access-jti',
       } as any),
     ).rejects.toBeInstanceOf(UnauthorizedException);
     expect(prisma.user.findFirst).not.toHaveBeenCalled();

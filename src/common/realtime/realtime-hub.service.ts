@@ -3,6 +3,7 @@ import type { Namespace, Server, Socket } from 'socket.io';
 import {
   canonicalSessionUserId,
   ForceDisconnectOptions,
+  shouldDisconnectSocketForFamily,
   shouldDisconnectSocketForVersion,
 } from '../auth/session-security.util';
 
@@ -10,6 +11,7 @@ export interface TrackedSocketMeta {
   socket: Socket;
   userId: string;
   securityVersion: number;
+  familyId?: string;
   tokenExp?: number;
 }
 
@@ -67,15 +69,20 @@ export class RealtimeHub {
 
   registerSocket(
     socket: Socket,
-    meta: { userId: string; securityVersion: number; tokenExp?: number },
+    meta: { userId: string; securityVersion: number; familyId?: string; tokenExp?: number },
   ): void {
     if (!socket?.id) return;
     const userId = canonicalSessionUserId(meta.userId);
     if (!userId) return;
+    const familyId =
+      typeof meta.familyId === 'string' && meta.familyId.trim()
+        ? meta.familyId.trim().toLowerCase()
+        : undefined;
     this.trackedSockets.set(socket.id, {
       socket,
       userId,
       securityVersion: meta.securityVersion,
+      ...(familyId ? { familyId } : {}),
       tokenExp: meta.tokenExp,
     });
   }
@@ -212,7 +219,8 @@ export class RealtimeHub {
    * - Si `options.minSecurityVersion` está definido, desconecta únicamente sockets con
    *   `securityVersion < minSecurityVersion`, preservando intactas sesiones nuevas legítimas
    *   con `securityVersion >= minSecurityVersion`.
-   * - Si `options.minSecurityVersion` no está definido, desconecta todos los sockets del usuario.
+   * - Si `options.familyId` está definido, desconecta únicamente sockets de esa familia.
+   * - Si ninguno está definido, desconecta todos los sockets del usuario.
    *
    * @returns IDs de los sockets efectivamente desconectados en esta llamada.
    */
@@ -221,13 +229,21 @@ export class RealtimeHub {
     if (!canonical) return [];
 
     const minSv = options?.minSecurityVersion;
-    const candidates = new Map<string, { socket: Socket; sv: number | undefined }>();
+    const targetFamilyId =
+      typeof options?.familyId === 'string' && options.familyId.trim()
+        ? options.familyId.trim().toLowerCase()
+        : undefined;
+    const candidates = new Map<
+      string,
+      { socket: Socket; sv: number | undefined; familyId?: string }
+    >();
 
     for (const [socketId, entry] of this.trackedSockets.entries()) {
       if (entry.userId === canonical) {
         candidates.set(socketId, {
           socket: entry.socket,
           sv: entry.securityVersion,
+          familyId: entry.familyId,
         });
       }
     }
@@ -244,15 +260,21 @@ export class RealtimeHub {
             (socket.data as { session?: { securityVersion?: number }; securityVersion?: number })
               ?.session?.securityVersion ??
             (socket.data as { securityVersion?: number })?.securityVersion;
-          candidates.set(socketId, { socket, sv: dataSv });
+          const dataFid =
+            (socket.data as { session?: { familyId?: string }; familyId?: string })?.session
+              ?.familyId ?? (socket.data as { familyId?: string })?.familyId;
+          candidates.set(socketId, { socket, sv: dataSv, familyId: dataFid });
         }
       }
     }
 
     const disconnectedIds: string[] = [];
 
-    for (const [socketId, { socket, sv }] of candidates.entries()) {
+    for (const [socketId, { socket, sv, familyId }] of candidates.entries()) {
       if (!shouldDisconnectSocketForVersion(sv, minSv)) {
+        continue;
+      }
+      if (!shouldDisconnectSocketForFamily(familyId, targetFamilyId)) {
         continue;
       }
 
@@ -266,9 +288,12 @@ export class RealtimeHub {
       }
     }
 
-    // En revocación incondicional (p. ej. eliminación definitiva de cuenta o llamada sin versión),
-    // también emitimos disconnectSockets sobre el room `user:{userId}` como red de seguridad.
-    if (minSv === undefined && typeof this.server?.in === 'function') {
+    // Revocación incondicional de toda la cuenta (sin filtro de versión ni familia).
+    if (
+      minSv === undefined &&
+      targetFamilyId === undefined &&
+      typeof this.server?.in === 'function'
+    ) {
       this.server.in(`user:${canonical}`).disconnectSockets(true);
       if (userId !== canonical) {
         this.server.in(`user:${userId}`).disconnectSockets(true);

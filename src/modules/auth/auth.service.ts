@@ -20,6 +20,7 @@ import { RealtimeHub } from '../../common/realtime/realtime-hub.service';
 import { PrismaService } from '../../database/prisma.service';
 import {
   hashPassword,
+  hmacSha256,
   normalizeVerificationCode,
   randomVerificationCode,
   randomToken,
@@ -50,6 +51,9 @@ export class AuthService {
   private readonly logger = new Logger(AuthService.name);
   /** Mínimo entre reenvíos (evita bloqueo de Brevo y spam). */
   private static readonly RESEND_COOLDOWN_MS = 60_000;
+  private static readonly VERIFICATION_CODE_TTL_MS = 15 * 60_000;
+  private static readonly MAX_VERIFICATION_ATTEMPTS = 5;
+  private static readonly VERIFICATION_CODE_GEN_RETRIES = 8;
   /**
    * Ventana de gracia para refresh concurrente del mismo token.
    * Dentro: 401 sin revocar familia (race).
@@ -377,8 +381,40 @@ export class AuthService {
       where: { tokenHash },
     });
     if (stored && !stored.revokedAt) {
-      // Logout de dispositivo: revoca la familia/sesión actual (no otras).
-      await this.revokeFamily(stored.familyId);
+      // Vincula familia al poseedor del refresh: JWT debe coincidir con fila PG.
+      const boundFamily = await this.assertRefreshOwnsFamily(refreshToken, stored);
+      if (!boundFamily) {
+        return { ok: true };
+      }
+
+      // Logout de dispositivo: revoca la familia/sesión actual (no otras) bajo lock.
+      await this.prisma.$transaction(async (tx) => {
+        await this.acquireUserSessionLock(tx, stored.userId);
+        await tx.refreshToken.updateMany({
+          where: {
+            familyId: stored.familyId,
+            userId: stored.userId,
+            revokedAt: null,
+          },
+          data: { revokedAt: new Date() },
+        });
+      });
+
+      const accessExpires = this.config.get<string>('auth.accessExpires', '15m');
+      const ttlSeconds = Math.max(
+        60,
+        Math.ceil(this.parseExpiry(accessExpires) / 1000) + 60,
+      );
+      if (this.accessRevocation) {
+        await this.accessRevocation.markSessionRevoked(stored.familyId, ttlSeconds);
+      }
+
+      await this.notifySessionFamilyRevocation(
+        stored.userId,
+        stored.familyId,
+        'logout',
+      );
+
       this.logger.log(
         JSON.stringify({
           event: 'auth_logout',
@@ -387,7 +423,7 @@ export class AuthService {
         }),
       );
     }
-    // Respuesta uniforme (no filtrar si el token existía). Access residual ≤15m por diseño.
+    // Respuesta uniforme (no filtrar si el token existía).
     return { ok: true };
   }
 
@@ -545,20 +581,79 @@ export class AuthService {
     return { message: 'Contraseña actualizada' };
   }
 
-  async verifyEmail(token: string): Promise<{ message: string }> {
+  async verifyEmail(
+    token: string,
+    opts?: { authorizationHeader?: string; clientIp?: string },
+  ): Promise<{ message: string }> {
     const code = normalizeVerificationCode(token);
     if (!code) throw new BadRequestException('El código debe tener 6 dígitos');
-    const row = await this.prisma.emailVerification.findFirst({
-      where: { tokenHash: sha256(code), usedAt: null, expiresAt: { gt: new Date() } },
+    const tokenHashes = this.verificationTokenHashes(code);
+    const actorUserId = await this.resolveOptionalActorUserId(opts?.authorizationHeader);
+    // Límites independientes del código presentado: por cuenta (Bearer) o por IP (Android público).
+    const attemptKey = actorUserId
+      ? `user:${actorUserId}`
+      : `ip:${this.normalizeClientIp(opts?.clientIp)}`;
+
+    const priorAttempts =
+      (await this.accessRevocation?.getVerificationAttempts(attemptKey)) ?? 0;
+    if (priorAttempts >= AuthService.MAX_VERIFICATION_ATTEMPTS) {
+      throw new BadRequestException('Código inválido o expirado');
+    }
+
+    const candidates = await this.prisma.emailVerification.findMany({
+      where: {
+        tokenHash: { in: tokenHashes },
+        usedAt: null,
+        expiresAt: { gt: new Date() },
+        ...(actorUserId ? { userId: actorUserId } : {}),
+      },
+      take: 2,
+      select: { id: true, userId: true, tokenHash: true },
     });
-    if (!row) throw new BadRequestException('Código inválido o expirado');
-    await this.prisma.$transaction([
-      this.prisma.user.update({
+
+    if (candidates.length !== 1) {
+      if (candidates.length > 1) {
+        // Colisión de códigos activos: quemar ambos para no verificar la cuenta equivocada.
+        await this.prisma.emailVerification.updateMany({
+          where: { id: { in: candidates.map((c) => c.id) } },
+          data: { usedAt: new Date() },
+        });
+      }
+      await this.recordFailedVerificationAndMaybeBurn(attemptKey, actorUserId);
+      throw new BadRequestException('Código inválido o expirado');
+    }
+
+    const row = candidates[0];
+    const claimedUserId = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.emailVerification.updateMany({
+        where: {
+          id: row.id,
+          usedAt: null,
+          expiresAt: { gt: new Date() },
+          ...(actorUserId ? { userId: actorUserId } : {}),
+        },
+        data: { usedAt: new Date() },
+      });
+      if (claimed.count !== 1) {
+        return null;
+      }
+      await tx.user.update({
         where: { id: row.userId },
         data: { emailVerified: true, emailVerifiedAt: new Date() },
-      }),
-      this.prisma.emailVerification.update({ where: { id: row.id }, data: { usedAt: new Date() } }),
-    ]);
+      });
+      return row.userId;
+    });
+
+    if (!claimedUserId) {
+      await this.recordFailedVerificationAndMaybeBurn(
+        attemptKey,
+        actorUserId ?? row.userId,
+      );
+      throw new BadRequestException('Código inválido o expirado');
+    }
+
+    // Éxito: limpia el presupuesto del actor/IP. No se limpia en reenvío.
+    await this.accessRevocation?.clearVerificationAttempts(attemptKey);
     return { message: 'Email verificado' };
   }
 
@@ -586,13 +681,18 @@ export class AuthService {
 
     const token = await this.createVerificationToken(userId);
     try {
-      // Await para devolver error real si Brevo rechaza el remitente (p. ej. Gmail no verificado).
       await this.mail.sendEmailVerification(user.email, token);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`Resend verification failed for ${user.email}: ${message}`);
+      this.logger.warn(
+        JSON.stringify({
+          event: 'resend_verification_failed',
+          userIdHash: sessionAuditFingerprint(userId),
+          error: message,
+        }),
+      );
       throw new BadRequestException(
-        message || 'No se pudo enviar el correo. Intenta de nuevo en unos minutos.',
+        'No se pudo enviar el correo. Intenta de nuevo en unos minutos.',
       );
     }
     return {
@@ -617,24 +717,159 @@ export class AuthService {
     }
   }
 
-  private static readonly VERIFICATION_CODE_TTL_MS = 15 * 60_000;
-
   private async createVerificationToken(userId: string): Promise<string> {
-    const code = randomVerificationCode();
-    await this.prisma.$transaction([
-      this.prisma.emailVerification.updateMany({
-        where: { userId, usedAt: null },
-        data: { usedAt: new Date() },
-      }),
-      this.prisma.emailVerification.create({
-        data: {
-          userId,
-          tokenHash: sha256(code),
-          expiresAt: new Date(Date.now() + AuthService.VERIFICATION_CODE_TTL_MS),
+    for (let attempt = 0; attempt < AuthService.VERIFICATION_CODE_GEN_RETRIES; attempt++) {
+      const code = randomVerificationCode();
+      const tokenHash = this.primaryVerificationTokenHash(code);
+      const collision = await this.prisma.emailVerification.findFirst({
+        where: {
+          tokenHash: { in: this.verificationTokenHashes(code) },
+          usedAt: null,
+          expiresAt: { gt: new Date() },
+          userId: { not: userId },
         },
-      }),
-    ]);
-    return code;
+        select: { id: true },
+      });
+      if (collision) {
+        continue;
+      }
+
+      await this.prisma.$transaction([
+        this.prisma.emailVerification.updateMany({
+          where: { userId, usedAt: null },
+          data: { usedAt: new Date() },
+        }),
+        this.prisma.emailVerification.create({
+          data: {
+            userId,
+            tokenHash,
+            expiresAt: new Date(Date.now() + AuthService.VERIFICATION_CODE_TTL_MS),
+          },
+        }),
+      ]);
+      // No limpiar contadores user:/ip: aquí: el reenvío no debe reiniciar límites de intentos.
+      return code;
+    }
+    throw new BadRequestException(
+      'No se pudo generar un código de verificación. Intenta de nuevo en unos minutos.',
+    );
+  }
+
+  private verificationPepper(): string {
+    return this.config.getOrThrow<string>('auth.accessSecret');
+  }
+
+  private primaryVerificationTokenHash(code: string): string {
+    return hmacSha256(this.verificationPepper(), code);
+  }
+
+  /** HMAC actual + SHA-256 legacy (códigos emitidos antes del pepper, TTL ≤15m). */
+  private verificationTokenHashes(code: string): string[] {
+    const peppered = this.primaryVerificationTokenHash(code);
+    const legacy = sha256(code);
+    return peppered === legacy ? [peppered] : [peppered, legacy];
+  }
+
+  private normalizeClientIp(raw?: string): string {
+    const trimmed = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (!trimmed || trimmed === 'unknown') return 'unknown';
+    // Quitar zona IPv6 / puerto residual de proxies.
+    const withoutZone = trimmed.split('%')[0] ?? trimmed;
+    if (withoutZone.startsWith('::ffff:')) {
+      return withoutZone.slice('::ffff:'.length);
+    }
+    return withoutZone.slice(0, 128);
+  }
+
+  private async resolveOptionalActorUserId(
+    authorizationHeader?: string,
+  ): Promise<string | undefined> {
+    if (!authorizationHeader || typeof authorizationHeader !== 'string') {
+      return undefined;
+    }
+    const match = /^Bearer\s+(\S+)$/i.exec(authorizationHeader.trim());
+    if (!match) return undefined;
+    try {
+      const payload = await this.jwt.verifyAsync<{
+        sub?: unknown;
+        type?: unknown;
+        sv?: unknown;
+      }>(match[1], {
+        secret: this.config.getOrThrow<string>('auth.accessSecret'),
+        algorithms: ['HS256'],
+        ignoreExpiration: false,
+      });
+      if (
+        payload?.type === 'refresh' ||
+        typeof payload?.sub !== 'string' ||
+        !payload.sub.trim() ||
+        typeof payload?.sv !== 'number' ||
+        !Number.isInteger(payload.sv) ||
+        payload.sv < 0
+      ) {
+        return undefined;
+      }
+      return canonicalSessionUserId(payload.sub) || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async recordFailedVerificationAndMaybeBurn(
+    attemptKey: string,
+    actorUserId?: string,
+  ): Promise<void> {
+    const attempts =
+      (await this.accessRevocation?.registerFailedVerificationAttempt(attemptKey)) ?? 0;
+    if (attempts < AuthService.MAX_VERIFICATION_ATTEMPTS) {
+      return;
+    }
+    if (actorUserId) {
+      // Quemar códigos vigentes de la cuenta autenticada tras agotar intentos.
+      await this.prisma.emailVerification.updateMany({
+        where: { userId: actorUserId, usedAt: null },
+        data: { usedAt: new Date() },
+      });
+    }
+    // Sin Bearer (ruta Android): el presupuesto por IP ya bloquea nuevos intentos
+    // hasta TTL; no quemamos códigos ajenos por adivinanzas.
+  }
+
+  /**
+   * Garantiza que el refresh presentado corresponde a la fila PG (sub + fid).
+   * Impide revocar una familia ajena aunque hubiera colisión de hash improbable.
+   */
+  private async assertRefreshOwnsFamily(
+    refreshToken: string,
+    stored: { userId: string; familyId: string },
+  ): Promise<boolean> {
+    try {
+      const payload = await this.jwt.verifyAsync<{
+        sub?: unknown;
+        type?: unknown;
+        fid?: unknown;
+        sv?: unknown;
+      }>(refreshToken, {
+        secret: this.config.getOrThrow<string>('auth.refreshSecret'),
+        algorithms: ['HS256'],
+        ignoreExpiration: false,
+      });
+      if (
+        payload?.type !== 'refresh' ||
+        typeof payload.sub !== 'string' ||
+        canonicalSessionUserId(payload.sub) !== canonicalSessionUserId(stored.userId) ||
+        typeof payload.fid !== 'string' ||
+        payload.fid.trim().toLowerCase() !== stored.familyId.trim().toLowerCase() ||
+        typeof payload.sv !== 'number' ||
+        !Number.isInteger(payload.sv) ||
+        payload.sv < 0
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async getMe(jwtUser: JwtPayload): Promise<AuthMeResponseDto> {
@@ -714,8 +949,15 @@ export class AuthService {
     const family = familyId ?? randomUUID();
 
     const effectiveSv = payload.sv ?? 0;
+    const accessJti = randomUUID();
     const accessToken = await this.jwt.signAsync(
-      { ...payload, role: payload.role, sv: effectiveSv },
+      {
+        ...payload,
+        role: payload.role,
+        sv: effectiveSv,
+        fid: family,
+        jti: accessJti,
+      },
       {
         secret: accessSecret,
         algorithm: 'HS256',
@@ -840,6 +1082,44 @@ export class AuthService {
             event: 'auth_session_distributed_disconnect_failed',
             reason,
             userIdHash: sessionAuditFingerprint(userId),
+            error: distributedErr instanceof Error ? distributedErr.message : 'unknown',
+          }),
+        );
+      }
+    }
+  }
+
+  /** Revocación de una sola familia de sesión (logout individual). */
+  private async notifySessionFamilyRevocation(
+    userId: string,
+    familyId: string,
+    reason: SessionRevocationReason,
+  ): Promise<void> {
+    const options = { familyId, reason };
+    try {
+      this.realtime.disconnectUser(userId, options);
+    } catch (localErr) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'auth_session_family_local_disconnect_failed',
+          reason,
+          userIdHash: sessionAuditFingerprint(userId),
+          familyIdHash: sessionAuditFingerprint(familyId),
+          error: localErr instanceof Error ? localErr.message : 'unknown',
+        }),
+      );
+    }
+
+    if (this.accessRevocation) {
+      try {
+        await this.accessRevocation.forceDisconnect(userId, options);
+      } catch (distributedErr) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'auth_session_family_distributed_disconnect_failed',
+            reason,
+            userIdHash: sessionAuditFingerprint(userId),
+            familyIdHash: sessionAuditFingerprint(familyId),
             error: distributedErr instanceof Error ? distributedErr.message : 'unknown',
           }),
         );

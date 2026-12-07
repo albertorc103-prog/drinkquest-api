@@ -27,7 +27,9 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     });
   }
 
-  async validate(payload: JwtPayload & { exp?: unknown; type?: unknown }): Promise<JwtPayload> {
+  async validate(
+    payload: JwtPayload & { exp?: unknown; type?: unknown; fid?: unknown; jti?: unknown },
+  ): Promise<JwtPayload> {
     if (!payload?.sub || typeof payload.sub !== 'string' || !payload.sub.trim()) {
       throw new UnauthorizedException('Token inválido');
     }
@@ -52,6 +54,31 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     if (typeof payload.sv !== 'number' || !Number.isInteger(payload.sv) || payload.sv < 0) {
       throw new UnauthorizedException('Token inválido');
     }
+
+    const familyId =
+      typeof payload.fid === 'string' && payload.fid.trim()
+        ? payload.fid.trim().toLowerCase()
+        : undefined;
+
+    // Logout individual (SEC-7A-19): denylist Redis por familia + autoridad PostgreSQL.
+    if (familyId) {
+      if (await this.accessRevocation.isSessionRevoked(familyId)) {
+        throw new UnauthorizedException('Sesión revocada');
+      }
+      const activeFamily = await this.prisma.refreshToken.findFirst({
+        where: {
+          familyId,
+          userId: canonicalSub,
+          revokedAt: null,
+          expiresAt: { gt: new Date() },
+        },
+        select: { id: true },
+      });
+      if (!activeFamily) {
+        throw new UnauthorizedException('Sesión revocada');
+      }
+    }
+
     const user = await this.prisma.user.findFirst({
       where: { id: canonicalSub, deletedAt: null },
       select: { id: true, email: true, role: true, securityVersion: true },
@@ -69,6 +96,10 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       email: user.email,
       role: user.role,
       sv: user.securityVersion,
+      ...(familyId ? { fid: familyId } : {}),
+      ...(typeof payload.jti === 'string' && payload.jti.trim()
+        ? { jti: payload.jti.trim() }
+        : {}),
       permissions: authClaims.permissions,
       accountType: authClaims.accountType,
       isAdmin: authClaims.isAdmin,

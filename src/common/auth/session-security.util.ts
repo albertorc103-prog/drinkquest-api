@@ -4,6 +4,7 @@ const CANONICAL_UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type SessionRevocationReason =
+  | 'logout'
   | 'logout_all'
   | 'password_change'
   | 'password_reset'
@@ -19,9 +20,15 @@ export interface ForceDisconnectOptions {
    * permanecen conectadas.
    *
    * Cuando es `undefined`, se desconectan todas las sesiones del usuario
-   * (p. ej. eliminación definitiva de cuenta).
+   * (p. ej. eliminación definitiva de cuenta), salvo que `familyId` acote
+   * la revocación a una sola familia de sesión.
    */
   minSecurityVersion?: number;
+  /**
+   * Familia de sesión (`fid` del JWT / `RefreshToken.familyId`).
+   * Cuando está definida, solo se desconectan sockets de esa familia.
+   */
+  familyId?: string;
   reason?: SessionRevocationReason;
   eventId?: string;
 }
@@ -85,4 +92,28 @@ export function shouldDisconnectSocketForVersion(
     return true;
   }
   return socketSecurityVersion < minSecurityVersion;
+}
+
+/**
+ * Predicado para logout individual por familia de sesión.
+ * Sin `targetFamilyId` → no filtra por familia.
+ * Con `targetFamilyId` → solo coincide la misma familia; sockets legacy sin `familyId`
+ * no se cortan en logout individual (sí en logout-all / eliminación).
+ */
+export function shouldDisconnectSocketForFamily(
+  socketFamilyId: string | undefined,
+  targetFamilyId?: string,
+): boolean {
+  if (targetFamilyId === undefined) {
+    return true;
+  }
+  const target = String(targetFamilyId).trim().toLowerCase();
+  if (!target) {
+    return true;
+  }
+  const socketFid = typeof socketFamilyId === 'string' ? socketFamilyId.trim().toLowerCase() : '';
+  if (!socketFid) {
+    return false;
+  }
+  return socketFid === target;
 }

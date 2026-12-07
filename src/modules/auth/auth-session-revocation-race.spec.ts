@@ -170,7 +170,10 @@ function createTransactionalSessionPrismaMock(opts: {
             rtStore.find((t) => {
               if (where?.id && t.id !== where.id) return false;
               if (where?.tokenHash && t.tokenHash !== where.tokenHash) return false;
+              if (where?.familyId && t.familyId !== where.familyId) return false;
+              if (where?.userId && t.userId !== where.userId) return false;
               if (where?.revokedAt === null && t.revokedAt !== null) return false;
+              if (where?.expiresAt?.gt && t.expiresAt <= where.expiresAt.gt) return false;
               return true;
             }) ?? null;
           if (!row) return null;
@@ -443,9 +446,14 @@ describe('FASE 6.3.7B.3 — AuthService revocación distribuida y carreras con r
     };
     const accessRevocation = {
       isRevoked: jest.fn().mockResolvedValue(false),
+      isSessionRevoked: jest.fn().mockResolvedValue(false),
+      markSessionRevoked: jest.fn().mockResolvedValue(true),
       markRevoked: jest.fn(),
       clearRevoked: jest.fn(),
       forceDisconnect: jest.fn().mockResolvedValue(undefined),
+      getVerificationAttempts: jest.fn().mockResolvedValue(0),
+      registerFailedVerificationAttempt: jest.fn().mockResolvedValue(1),
+      clearVerificationAttempts: jest.fn().mockResolvedValue(undefined),
     };
     const jwtBarClaims = {
       buildForUser: jest.fn(async () => ({})),

@@ -117,6 +117,8 @@ describe('SEC-7A-02 — Seguridad de roles administrativos (AdminController + Ad
     const realtime = { disconnectUser: jest.fn() };
     const accessRevocation = {
       isRevoked: jest.fn().mockResolvedValue(false),
+      isSessionRevoked: jest.fn().mockResolvedValue(false),
+      markSessionRevoked: jest.fn().mockResolvedValue(true),
       forceDisconnect: jest.fn().mockResolvedValue(undefined),
       markRevoked: jest.fn(),
     };

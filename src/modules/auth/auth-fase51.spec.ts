@@ -15,6 +15,9 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
   const refreshSecret = 'test_refresh_secret_hs256';
   const accessRevocationStub = {
     isRevoked: jest.fn().mockResolvedValue(false),
+    isSessionRevoked: jest.fn().mockResolvedValue(false),
+    markSessionRevoked: jest.fn().mockResolvedValue(true),
+    forceDisconnect: jest.fn().mockResolvedValue(undefined),
   };
 
   function makeService(opts?: { passwordHash?: string }) {
@@ -74,7 +77,10 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
             tokens.find((t) => {
               if (where.id && t.id !== where.id) return false;
               if (where.tokenHash && t.tokenHash !== where.tokenHash) return false;
+              if (where.familyId && t.familyId !== where.familyId) return false;
+              if (where.userId && t.userId !== where.userId) return false;
               if (where.revokedAt === null && t.revokedAt) return false;
+              if (where.expiresAt?.gt && t.expiresAt <= where.expiresAt.gt) return false;
               return true;
             }) ?? null;
           if (!row) return null;
@@ -199,7 +205,16 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
       realtime as any,
     );
 
-    return { service, prisma, jwt, tokens, users, passwordResets, deviceTokens, disconnected };
+    return {
+      service,
+      prisma,
+      jwt,
+      tokens,
+      users,
+      passwordResets,
+      deviceTokens,
+      disconnected,
+    };
   }
 
   async function issuePair(service: AuthService) {
@@ -386,23 +401,14 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
   });
 
   it('TEST 15: logout-all invalida access viejos vía sv', async () => {
-    const { service, jwt, users } = makeService();
+    const { service, jwt, users, prisma } = makeService();
     const a = await issuePair(service);
     const beforeSv = (await decodeAccess(jwt, a.accessToken) as any).sv;
     await service.logoutAll('u1');
     expect(users.get('u1').securityVersion).toBe(beforeSv + 1);
     const strategy = new JwtStrategy(
       { getOrThrow: () => accessSecret } as any,
-      {
-        user: {
-          findFirst: jest.fn(async () => ({
-            id: 'u1',
-            email: 'a@test.com',
-            role: Role.USER,
-            securityVersion: users.get('u1').securityVersion,
-          })),
-        },
-      } as any,
+      prisma as any,
       accessRevocationStub as any,
     );
     await expect(
@@ -412,21 +418,12 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
 
   it('TEST 18: access robado falla tras password change', async () => {
     const passwordHash = await hashPassword('oldpass12');
-    const { service, jwt, users } = makeService({ passwordHash });
+    const { service, jwt, prisma } = makeService({ passwordHash });
     const stolen = await issuePair(service);
     await service.changePassword('u1', 'oldpass12', 'newpass99');
     const strategy = new JwtStrategy(
       { getOrThrow: () => accessSecret } as any,
-      {
-        user: {
-          findFirst: jest.fn(async () => ({
-            id: 'u1',
-            email: 'a@test.com',
-            role: Role.USER,
-            securityVersion: users.get('u1').securityVersion,
-          })),
-        },
-      } as any,
+      prisma as any,
       accessRevocationStub as any,
     );
     await expect(
@@ -438,21 +435,12 @@ describe('FASE 5.1 — securityVersion + refresh race', () => {
   });
 
   it('TEST 20: access robado falla tras logout-all', async () => {
-    const { service, jwt, users } = makeService();
+    const { service, jwt, prisma } = makeService();
     const stolen = await issuePair(service);
     await service.logoutAll('u1');
     const strategy = new JwtStrategy(
       { getOrThrow: () => accessSecret } as any,
-      {
-        user: {
-          findFirst: jest.fn(async () => ({
-            id: 'u1',
-            email: 'a@test.com',
-            role: Role.USER,
-            securityVersion: users.get('u1').securityVersion,
-          })),
-        },
-      } as any,
+      prisma as any,
       accessRevocationStub as any,
     );
     await expect(

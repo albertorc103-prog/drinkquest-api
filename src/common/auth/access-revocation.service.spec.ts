@@ -5,6 +5,7 @@ import {
 } from './access-revocation.service';
 import {
   canonicalSessionUserId,
+  shouldDisconnectSocketForFamily,
   shouldDisconnectSocketForVersion,
   userAccountAdvisoryLockKey,
 } from './session-security.util';
@@ -67,6 +68,12 @@ function redisStub(store = new Map<string, string>()) {
         store.delete(key);
         return 1;
       }),
+      incr: jest.fn(async (key: string) => {
+        const next = (Number.parseInt(store.get(key) ?? '0', 10) || 0) + 1;
+        store.set(key, String(next));
+        return next;
+      }),
+      expire: jest.fn(async () => 1),
       publish: jest.fn().mockResolvedValue(1),
       duplicate: jest.fn((override?: { db?: number }) => {
         if (override?.db != null) subscriber.options.db = override.db;
@@ -260,6 +267,74 @@ describe('AccessRevocationService & session-security.util', () => {
     expect(shouldDisconnectSocketForVersion(2, 3)).toBe(true);
     expect(shouldDisconnectSocketForVersion(3, 3)).toBe(false);
     expect(shouldDisconnectSocketForVersion(4, 3)).toBe(false);
+  });
+
+  it('markSessionRevoked / isSessionRevoked usan auth:revoked_sid:* con TTL', async () => {
+    const redis = redisStub();
+    const service = new AccessRevocationService(redis as any);
+    const fid = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    await service.markSessionRevoked(fid, 120);
+    expect(await service.isSessionRevoked(fid.toLowerCase())).toBe(true);
+    expect(service.revokedSessionKey(fid)).toBe(
+      'auth:revoked_sid:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    );
+    expect(redis.client.set).toHaveBeenCalledWith(
+      'auth:revoked_sid:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      '1',
+      'EX',
+      120,
+    );
+  });
+
+  it('forceDisconnect con familyId publica JSON acotado y no tumba otras familias', async () => {
+    const redis = redisStub();
+    const service = new AccessRevocationService(redis as any);
+    const handler = jest.fn();
+    service.setDisconnectHandler(handler);
+    await service.forceDisconnect('user-1', {
+      familyId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      reason: 'logout',
+    });
+    expect(handler).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({
+        familyId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        reason: 'logout',
+      }),
+    );
+    const published = String(redis.client.publish.mock.calls[0][1]);
+    expect(published).toContain('familyId');
+    expect(published).toContain('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+  });
+
+  it('contadores de verificación de email se incrementan y limpian', async () => {
+    const redis = redisStub();
+    const service = new AccessRevocationService(redis as any);
+    const hash = 'ip:203.0.113.9';
+    expect(await service.registerFailedVerificationAttempt(hash)).toBe(1);
+    expect(await service.registerFailedVerificationAttempt(hash)).toBe(2);
+    expect(await service.getVerificationAttempts(hash)).toBe(2);
+    await service.clearVerificationAttempts(hash);
+    expect(await service.getVerificationAttempts(hash)).toBe(0);
+  });
+
+  it('contadores locales de verificación fallan cerrados ante Redis caído', async () => {
+    const redis = redisStub();
+    redis.client.incr = jest.fn().mockRejectedValue(new Error('redis down'));
+    redis.client.get = jest.fn().mockRejectedValue(new Error('redis down'));
+    const service = new AccessRevocationService(redis as any);
+    expect(await service.registerFailedVerificationAttempt('user:u1')).toBe(1);
+    expect(await service.registerFailedVerificationAttempt('user:u1')).toBe(2);
+    expect(await service.getVerificationAttempts('user:u1')).toBe(2);
+    await service.clearVerificationAttempts('user:u1');
+    expect(await service.getVerificationAttempts('user:u1')).toBe(0);
+  });
+
+  it('shouldDisconnectSocketForFamily preserva otras familias y sockets legacy en logout individual', () => {
+    expect(shouldDisconnectSocketForFamily('f1', undefined)).toBe(true);
+    expect(shouldDisconnectSocketForFamily('f1', 'f1')).toBe(true);
+    expect(shouldDisconnectSocketForFamily('f1', 'f2')).toBe(false);
+    expect(shouldDisconnectSocketForFamily(undefined, 'f1')).toBe(false);
   });
 
   it('userAccountAdvisoryLockKey coincide exactamente con la semilla account-delete:${uuid}', () => {
