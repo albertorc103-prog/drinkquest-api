@@ -19,7 +19,11 @@ import { AccessRevocationService } from '../../common/auth/access-revocation.ser
 import { verifyPassword } from '../../common/utils/crypto.util';
 import { PrismaService } from '../../database/prisma.service';
 import { StorageDeletionService } from '../uploads/storage-deletion.service';
-import { extractOwnedObjectKey } from '../uploads/utils/storage-key.util';
+import {
+  extractOwnedObjectKey,
+  isAccountDeletionObjectKey,
+  urlReferencesObjectKey,
+} from '../uploads/utils/storage-key.util';
 import { BarAccountDeletionService } from './bar-account-deletion.service';
 
 export type DeleteOwnAccountResult = {
@@ -126,7 +130,7 @@ export class AccountDeletionService {
           revokeArmed = true;
           await this.accessRevocation.forceDisconnect(user.id);
 
-          const storageKeys = await this.collectPersonalStorageKeys(tx, user.id, user.avatarUrl);
+          const storageKeys = await this.collectOwnedStorageKeys(tx, user.id, user.avatarUrl);
           const now = new Date();
 
           await this.unlinkReservations(tx, user.id, now);
@@ -263,10 +267,16 @@ export class AccountDeletionService {
     return Number.parseInt(hex, 16) | 0;
   }
 
-  private async collectPersonalStorageKeys(
+  /**
+   * Recolecta objectKeys propios ANTES de borrar UploadAsset / feed / chat.
+   * Titularidad: avatar + feed + chat propios + filas UploadAsset del owner.
+   * Opcional `barId`: excluye medios aún referenciados por el local soft-closed.
+   */
+  async collectOwnedStorageKeys(
     tx: Prisma.TransactionClient,
     userId: string,
     avatarUrl: string | null,
+    opts?: { barId?: string },
   ): Promise<Set<string>> {
     const keys = new Set<string>();
     const avatarKey = extractOwnedObjectKey(avatarUrl);
@@ -294,7 +304,129 @@ export class AccountDeletionService {
       }
     }
 
+    // SEC-7A-09 storage: capturar UploadAsset.objectKey antes del wipe (no asumir por URL sola).
+    const assets = await tx.uploadAsset.findMany({
+      where: { ownerUserId: userId },
+      select: {
+        objectKey: true,
+        barMedalDesignProposals: { select: { id: true }, take: 1 },
+      },
+    });
+    for (const asset of assets) {
+      if (asset.barMedalDesignProposals.length > 0) continue; // Restrict / arte aún referenciado
+      if (!isAccountDeletionObjectKey(asset.objectKey)) continue;
+      keys.add(asset.objectKey);
+    }
+
+    if (opts?.barId) {
+      const preserved = await this.collectSurvivingBarMediaKeys(tx, opts.barId);
+      for (const key of preserved) keys.delete(key);
+    }
+
+    await this.excludeGloballyReferencedKeys(tx, keys);
+
     return keys;
+  }
+
+  /** Medios del local que permanecen referenciados tras soft-close comercial. */
+  private async collectSurvivingBarMediaKeys(
+    tx: Prisma.TransactionClient,
+    barId: string,
+  ): Promise<Set<string>> {
+    const preserved = new Set<string>();
+    const addFromUrl = (url: string | null | undefined) => {
+      const key = extractOwnedObjectKey(url, [
+        'avatars/',
+        'feed/',
+        'chat/',
+        'drinks/',
+        'promotions/',
+        'medals/',
+      ]);
+      if (key) preserved.add(key);
+    };
+
+    const bar = await tx.bar.findUnique({
+      where: { id: barId },
+      select: { logoUrl: true, bannerUrl: true },
+    });
+    addFromUrl(bar?.logoUrl);
+    addFromUrl(bar?.bannerUrl);
+
+    const [promos, drinks, events, rooftops] = await Promise.all([
+      tx.barPromotion.findMany({ where: { barId }, select: { imageUrl: true } }),
+      tx.barSpecialDrink.findMany({ where: { barId }, select: { imageUrl: true } }),
+      tx.barVenueEvent.findMany({ where: { barId }, select: { imageUrl: true } }),
+      tx.barRooftopPackage.findMany({ where: { barId }, select: { imageUrl: true } }),
+    ]);
+    for (const row of [...promos, ...drinks, ...events, ...rooftops]) {
+      addFromUrl(row.imageUrl);
+    }
+    return preserved;
+  }
+
+  /**
+   * No borrar catálogo global / eventos globales todavía apuntados por imageKey|imageUrl.
+   * Solo inspecciona candidatos ya en el set (sin limpieza histórica masiva).
+   */
+  private async excludeGloballyReferencedKeys(
+    tx: Prisma.TransactionClient,
+    keys: Set<string>,
+  ): Promise<void> {
+    if (keys.size === 0) return;
+    const candidates = [...keys];
+
+    const catalogDrinks = await tx.drink.findMany({
+      where: {
+        OR: [
+          { imageKey: { in: candidates } },
+          { imageUrl: { in: candidates } },
+        ],
+      },
+      select: { imageKey: true, imageUrl: true },
+      take: 500,
+    });
+    for (const drink of catalogDrinks) {
+      for (const key of candidates) {
+        if (
+          urlReferencesObjectKey(drink.imageKey, key) ||
+          urlReferencesObjectKey(drink.imageUrl, key)
+        ) {
+          keys.delete(key);
+        }
+      }
+    }
+
+    // URLs absolutas en catálogo: barrido acotado por candidatos drinks/*
+    const drinkFolderKeys = candidates.filter((k) => k.startsWith('drinks/'));
+    if (drinkFolderKeys.length > 0) {
+      const withUrls = await tx.drink.findMany({
+        where: { imageUrl: { not: null }, deletedAt: null },
+        select: { imageUrl: true, imageKey: true },
+        take: 500,
+      });
+      for (const drink of withUrls) {
+        for (const key of drinkFolderKeys) {
+          if (
+            urlReferencesObjectKey(drink.imageKey, key) ||
+            urlReferencesObjectKey(drink.imageUrl, key)
+          ) {
+            keys.delete(key);
+          }
+        }
+      }
+    }
+
+    const globalEvents = await tx.globalEvent.findMany({
+      where: { imageUrl: { not: null }, deletedAt: null },
+      select: { imageUrl: true },
+      take: 200,
+    });
+    for (const ev of globalEvents) {
+      for (const key of candidates) {
+        if (urlReferencesObjectKey(ev.imageUrl, key)) keys.delete(key);
+      }
+    }
   }
 
   /**
@@ -397,7 +529,13 @@ export class AccountDeletionService {
     await tx.placeVisit.deleteMany({ where: { userId } });
     await tx.placeReview.deleteMany({ where: { userId } });
     await tx.gamificationReward.deleteMany({ where: { userId } });
-    await tx.uploadAsset.deleteMany({ where: { ownerUserId: userId } });
+    // No borrar UploadAsset aún referenciado por propuestas de medalla (onDelete: Restrict).
+    await tx.uploadAsset.deleteMany({
+      where: {
+        ownerUserId: userId,
+        barMedalDesignProposals: { none: {} },
+      },
+    });
     await tx.userNotificationPreferences.deleteMany({ where: { userId } });
     await tx.promotionAnalyticsEvent.updateMany({
       where: { userId },

@@ -34,7 +34,6 @@ import { MailService } from '../notifications/mail.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SubscriptionCancellationService } from '../subscriptions/subscription-cancellation.service';
 import { StorageDeletionService } from '../uploads/storage-deletion.service';
-import { extractOwnedObjectKey } from '../uploads/utils/storage-key.util';
 import { AccountDeletionService, DeleteOwnAccountResult } from './account-deletion.service';
 
 export type BarDeletionAssistanceResult = {
@@ -197,9 +196,6 @@ export class BarAccountDeletionService {
           await this.accessRevocation.forceDisconnect(user.id);
 
           const now = new Date();
-          const storageKeys = new Set<string>();
-          const avatarKey = extractOwnedObjectKey(user.avatarUrl);
-          if (avatarKey) storageKeys.add(avatarKey);
 
           // 1) Cierre comercial del local (conserva row + medallas/historial de terceros).
           await this.closeCommercialSurface(tx, bar.id, now, notifyUserIds);
@@ -207,7 +203,15 @@ export class BarAccountDeletionService {
           // 2) Suscripción local + outbox proveedor (sin cancelación real Stripe).
           const subOutcome = await this.cancelLocalSubscription(tx, bar.id, user.id, now);
 
-          // 3) Datos personales del titular (chat/social/tokens) sin Cascade del Bar.
+          // 3) Keys propias (avatar/feed/chat/UploadAsset) excluyendo medios aún referenciados por el bar.
+          const storageKeys = await this.userDeletion.collectOwnedStorageKeys(
+            tx,
+            user.id,
+            user.avatarUrl,
+            { barId: bar.id },
+          );
+
+          // 4) Datos personales del titular (chat/social/tokens) sin Cascade del Bar.
           await this.userDeletion.anonymizeChatForUserPublic(tx, user.id, now, storageKeys);
           await this.userDeletion.wipeUserOwnedData(tx, user.id);
 
@@ -228,7 +232,7 @@ export class BarAccountDeletionService {
             data: { scannedById: null },
           });
 
-          // 4) Desvincular titular (SetNull) y anonimizar contacto personal del local.
+          // 5) Desvincular titular (SetNull) y anonimizar contacto personal del local.
           await tx.bar.update({
             where: { id: bar.id },
             data: {
@@ -239,6 +243,7 @@ export class BarAccountDeletionService {
             },
           });
 
+          // 6) Outbox R2 en la misma TX (sin deleteObject físico pre-COMMIT).
           const enqueuedStorage = await this.storageDeletion.enqueueKeys(
             tx,
             [...storageKeys],

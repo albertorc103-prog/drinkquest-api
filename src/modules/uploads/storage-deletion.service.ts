@@ -9,7 +9,10 @@ import {
 import { AccountDeletionStatus, Prisma, StorageDeletionJobStatus } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { StorageService } from './storage.service';
-import { isPersonalObjectKey } from './utils/storage-key.util';
+import {
+  isAccountDeletionObjectKey,
+  isObjectKeyScopedToFormerUser,
+} from './utils/storage-key.util';
 
 const POLL_INTERVAL_MS = 15_000;
 const MAX_ATTEMPTS = 8;
@@ -40,14 +43,23 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
     this.timer = null;
   }
 
-  /** Encola keys personales de forma idempotente (unique object_key+reason). */
+  /**
+   * Encola objectKeys de forma idempotente (unique object_key+reason).
+   * Solo acepta prefijos de carpetas de upload; no borra físicos aquí (post-COMMIT).
+   */
   async enqueueKeys(
     tx: Prisma.TransactionClient,
     keys: string[],
     formerUserId: string,
     reason = 'user_account_deletion',
   ): Promise<number> {
-    const unique = [...new Set(keys.map((k) => k.trim()).filter((k) => isPersonalObjectKey(k)))];
+    const unique = [
+      ...new Set(
+        keys
+          .map((k) => k.replace(/^\//, '').trim())
+          .filter((k) => isAccountDeletionObjectKey(k)),
+      ),
+    ];
     let created = 0;
     for (const objectKey of unique) {
       try {
@@ -163,6 +175,96 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
     return Math.min(base, 15 * 60_000);
   }
 
+  /**
+   * Referencias vivas en PostgreSQL al objectKey (ledger + URLs supervivientes).
+   * Reduce (no elimina) la ventana TOCTOU antes de DeleteObject frente a R2.
+   */
+  private async findLiveObjectKeyReference(objectKey: string): Promise<string | null> {
+    const key = objectKey.replace(/^\//, '').trim();
+    if (!key) return 'empty_key';
+
+    const upload = await this.prisma.uploadAsset.findFirst({
+      where: { objectKey: key },
+      select: { id: true },
+    });
+    if (upload) return 'upload_asset';
+
+    const drink = await this.prisma.drink.findFirst({
+      where: {
+        OR: [{ imageKey: key }, { imageUrl: key }, { imageUrl: { contains: key } }],
+      },
+      select: { id: true },
+    });
+    if (drink) return 'drink_catalog';
+
+    const userAvatar = await this.prisma.user.findFirst({
+      where: { avatarUrl: { contains: key } },
+      select: { id: true },
+    });
+    if (userAvatar) return 'user_avatar';
+
+    const bar = await this.prisma.bar.findFirst({
+      where: {
+        OR: [{ logoUrl: { contains: key } }, { bannerUrl: { contains: key } }],
+      },
+      select: { id: true },
+    });
+    if (bar) return 'bar_branding';
+
+    const promo = await this.prisma.barPromotion.findFirst({
+      where: { imageUrl: { contains: key } },
+      select: { id: true },
+    });
+    if (promo) return 'bar_promotion';
+
+    const special = await this.prisma.barSpecialDrink.findFirst({
+      where: { imageUrl: { contains: key } },
+      select: { id: true },
+    });
+    if (special) return 'bar_special_drink';
+
+    const venue = await this.prisma.barVenueEvent.findFirst({
+      where: { imageUrl: { contains: key } },
+      select: { id: true },
+    });
+    if (venue) return 'bar_venue_event';
+
+    const rooftop = await this.prisma.barRooftopPackage.findFirst({
+      where: { imageUrl: { contains: key } },
+      select: { id: true },
+    });
+    if (rooftop) return 'bar_rooftop_package';
+
+    const globalEvent = await this.prisma.globalEvent.findFirst({
+      where: { imageUrl: { contains: key } },
+      select: { id: true },
+    });
+    if (globalEvent) return 'global_event';
+
+    const feed = await this.prisma.feedPost.findFirst({
+      where: {
+        OR: [{ imageKey: key }, { imageUrl: key }, { imageUrl: { contains: key } }],
+      },
+      select: { id: true },
+    });
+    if (feed) return 'feed_post';
+
+    const chat = await this.prisma.chatMessage.findFirst({
+      where: {
+        OR: [
+          { imageKey: key },
+          { imageUrl: key },
+          { imageUrl: { contains: key } },
+          { audioUrl: { contains: key } },
+        ],
+      },
+      select: { id: true },
+    });
+    if (chat) return 'chat_message';
+
+    return null;
+  }
+
   private async processClaimed(
     jobId: string,
     objectKey: string,
@@ -171,6 +273,48 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
   ): Promise<'completed' | 'failed' | 'abandoned'> {
     const nextAttempts = attemptsBefore + 1;
     try {
+      if (!isAccountDeletionObjectKey(objectKey)) {
+        await this.prisma.storageDeletionJob.update({
+          where: { id: jobId },
+          data: {
+            status: StorageDeletionJobStatus.ABANDONED,
+            lastError: 'invalid_or_external_object_key',
+            attempts: nextAttempts,
+          },
+        });
+        if (formerUserId) await this.maybeCompleteAudit(formerUserId);
+        return 'abandoned';
+      }
+
+      if (!isObjectKeyScopedToFormerUser(objectKey, formerUserId)) {
+        await this.prisma.storageDeletionJob.update({
+          where: { id: jobId },
+          data: {
+            status: StorageDeletionJobStatus.ABANDONED,
+            lastError: 'object_key_owner_scope_mismatch',
+            attempts: nextAttempts,
+          },
+        });
+        if (formerUserId) await this.maybeCompleteAudit(formerUserId);
+        return 'abandoned';
+      }
+
+      // Rechequeo inmediato pre-DeleteObject (no atómico con R2; ver acta C.4.1).
+      const liveReason = await this.findLiveObjectKeyReference(objectKey);
+      if (liveReason) {
+        await this.prisma.storageDeletionJob.update({
+          where: { id: jobId },
+          data: {
+            status: StorageDeletionJobStatus.COMPLETED,
+            completedAt: new Date(),
+            lastError: `skipped_still_referenced:${liveReason}`,
+            attempts: nextAttempts,
+          },
+        });
+        if (formerUserId) await this.maybeCompleteAudit(formerUserId);
+        return 'completed';
+      }
+
       await this.storage.deleteObject(objectKey);
       await this.prisma.storageDeletionJob.update({
         where: { id: jobId },

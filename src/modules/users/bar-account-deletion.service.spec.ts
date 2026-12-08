@@ -42,6 +42,7 @@ describe('BarAccountDeletionService', () => {
   let userDeletion: {
     anonymizeChatForUserPublic: jest.Mock;
     wipeUserOwnedData: jest.Mock;
+    collectOwnedStorageKeys: jest.Mock;
   };
   let service: BarAccountDeletionService;
 
@@ -151,6 +152,7 @@ describe('BarAccountDeletionService', () => {
     userDeletion = {
       anonymizeChatForUserPublic: jest.fn(),
       wipeUserOwnedData: jest.fn(),
+      collectOwnedStorageKeys: jest.fn().mockResolvedValue(new Set(['avatars/bo.jpg'])),
     };
 
     service = new BarAccountDeletionService(
@@ -292,10 +294,20 @@ describe('BarAccountDeletionService', () => {
     );
   });
 
-  it('16. solo encola avatar personal (no logo comercial)', async () => {
+  it('16. encola keys de collectOwnedStorageKeys (sin inventar logo comercial)', async () => {
+    userDeletion.collectOwnedStorageKeys.mockResolvedValue(
+      new Set(['avatars/bo.jpg', 'feed/bar-owner/post1.jpg']),
+    );
     await service.deleteOwnBarAccount('bar-owner-1', 'Secret123!');
+    expect(userDeletion.collectOwnedStorageKeys).toHaveBeenCalledWith(
+      expect.anything(),
+      'bar-owner-1',
+      barOwner.avatarUrl,
+      { barId: 'bar-1' },
+    );
     const keys: string[] = storageDeletion.enqueueKeys.mock.calls[0][1];
-    expect(keys.every((k) => k.startsWith('avatars/'))).toBe(true);
+    expect(keys).toEqual(expect.arrayContaining(['avatars/bo.jpg', 'feed/bar-owner/post1.jpg']));
+    expect(keys.some((k) => k.includes('logo') || k.startsWith('promotions/'))).toBe(false);
   });
 
   it('19. protege ADMIN', async () => {

@@ -3,7 +3,7 @@ import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { buildPublicObjectUrl, resolvePublicObjectBase } from './utils/minio-url.util';
-import { isPersonalObjectKey } from './utils/storage-key.util';
+import { isAccountDeletionObjectKey } from './utils/storage-key.util';
 
 function buildS3Endpoint(useSsl: boolean, host: string, port: number): string {
   const protocol = useSsl ? 'https' : 'http';
@@ -147,13 +147,13 @@ export class StorageService {
   }
 
   /**
-   * Elimina un objeto personal del bucket (outbox de eliminación de cuenta).
+   * Elimina un objeto del bucket vía outbox de eliminación de cuenta.
    * Idempotente: NoSuchKey / NotFound se tratan como éxito.
-   * Rechaza keys fuera de carpetas personales (avatars/feed/chat).
+   * Solo carpetas de upload autorizadas (avatars/feed/chat/drinks/promotions/medals).
    */
   async deleteObject(objectKey: string): Promise<{ deleted: true; missing?: boolean }> {
     const key = objectKey.replace(/^\//, '').trim();
-    if (!key || !isPersonalObjectKey(key)) {
+    if (!key || !isAccountDeletionObjectKey(key)) {
       throw new ServiceUnavailableException('Clave de almacenamiento no permitida para borrado.');
     }
     if (this.storageMisconfiguredForClients) {

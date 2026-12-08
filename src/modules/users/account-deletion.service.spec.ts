@@ -83,7 +83,17 @@ describe('AccountDeletionService', () => {
       placeVisit: { deleteMany: jest.fn() },
       placeReview: { deleteMany: jest.fn() },
       gamificationReward: { deleteMany: jest.fn() },
-      uploadAsset: { deleteMany: jest.fn() },
+      uploadAsset: {
+        findMany: jest.fn().mockResolvedValue([]),
+        deleteMany: jest.fn(),
+      },
+      drink: { findMany: jest.fn().mockResolvedValue([]) },
+      globalEvent: { findMany: jest.fn().mockResolvedValue([]) },
+      bar: { findUnique: jest.fn() },
+      barPromotion: { findMany: jest.fn().mockResolvedValue([]) },
+      barSpecialDrink: { findMany: jest.fn().mockResolvedValue([]) },
+      barVenueEvent: { findMany: jest.fn().mockResolvedValue([]) },
+      barRooftopPackage: { findMany: jest.fn().mockResolvedValue([]) },
       userNotificationPreferences: { deleteMany: jest.fn() },
       promotionAnalyticsEvent: { updateMany: jest.fn() },
       postLike: { deleteMany: jest.fn() },
@@ -231,10 +241,42 @@ describe('AccountDeletionService', () => {
     );
   });
 
-  it('15. solo encola keys personales (no promotions/drinks)', async () => {
+  it('15. encola UploadAsset propio (incl. drinks/) y no URLs externas inventadas', async () => {
+    prisma.__tx.uploadAsset.findMany.mockResolvedValue([
+      {
+        objectKey: 'drinks/user-1/capture.png',
+        barMedalDesignProposals: [],
+      },
+      {
+        objectKey: 'promotions/hijack.jpg',
+        barMedalDesignProposals: [{ id: 'medal-ref' }],
+      },
+    ]);
     await service.deleteOwnUserAccount('user-1', 'Secret123!');
     const keys: string[] = [...storageDeletion.enqueueKeys.mock.calls[0][1]];
-    expect(keys.every((k) => /^(avatars|feed|chat)\//.test(k))).toBe(true);
+    expect(keys).toEqual(
+      expect.arrayContaining(['avatars/u1.jpg', 'feed/p1.jpg', 'chat/img1.jpg', 'drinks/user-1/capture.png']),
+    );
+    expect(keys).not.toContain('promotions/hijack.jpg');
+    expect(prisma.__tx.uploadAsset.findMany).toHaveBeenCalled();
+    expect(prisma.__tx.uploadAsset.deleteMany).toHaveBeenCalledWith({
+      where: {
+        ownerUserId: 'user-1',
+        barMedalDesignProposals: { none: {} },
+      },
+    });
+  });
+
+  it('15b. excluye objectKey aún referenciado por catálogo global Drink', async () => {
+    prisma.__tx.uploadAsset.findMany.mockResolvedValue([
+      { objectKey: 'drinks/user-1/catalog-leak.png', barMedalDesignProposals: [] },
+    ]);
+    prisma.__tx.drink.findMany.mockResolvedValue([
+      { imageKey: 'drinks/user-1/catalog-leak.png', imageUrl: null },
+    ]);
+    await service.deleteOwnUserAccount('user-1', 'Secret123!');
+    const keys: string[] = [...storageDeletion.enqueueKeys.mock.calls[0][1]];
+    expect(keys).not.toContain('drinks/user-1/catalog-leak.png');
   });
 
   it('19. flujo USER interno rechaza rol BAR', async () => {
