@@ -18,6 +18,7 @@ import { RequirePermissions } from '../auth/decorators/require-permissions.decor
 import { PermissionsGuard } from '../auth/guards/permissions.guard';
 import { AuthPermission } from '../auth/permissions/auth-permission.enum';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { HealthService } from '../../common/health/health.service';
 import { AdminService } from './admin.service';
 import { AdminBarsMenuService } from './admin-bars-menu.service';
 import { AdminSetBarMenuDto } from './dto/admin-set-bar-menu.dto';
@@ -32,7 +33,18 @@ export class AdminController {
   constructor(
     private readonly admin: AdminService,
     private readonly adminBarsMenu: AdminBarsMenuService,
+    private readonly health: HealthService,
   ) {}
+
+  @Get('system/health')
+  @RequirePermissions(AuthPermission.MANAGE_USERS)
+  @ApiOperation({
+    summary:
+      'Diagnóstico operativo autorizado (sin secretos). Brevo verify cacheado; no usar como healthcheck público.',
+  })
+  systemHealth() {
+    return this.health.getAdminHealth();
+  }
 
   @Get('analytics/growth')
   @RequirePermissions(AuthPermission.VIEW_ANALYTICS)

@@ -47,10 +47,13 @@ function assert(cond, msg) {
 async function main() {
   console.log(`Running smoke against ${BASE}`);
 
-  // 0) Health endpoint
+  // 0) Health endpoint (SEC-7A-07: contrato público sanitizado — sin mailDetail/missingEnv)
   const health = await req('/health', { expected: 200 });
   assert(['ok', 'degraded'].includes(health.json.status), 'Health status inválido');
   assert(health.json.services?.database, 'Health sin services.database');
+  assert(health.json.services?.auth, 'Health sin services.auth');
+  assert(health.json.mailDetail === undefined, 'Health no debe exponer mailDetail');
+  assert(health.json.missingEnv === undefined, 'Health no debe exponer missingEnv');
 
   // 1) Auth + intent mismatch + refresh
   const userTokens = await login('user');

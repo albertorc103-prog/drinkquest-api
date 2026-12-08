@@ -113,20 +113,15 @@ export class MailService implements OnModuleInit {
     return Boolean(this.brevoApiKey) || this.transporter != null;
   }
 
-  /** Motivo legible para /health (sin secretos). */
+  /**
+   * Resumen seguro para diagnóstico autorizado.
+   * No expone longitud de clave, prefijo, remitente ni nombres de env faltantes.
+   */
   getMailStatusDetail(): string {
-    const from = this.getFromAddress();
-    if (!this.isMailEnabled()) {
-      return `MAIL_ENABLED is not true; from=${from}`;
-    }
-    if (this.brevoApiKey) {
-      const prefixOk = this.brevoApiKey.startsWith('xkeysib-');
-      return (
-        `brevo_api_key_present; prefix_ok=${prefixOk}; len=${this.brevoApiKey.length}; from=${from}`
-      );
-    }
-    if (this.transporter) return `smtp_transporter_present; from=${from}`;
-    return `missing BREVO_API_KEY and SMTP; from=${from}`;
+    if (!this.isMailEnabled()) return 'disabled';
+    if (this.brevoApiKey) return 'brevo_configured';
+    if (this.transporter) return 'smtp_configured';
+    return 'not_configured';
   }
 
   private getFromAddress(): string {

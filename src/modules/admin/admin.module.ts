@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { HealthModule } from '../../common/health/health.module';
 import { AuthModule } from '../auth/auth.module';
 import { PromotionsModule } from '../promotions/promotions.module';
 import { SubscriptionsModule } from '../subscriptions/subscriptions.module';
@@ -12,7 +13,14 @@ import { AdminBarsMenuService } from './admin-bars-menu.service';
 import { AdminService } from './admin.service';
 
 @Module({
-  imports: [AuthModule, SubscriptionsModule, PromotionsModule, UsersModule, UploadsModule],
+  imports: [
+    AuthModule,
+    SubscriptionsModule,
+    PromotionsModule,
+    UsersModule,
+    UploadsModule,
+    HealthModule,
+  ],
   controllers: [
     AdminController,
     AdminSubscriptionsController,

@@ -131,7 +131,12 @@ describe('SEC-7A-02 — Seguridad de roles administrativos (AdminController + Ad
       realtime as never,
       accessRevocation as never,
     );
-    const controller = new AdminController(service, adminBarsMenu as never);
+    const health = { getAdminHealth: jest.fn() };
+    const controller = new AdminController(
+      service,
+      adminBarsMenu as never,
+      health as never,
+    );
 
     return {
       prisma,
