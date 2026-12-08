@@ -1326,4 +1326,74 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
       ctx.replicaB.gateway.onModuleDestroy();
     });
   });
+
+  describe('D.14 — socket.join async (no-floating-promises)', () => {
+    it('rechazo de join en reconexión handleConnection → eviction', async () => {
+      const ctx = buildScenario();
+      const token = await signAccessToken({ sub: USER_A, sv: 1 });
+      const res = await ctx.replicaA.connectClient({
+        id: 'sock-join-fail',
+        authToken: token,
+      });
+      expect(res.accepted).toBe(true);
+
+      const live = res.socket;
+      live.join.mockRejectedValueOnce(new Error('redis_adapter_join_failed'));
+      await ctx.replicaA.gateway.handleConnection(live);
+
+      expect(live.disconnected).toBe(true);
+
+      ctx.replicaA.gateway.onModuleDestroy();
+      ctx.replicaB.gateway.onModuleDestroy();
+    });
+
+    it('join_room await: fallo de join propaga error al cliente', async () => {
+      const ctx = buildScenario();
+      const token = await signAccessToken({ sub: USER_A, sv: 1 });
+      const { socket } = await ctx.replicaA.connectClient({
+        id: 'sock-join-room-fail',
+        authToken: token,
+      });
+      expect(socket.disconnected).toBe(false);
+
+      socket.join.mockRejectedValueOnce(new Error('join_room_adapter_down'));
+
+      await expect(
+        ctx.replicaA.gateway.joinRoom(socket, { roomId: 'room-ab' }),
+      ).rejects.toBeTruthy();
+
+      ctx.replicaA.gateway.onModuleDestroy();
+      ctx.replicaB.gateway.onModuleDestroy();
+    });
+
+    it('join_room: revocación tras join hace leave y no deja ack OK', async () => {
+      const ctx = buildScenario();
+      const token = await signAccessToken({ sub: USER_A, sv: 1 });
+      const { socket } = await ctx.replicaA.connectClient({
+        id: 'sock-join-revoke',
+        authToken: token,
+      });
+
+      let joinResolved = false;
+      socket.join.mockImplementationOnce(async (room: string) => {
+        socket.rooms.add(room);
+        await ctx.replicaA.accessRevocation.forceDisconnect(USER_A, {
+          minSecurityVersion: 2,
+          reason: 'logout_all',
+        });
+        joinResolved = true;
+      });
+
+      await expect(
+        ctx.replicaA.gateway.joinRoom(socket, { roomId: 'room-ab' }),
+      ).rejects.toBeInstanceOf(WsException);
+
+      expect(joinResolved).toBe(true);
+      expect(socket.leave).toHaveBeenCalledWith('room:room-ab');
+      expect(socket.rooms.has('room:room-ab')).toBe(false);
+
+      ctx.replicaA.gateway.onModuleDestroy();
+      ctx.replicaB.gateway.onModuleDestroy();
+    });
+  });
 });

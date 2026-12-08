@@ -114,7 +114,16 @@ export class AuthService {
       return created;
     });
 
-    this.queueEmailVerification(user.id, user.email);
+    // Fire-and-forget intencional: el registro no debe esperar SMTP.
+    // try/catch interno + .catch externo → sin unhandledRejection.
+    void this.queueEmailVerification(user.id, user.email).catch((err) => {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'register_email_queue_rejected',
+          error: sanitizeErrorForLog(err).message,
+        }),
+      );
+    });
     return this.issueTokensForUser(user.id, user.email, user.role);
   }
 

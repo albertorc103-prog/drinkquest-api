@@ -267,10 +267,17 @@ export class ChatGateway
       });
       this.scheduleSocketExpiryTimer(client, state);
 
-      client.join(`user:${state.userId}`);
-      client.join(`user_sv:${state.userId}:${state.securityVersion}`);
+      // Socket.IO 4 + adapter Redis: join() puede devolver Promise — await obligatorio.
+      await this.joinManagedRoom(client, `user:${state.userId}`);
+      await this.joinManagedRoom(
+        client,
+        `user_sv:${state.userId}:${state.securityVersion}`,
+      );
       if (state.familyId) {
-        client.join(`user_fid:${state.userId}:${state.familyId}`);
+        await this.joinManagedRoom(
+          client,
+          `user_fid:${state.userId}:${state.familyId}`,
+        );
       }
 
       await this.users.setOnline(state.userId, true);
@@ -295,7 +302,7 @@ export class ChatGateway
       }
 
       for (const roomId of roomIds) {
-        client.join(`room:${roomId}`);
+        await this.joinManagedRoom(client, `room:${roomId}`);
       }
 
       await this.emitAuthorizedPresence(state.userId, true);
@@ -341,7 +348,18 @@ export class ChatGateway
         throw new ForbiddenException('No perteneces a esta sala');
       }
       this.assertStillActivePostAwait(client, state);
-      client.join(`room:${roomId}`);
+      await this.joinManagedRoom(client, `room:${roomId}`);
+      // Revocación durante await join: no dejar membresía huérfana ni ack OK.
+      try {
+        this.assertStillActivePostAwait(client, state);
+      } catch (err) {
+        try {
+          await client.leave(`room:${roomId}`);
+        } catch {
+          // best-effort leave; la eviction/cleanup posterior cubre el resto
+        }
+        throw err;
+      }
       return { ok: true };
     });
   }
@@ -716,6 +734,14 @@ export class ChatGateway
       client.data.role = effectiveRole;
     }
     return state;
+  }
+
+  /**
+   * Une el socket a una sala gestionada. Con Redis adapter, `join` es async;
+   * fallos suben al caller (connection → eviction; join_room → error WS).
+   */
+  private async joinManagedRoom(client: Socket, room: string): Promise<void> {
+    await client.join(room);
   }
 
   private assertStillActivePostAwait(client: Socket, state: SocketSessionState): void {

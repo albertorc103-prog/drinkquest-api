@@ -10,6 +10,7 @@ import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { AppModule } from './app.module';
 import { ConfigurableIoAdapter } from './common/adapters/configurable-io.adapter';
 import { installConsoleLogSanitizer } from './common/logging/log-sanitize.util';
+import { handleBootstrapRejection } from './common/bootstrap/bootstrap-fatal.util';
 import { buildCorsOptions } from './common/utils/cors.util';
 
 // SEC-7A-12: sanitiza console.* antes de Winston (errores de arranque / bootstrap).
@@ -132,4 +133,4 @@ async function bootstrap() {
   );
 }
 
-bootstrap();
+void bootstrap().catch(handleBootstrapRejection);
