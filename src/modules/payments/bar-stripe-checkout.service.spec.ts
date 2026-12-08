@@ -52,7 +52,7 @@ function setup(
   };
   const sync = new StripeSubscriptionSyncService(
     prisma as any,
-    { mutate } as any,
+    { mutate, notifyAfterPersisted: jest.fn() } as any,
     config as any,
     redis as any,
   );

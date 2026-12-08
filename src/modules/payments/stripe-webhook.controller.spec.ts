@@ -151,7 +151,7 @@ describe('StripeWebhookController — regresión SEC-7A-01', () => {
       };
       const sync = new StripeSubscriptionSyncService(
         prisma as any,
-        { mutate } as any,
+        { mutate, notifyAfterPersisted: jest.fn() } as any,
         makeConfigMock() as any,
         redis as any,
       );

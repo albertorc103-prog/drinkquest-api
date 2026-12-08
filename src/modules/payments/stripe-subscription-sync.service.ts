@@ -14,6 +14,7 @@ import {
   normalizeSubscriptionPlan,
   promotionsEnabledForPlan,
 } from '../subscriptions/subscription-plan.util';
+import { isBarCommerciallyClosed } from './bar-commercial-state.util';
 import {
   STRIPE_OWNERSHIP_DENIED_MESSAGE,
   StripeOwnershipError,
@@ -88,8 +89,10 @@ export class StripeSubscriptionSyncService {
 
     const eventType = this.eventTypeForTransition(local.status, status);
 
-    await this.subscriptions.mutate(
+    const applied = await this.mutateIfBarCommerciallyOpen(
       barId,
+      context,
+      local,
       {
         status,
         plan,
@@ -102,10 +105,10 @@ export class StripeSubscriptionSyncService {
         trialEndsAt:
           status === SubscriptionStatus.TRIAL ? currentPeriodEnd : local.trialEndsAt,
       },
-      { actorSource: 'stripe', reason: `stripe:${stripeSub.status}` },
       { eventType, statusChange: local.status !== status, payload: { stripeSubscriptionId: stripeSub.id } },
-      local,
+      `stripe:${stripeSub.status}`,
     );
+    if (!applied) return;
 
     await this.rememberWebhookEvent(barId, stripeSub.id, context.eventCreatedAt);
   }
@@ -114,11 +117,8 @@ export class StripeSubscriptionSyncService {
     stripeSub: Stripe.Subscription,
     eventCreatedAt?: number,
   ): Promise<void> {
-    const owned = await this.resolveOwnedSubscription(
-      stripeSub,
-      { source: 'webhook', eventCreatedAt },
-      'skip',
-    );
+    const context: StripeSyncContext = { source: 'webhook', eventCreatedAt };
+    const owned = await this.resolveOwnedSubscription(stripeSub, context, 'skip');
     if (!owned) return;
     const { barId, local } = owned;
 
@@ -126,20 +126,102 @@ export class StripeSubscriptionSyncService {
       return;
     }
 
-    await this.subscriptions.mutate(
+    const applied = await this.mutateIfBarCommerciallyOpen(
       barId,
+      context,
+      local,
       {
         status: SubscriptionStatus.PAST_DUE,
         stripeSubscriptionId: stripeSub.id,
         qrEnabled: false,
         promoEnabled: false,
       },
-      { actorSource: 'stripe', reason: 'invoice.payment_failed' },
       { eventType: SubscriptionEventType.STATUS_CHANGED, statusChange: true },
-      local,
+      'invoice.payment_failed',
     );
+    if (!applied) return;
 
     await this.rememberWebhookEvent(barId, stripeSub.id, eventCreatedAt);
+  }
+
+  /**
+   * SEC-7A-22: FOR UPDATE del BAR + reevaluación de cierre **después** del bloqueo.
+   * Cierre definitivo ≠ suspensión temporal (`isActive` solo).
+   * Mutación en la misma TX; side-effects (notify) solo post-commit.
+   */
+  private async mutateIfBarCommerciallyOpen(
+    barId: string,
+    context: StripeSyncContext,
+    local: BarSubscription,
+    data: {
+      status?: SubscriptionStatus;
+      plan?: SubscriptionPlan;
+      currentPeriodEnd?: Date;
+      canceledAt?: Date | null;
+      stripeCustomerId?: string | null;
+      stripeSubscriptionId?: string | null;
+      qrEnabled?: boolean;
+      promoEnabled?: boolean;
+      trialEndsAt?: Date | null;
+    },
+    event: {
+      eventType: SubscriptionEventType;
+      statusChange?: boolean;
+      payload?: { stripeSubscriptionId: string };
+    },
+    reason: string,
+  ): Promise<boolean> {
+    type TxOutcome =
+      | { kind: 'closed' }
+      | { kind: 'applied'; updated: BarSubscription };
+
+    const outcome = await this.prisma.$transaction(async (tx): Promise<TxOutcome> => {
+      // Coordina con hard-delete BAR (UPDATE del row); sin advisory de user → sin deadlock cruzado.
+      await tx.$executeRaw`SELECT id FROM bars WHERE id = ${barId} FOR UPDATE`;
+      const bar = await tx.bar.findUnique({
+        where: { id: barId },
+        select: { deletedAt: true, isActive: true, ownerUserId: true },
+      });
+
+      // Reevaluación post-lock (anti-TOCTOU con eliminación concurrente).
+      if (isBarCommerciallyClosed(bar)) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'stripe_closed_bar_skip',
+            source: context.source,
+            barId,
+            reason: 'bar_commercially_closed',
+            hasDeletedAt: bar?.deletedAt != null,
+            hasOwner: Boolean(bar?.ownerUserId),
+            // Observación financiera sin mutar entitlements (refs locales intactas).
+            observedStripeStatus: data.status ?? null,
+          }),
+        );
+        return { kind: 'closed' };
+      }
+
+      const updated = await this.subscriptions.mutate(
+        barId,
+        data,
+        { actorSource: 'stripe', reason },
+        event,
+        local,
+        tx,
+      );
+      return { kind: 'applied', updated };
+    });
+
+    if (outcome.kind === 'closed') {
+      if (context.source === 'owner_sync') {
+        throw new ForbiddenException(STRIPE_OWNERSHIP_DENIED_MESSAGE);
+      }
+      // webhook: 200 sin escritura → sin reintentos innecesarios
+      return false;
+    }
+
+    // Post-commit only: no puede reabrir BAR ni mutar fuera de la TX comercial.
+    await this.subscriptions.notifyAfterPersisted(barId, local, outcome.updated);
+    return true;
   }
 
   /** Descarta webhooks más viejos que el último aplicado para la misma sub. */

@@ -27,38 +27,88 @@ export function localRow(overrides: Partial<LocalRow> & { barId: string }): Loca
   };
 }
 
+export type MockBarRow = {
+  id: string;
+  ownerUserId: string | null;
+  businessName?: string;
+  deletedAt?: Date | null;
+  isActive?: boolean;
+};
+
 /** Prisma en memoria: solo lecturas reales; toda escritura es un spy que no debe invocarse tras rechazo. */
-export function makePrismaMock(
-  rows: LocalRow[],
-  bars: Array<{ id: string; ownerUserId: string; businessName?: string }> = [],
-) {
+export function makePrismaMock(rows: LocalRow[], bars: MockBarRow[] = []) {
+  const resolveBarById = (id: string) => {
+    const bar = bars.find((b) => b.id === id);
+    if (!bar) {
+      // BAR implícito abierto para tests B.1/D.8 que no pasan bars.
+      return {
+        id,
+        ownerUserId: 'implicit-owner',
+        deletedAt: null,
+        isActive: true,
+        businessName: 'Bar',
+      };
+    }
+    return {
+      businessName: 'Bar',
+      deletedAt: null,
+      isActive: true,
+      ...bar,
+    };
+  };
+
+  const barApi = {
+    findFirst: jest.fn(async ({ where }: any) => {
+      if (where?.id) {
+        const bar = resolveBarById(where.id);
+        if (where.deletedAt === null && bar.deletedAt) return null;
+        if (where.ownerUserId && bar.ownerUserId !== where.ownerUserId) return null;
+        return bar;
+      }
+      const bar = bars.find((b) => b.ownerUserId === where.ownerUserId);
+      return bar ? resolveBarById(bar.id) : null;
+    }),
+    findUnique: jest.fn(async ({ where }: any) => resolveBarById(where.id)),
+    update: jest.fn(),
+  };
+
+  const barSubscription = {
+    findUnique: jest.fn(async ({ where }: any) => {
+      if (where.id) return rows.find((r) => r.id === where.id) ?? null;
+      return rows.find((r) => r.barId === where.barId) ?? null;
+    }),
+    findFirst: jest.fn(async ({ where }: any) => {
+      const row = rows.find(
+        (r) =>
+          (where.stripeCustomerId === undefined || r.stripeCustomerId === where.stripeCustomerId) &&
+          (where.stripeSubscriptionId === undefined ||
+            r.stripeSubscriptionId === where.stripeSubscriptionId),
+      );
+      return row ? { barId: row.barId } : null;
+    }),
+    update: jest.fn(),
+    updateMany: jest.fn(),
+    create: jest.fn(),
+    upsert: jest.fn(),
+    delete: jest.fn(),
+  };
+
+  const barSubscriptionEvent = { create: jest.fn() };
+
+  const asTx = () => ({
+    bar: barApi,
+    barSubscription,
+    barSubscriptionEvent,
+    $executeRaw: jest.fn(async () => [{ id: 'locked' }]),
+  });
+
   return {
-    bar: {
-      findFirst: jest.fn(async ({ where }: any) => {
-        const bar = bars.find((b) => b.ownerUserId === where.ownerUserId);
-        return bar ? { deletedAt: null, businessName: 'Bar', ...bar } : null;
-      }),
-      update: jest.fn(),
-    },
-    barSubscription: {
-      findUnique: jest.fn(async ({ where }: any) => rows.find((r) => r.barId === where.barId) ?? null),
-      findFirst: jest.fn(async ({ where }: any) => {
-        const row = rows.find(
-          (r) =>
-            (where.stripeCustomerId === undefined || r.stripeCustomerId === where.stripeCustomerId) &&
-            (where.stripeSubscriptionId === undefined ||
-              r.stripeSubscriptionId === where.stripeSubscriptionId),
-        );
-        return row ? { barId: row.barId } : null;
-      }),
-      update: jest.fn(),
-      updateMany: jest.fn(),
-      create: jest.fn(),
-      upsert: jest.fn(),
-      delete: jest.fn(),
-    },
-    barSubscriptionEvent: { create: jest.fn() },
-    $transaction: jest.fn(),
+    bar: barApi,
+    barSubscription,
+    barSubscriptionEvent,
+    $transaction: jest.fn(async (fn: (tx: ReturnType<typeof asTx>) => Promise<unknown>) =>
+      fn(asTx()),
+    ),
     $executeRaw: jest.fn(),
   };
 }

@@ -6,6 +6,7 @@ import {
   BAR_A,
   BAR_B,
   LocalRow,
+  OWNER_A,
   expectNoDatabaseWrites,
   localRow,
   makeConfigMock,
@@ -28,17 +29,18 @@ function makeRedisMock() {
   };
 }
 
-function setup(rows: LocalRow[]) {
-  const prisma = makePrismaMock(rows);
-  const mutate = jest.fn().mockResolvedValue({});
+function setup(rows: LocalRow[], bars?: Parameters<typeof makePrismaMock>[1]) {
+  const prisma = makePrismaMock(rows, bars);
+  const mutate = jest.fn().mockImplementation(async (_barId, data) => ({ id: 'sub-row', ...data }));
+  const notifyAfterPersisted = jest.fn().mockResolvedValue(undefined);
   const redis = makeRedisMock();
   const service = new StripeSubscriptionSyncService(
     prisma as any,
-    { mutate } as any,
+    { mutate, notifyAfterPersisted } as any,
     makeConfigMock() as any,
     redis as any,
   );
-  return { prisma, mutate, service, redis };
+  return { prisma, mutate, notifyAfterPersisted, service, redis };
 }
 
 const ownerSyncA = { source: 'owner_sync' as const, authorizedBarId: BAR_A };
@@ -328,6 +330,132 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
       );
       expect(mutate).not.toHaveBeenCalled();
       expect(redis.client.set).toHaveBeenCalled();
+    });
+
+    it('SEC-7A-22: webhook BAR cerrado no muta ni reactiva entitlements', async () => {
+      const prisma = makePrismaMock(
+        [rowA()],
+        [{ id: BAR_A, ownerUserId: null, deletedAt: new Date(), isActive: false }],
+      );
+      const mutate = jest.fn().mockResolvedValue({});
+      const redis = makeRedisMock();
+      const service = new StripeSubscriptionSyncService(
+        prisma as any,
+        { mutate, notifyAfterPersisted: jest.fn() } as any,
+        makeConfigMock() as any,
+        redis as any,
+      );
+      await expect(
+        service.applyStripeSubscription(
+          stripeSubscription({ status: 'active', metadata: { barId: BAR_A, plan: 'LEGEND' } }),
+        ),
+      ).resolves.toBeUndefined();
+      expect(mutate).not.toHaveBeenCalled();
+    });
+
+    it('SEC-7A-22: titular eliminado (owner null) → skip webhook sin reintento útil', async () => {
+      const prisma = makePrismaMock(
+        [rowA()],
+        [{ id: BAR_A, ownerUserId: null, deletedAt: null, isActive: true }],
+      );
+      const mutate = jest.fn().mockResolvedValue({});
+      const service = new StripeSubscriptionSyncService(
+        prisma as any,
+        { mutate, notifyAfterPersisted: jest.fn() } as any,
+        makeConfigMock() as any,
+        makeRedisMock() as any,
+      );
+      await service.applyStripeSubscription(stripeSubscription({ status: 'active' }));
+      expect(mutate).not.toHaveBeenCalled();
+    });
+
+    it('SEC-7A-22: checkout tardío / invoice.paid no enciende QR en BAR cerrado', async () => {
+      const prisma = makePrismaMock(
+        [
+          localRow({
+            barId: BAR_A,
+            stripeCustomerId: 'cus_A',
+            stripeSubscriptionId: 'sub_A',
+            status: 'CANCELED',
+          }),
+        ],
+        [{ id: BAR_A, ownerUserId: null, deletedAt: new Date(), isActive: false }],
+      );
+      const mutate = jest.fn().mockResolvedValue({});
+      const service = new StripeSubscriptionSyncService(
+        prisma as any,
+        { mutate, notifyAfterPersisted: jest.fn() } as any,
+        makeConfigMock() as any,
+        makeRedisMock() as any,
+      );
+      await service.applyStripeSubscription(stripeSubscription({ status: 'active' }), {
+        source: 'webhook',
+        claimedBarId: BAR_A,
+        allowSubscriptionReplace: true,
+      });
+      expect(mutate).not.toHaveBeenCalled();
+    });
+
+    it('SEC-7A-22: owner_sync sobre BAR cerrado → 403', async () => {
+      const prisma = makePrismaMock(
+        [rowA()],
+        [{ id: BAR_A, ownerUserId: OWNER_A, deletedAt: new Date(), isActive: false }],
+      );
+      const mutate = jest.fn().mockResolvedValue({});
+      const service = new StripeSubscriptionSyncService(
+        prisma as any,
+        { mutate, notifyAfterPersisted: jest.fn() } as any,
+        makeConfigMock() as any,
+        makeRedisMock() as any,
+      );
+      await expect(
+        service.applyStripeSubscription(stripeSubscription(), {
+          source: 'owner_sync',
+          authorizedBarId: BAR_A,
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mutate).not.toHaveBeenCalled();
+    });
+
+    it('SEC-7A-22: suspensión temporal (isActive false) permite sync Stripe autorizado', async () => {
+      const { service, mutate, notifyAfterPersisted } = setup(
+        [rowA()],
+        [{ id: BAR_A, ownerUserId: OWNER_A, deletedAt: null, isActive: false }],
+      );
+      await service.applyStripeSubscription(stripeSubscription({ status: 'active' }));
+      expect(mutate).toHaveBeenCalledTimes(1);
+      expect(mutate.mock.calls[0][1]).toMatchObject({
+        status: SubscriptionStatus.ACTIVE,
+        qrEnabled: true,
+      });
+      expect(notifyAfterPersisted).toHaveBeenCalledTimes(1);
+    });
+
+    it('SEC-7A-22: carrera — tras FOR UPDATE el BAR ya cerrado → skip (webhook antes/después)', async () => {
+      const { service, mutate, prisma } = setup([rowA()]);
+      // Primera lectura implícita abierta; dentro de TX el bar ya está cerrado.
+      prisma.bar.findUnique.mockResolvedValueOnce({
+        id: BAR_A,
+        ownerUserId: null,
+        deletedAt: new Date(),
+        isActive: false,
+        businessName: 'Bar',
+      });
+      await expect(
+        service.applyStripeSubscription(stripeSubscription({ status: 'active' })),
+      ).resolves.toBeUndefined();
+      expect(mutate).not.toHaveBeenCalled();
+      expect(prisma.$executeRaw).not.toHaveBeenCalled(); // executeRaw está en tx
+      expect(prisma.$transaction).toHaveBeenCalled();
+    });
+
+    it('SEC-7A-22: markPastDue en BAR cerrado no escribe', async () => {
+      const { service, mutate } = setup(
+        [rowA()],
+        [{ id: BAR_A, ownerUserId: null, deletedAt: new Date(), isActive: false }],
+      );
+      await service.markPastDue(stripeSubscription());
+      expect(mutate).not.toHaveBeenCalled();
     });
 
     it('markPastDue con referencias contradictorias → sin escrituras', async () => {

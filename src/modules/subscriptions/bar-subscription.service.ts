@@ -108,7 +108,8 @@ export class BarSubscriptionService {
 
   /**
    * Punto único de escritura: auditoría en fila + evento histórico.
-   * Usado por AdminSubscriptionsService y futuros webhooks Stripe.
+   * Usado por AdminSubscriptionsService y webhooks Stripe.
+   * `tx` opcional: coordinación atómica con FOR UPDATE del BAR (SEC-7A-22).
    */
   async mutate(
     barId: string,
@@ -116,9 +117,14 @@ export class BarSubscriptionService {
     ctx: SubscriptionChangeContext,
     options: MutateOptions,
     existing?: { id: string; status: SubscriptionStatus },
+    tx?: Prisma.TransactionClient,
   ) {
-    const sub = existing ?? (await this.requireSubscription(barId));
-    const beforeSnapshot = await this.prisma.barSubscription.findUnique({
+    const db = this.client(tx);
+    const sub = existing ?? (await db.barSubscription.findUnique({ where: { barId } }));
+    if (!sub) {
+      throw new NotFoundException('No existe suscripción para este local.');
+    }
+    const beforeSnapshot = await db.barSubscription.findUnique({
       where: { id: sub.id },
     });
     const now = new Date();
@@ -137,12 +143,12 @@ export class BarSubscriptionService {
       }
     }
 
-    const updated = await this.prisma.barSubscription.update({
+    const updated = await db.barSubscription.update({
       where: { id: sub.id },
       data: { ...data, ...audit },
     });
 
-    await this.prisma.barSubscriptionEvent.create({
+    await db.barSubscriptionEvent.create({
       data: {
         subscriptionId: updated.id,
         barId,
@@ -156,19 +162,29 @@ export class BarSubscriptionService {
       },
     });
 
-    if (beforeSnapshot) {
-      try {
-        await this.legendMedalEligibilityNotify.afterSubscriptionPersisted(
-          barId,
-          beforeSnapshot,
-          updated,
-        );
-      } catch {
-        // La notificación no debe revertir la suscripción persistida.
-      }
+    // Notificar solo fuera de TX explícita (evita side-effects pre-commit).
+    if (beforeSnapshot && !tx) {
+      await this.notifyAfterPersisted(barId, beforeSnapshot, updated);
     }
 
     return updated;
+  }
+
+  /** Side-effect post-commit (no debe usarse dentro de una TX abierta). */
+  async notifyAfterPersisted(
+    barId: string,
+    before: { id: string; status: SubscriptionStatus } & Record<string, unknown>,
+    after: { id: string; status: SubscriptionStatus } & Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      await this.legendMedalEligibilityNotify.afterSubscriptionPersisted(
+        barId,
+        before as any,
+        after as any,
+      );
+    } catch {
+      // La notificación no debe revertir la suscripción persistida.
+    }
   }
 
   private client(tx?: Prisma.TransactionClient): DbClient {
