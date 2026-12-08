@@ -9,6 +9,9 @@ import { BarMissionMedalActiveResolver } from './bar-mission-medal-active.resolv
 import { BarMissionMedalProgressService } from './bar-mission-medal-progress.service';
 
 describe('BarMissionMedalProgressService FASE 4', () => {
+  /** Reloj fijo dentro de la ventana Oct-2026 del fixture (evita drift por Date.now real). */
+  const FIXED_NOW = new Date('2026-10-15T12:00:00.000Z');
+
   const season = {
     id: 'season-1',
     barId: 'bar-1',
@@ -17,6 +20,15 @@ describe('BarMissionMedalProgressService FASE 4', () => {
     medalTitle: 'Legacy',
     medalDescription: 'Desc legacy',
   };
+
+  beforeEach(() => {
+    jest.useFakeTimers({ advanceTimers: true });
+    jest.setSystemTime(FIXED_NOW);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
 
   const conditionsBase = [
     {
@@ -417,6 +429,45 @@ describe('BarMissionMedalProgressService FASE 4', () => {
       const s = await service.getSeasonMedalProgress('user-1', season.id);
       expect(s.status).toBe('NO_ACTIVE_MEDAL');
       expect(s.eligibleToUnlock).toBe(false);
+    });
+  });
+
+  describe('ventana temporal season', () => {
+    beforeEach(() => {
+      versions[0].conditions = [conditionsBase[0]];
+      versions[0].conditionMode = BarMissionMedalConditionMode.ALL;
+      visits = 3;
+    });
+
+    it('vigente (FIXED_NOW dentro de ventana) → eligible', async () => {
+      const s = await service.getSeasonMedalProgress('user-1', season.id);
+      expect(s.eligibleToUnlock).toBe(true);
+    });
+
+    it('futura (antes de startsAt) → no eligible aunque condiciones completas', async () => {
+      jest.setSystemTime(new Date('2026-09-30T23:59:59.000Z'));
+      const s = await service.getSeasonMedalProgress('user-1', season.id);
+      expect(s.conditions[0].completed).toBe(true);
+      expect(s.eligibleToUnlock).toBe(false);
+    });
+
+    it('expirada (después de endsAt) → no eligible aunque condiciones completas', async () => {
+      jest.setSystemTime(new Date('2026-11-01T00:00:00.000Z'));
+      const s = await service.getSeasonMedalProgress('user-1', season.id);
+      expect(s.conditions[0].completed).toBe(true);
+      expect(s.eligibleToUnlock).toBe(false);
+    });
+
+    it('límite startsAt inclusive', async () => {
+      jest.setSystemTime(new Date(season.startsAt));
+      const s = await service.getSeasonMedalProgress('user-1', season.id);
+      expect(s.eligibleToUnlock).toBe(true);
+    });
+
+    it('límite endsAt inclusive', async () => {
+      jest.setSystemTime(new Date(season.endsAt));
+      const s = await service.getSeasonMedalProgress('user-1', season.id);
+      expect(s.eligibleToUnlock).toBe(true);
     });
   });
 });

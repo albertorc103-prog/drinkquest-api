@@ -16,6 +16,9 @@ import { legendBarSubscriptionFindUniqueMock } from './bar-mission-medal-test-le
  * Integración FASE 5+6: triggers → progress → UnlockService.
  */
 describe('FASE 5 medal triggers integration', () => {
+  /** Reloj fijo dentro de la ventana Oct-2026 del fixture (evita drift por Date.now real). */
+  const FIXED_NOW = new Date('2026-10-15T12:00:00.000Z');
+
   const seasonWindow = {
     id: 'season-1',
     barId: 'bar-1',
@@ -26,6 +29,10 @@ describe('FASE 5 medal triggers integration', () => {
     medalTitle: 'Legacy Medal',
     medalDescription: 'Legacy desc',
   };
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
 
   let visitsCount: number;
   let qrDrinks: string[];
@@ -58,6 +65,8 @@ describe('FASE 5 medal triggers integration', () => {
   }
 
   beforeEach(() => {
+    jest.useFakeTimers({ advanceTimers: true });
+    jest.setSystemTime(FIXED_NOW);
     visitsCount = 0;
     qrDrinks = [];
     completedMissions = new Set();
@@ -438,6 +447,38 @@ describe('FASE 5 medal triggers integration', () => {
     completedMissions.add('c');
     await activity.evaluateAndMaybeUnlock('u1', 'season-1', 'bar-1');
     expect(medals).toHaveLength(1);
+  });
+
+  it('ventana expirada: condiciones completas no desbloquean', async () => {
+    version = buildVersion(BarMissionMedalConditionMode.ALL, [
+      {
+        id: 'c-d',
+        type: BarMissionMedalConditionType.DRINKS_UNLOCKED,
+        targetValue: 1,
+        referenceId: null,
+        position: 0,
+      },
+    ]);
+    qrDrinks = ['d1'];
+    jest.setSystemTime(new Date('2026-11-01T00:00:00.000Z'));
+    await activity.evaluateAndMaybeUnlock('u1', 'season-1', 'bar-1');
+    expect(medals).toHaveLength(0);
+  });
+
+  it('ventana futura: condiciones completas no desbloquean', async () => {
+    version = buildVersion(BarMissionMedalConditionMode.ALL, [
+      {
+        id: 'c-d',
+        type: BarMissionMedalConditionType.DRINKS_UNLOCKED,
+        targetValue: 1,
+        referenceId: null,
+        position: 0,
+      },
+    ]);
+    qrDrinks = ['d1'];
+    jest.setSystemTime(new Date('2026-09-15T12:00:00.000Z'));
+    await activity.evaluateAndMaybeUnlock('u1', 'season-1', 'bar-1');
+    expect(medals).toHaveLength(0);
   });
 
   it('TEST 15: QR otro bar no afecta', async () => {
