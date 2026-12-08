@@ -46,6 +46,8 @@ describe('StripeWebhookController — regresión SEC-7A-01', () => {
     expect(t.sync.applyStripeSubscription).toHaveBeenCalledWith(sub, {
       source: 'webhook',
       claimedBarId: BAR_A,
+      allowSubscriptionReplace: true,
+      eventCreatedAt: undefined,
     });
   });
 
@@ -69,30 +71,39 @@ describe('StripeWebhookController — regresión SEC-7A-01', () => {
   });
 
   it.each(['customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted'])(
-    '%s → applyStripeSubscription con contexto webhook por defecto',
+    '%s → applyStripeSubscription con watermark de evento',
     async (type) => {
       const sub = stripeSubscription();
-      const t = setup({ type, data: { object: sub } });
+      const t = setup({ type, created: 1_700_000_000, data: { object: sub } });
       await t.controller.handle(t.req, 'sig');
-      expect(t.sync.applyStripeSubscription).toHaveBeenCalledWith(sub);
+      expect(t.sync.applyStripeSubscription).toHaveBeenCalledWith(sub, {
+        source: 'webhook',
+        eventCreatedAt: 1_700_000_000,
+      });
     },
   );
 
   it('invoice.paid → applyStripeSubscription', async () => {
     const sub = stripeSubscription();
-    const t = setup({ type: 'invoice.paid', data: { object: { subscription: 'sub_A' } } }, { sub_A: sub });
+    const t = setup(
+      { type: 'invoice.paid', created: 99, data: { object: { subscription: 'sub_A' } } },
+      { sub_A: sub },
+    );
     await t.controller.handle(t.req, 'sig');
-    expect(t.sync.applyStripeSubscription).toHaveBeenCalledWith(sub);
+    expect(t.sync.applyStripeSubscription).toHaveBeenCalledWith(sub, {
+      source: 'webhook',
+      eventCreatedAt: 99,
+    });
   });
 
   it('invoice.payment_failed → markPastDue', async () => {
     const sub = stripeSubscription();
     const t = setup(
-      { type: 'invoice.payment_failed', data: { object: { subscription: 'sub_A' } } },
+      { type: 'invoice.payment_failed', created: 42, data: { object: { subscription: 'sub_A' } } },
       { sub_A: sub },
     );
     await t.controller.handle(t.req, 'sig');
-    expect(t.sync.markPastDue).toHaveBeenCalledWith(sub);
+    expect(t.sync.markPastDue).toHaveBeenCalledWith(sub, 42);
   });
 
   it('fallo transitorio de la API Stripe al leer la subscription → se propaga (no 200)', async () => {
@@ -131,7 +142,19 @@ describe('StripeWebhookController — regresión SEC-7A-01', () => {
     ]) {
       const prisma = makePrismaMock(rows);
       const mutate = jest.fn().mockResolvedValue({});
-      const sync = new StripeSubscriptionSyncService(prisma as any, { mutate } as any, makeConfigMock() as any);
+      const redis = {
+        client: {
+          status: 'ready',
+          get: jest.fn(async () => null),
+          set: jest.fn(async () => 'OK'),
+        },
+      };
+      const sync = new StripeSubscriptionSyncService(
+        prisma as any,
+        { mutate } as any,
+        makeConfigMock() as any,
+        redis as any,
+      );
       const client = {
         webhooks: { constructEvent: jest.fn(() => event) },
         subscriptions: { retrieve: jest.fn(async (id: string) => subs[id]) },

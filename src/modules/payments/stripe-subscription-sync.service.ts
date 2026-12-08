@@ -7,6 +7,7 @@ import {
   SubscriptionStatus,
 } from '@prisma/client';
 import Stripe from 'stripe';
+import { RedisService } from '../../common/redis/redis.service';
 import { PrismaService } from '../../database/prisma.service';
 import { BarSubscriptionService } from '../subscriptions/bar-subscription.service';
 import {
@@ -22,13 +23,29 @@ import {
 } from './stripe-ownership.util';
 import { planForStripePriceId } from './stripe-plan.util';
 
+const EVENT_WATERMARK_PREFIX = 'dq:stripe:evt:wm:v1:';
+const EVENT_WATERMARK_TTL_SEC = 60 * 60 * 24 * 7;
+
 /**
  * - `webhook`: evento firmado por Stripe; `claimedBarId` viene de la Checkout Session.
  * - `owner_sync`: BAR autenticado; `authorizedBarId` sale de PostgreSQL, nunca del cliente.
+ * - `allowSubscriptionReplace`: solo checkout.session.completed / sync con session propia
+ *   pueden sustituir `stripeSubscriptionId` local (SEC-7A-21 pin).
+ * - `eventCreatedAt`: epoch seconds del Event Stripe (anti out-of-order misma sub).
  */
 export type StripeSyncContext =
-  | { source: 'webhook'; claimedBarId?: string | null }
-  | { source: 'owner_sync'; authorizedBarId: string };
+  | {
+      source: 'webhook';
+      claimedBarId?: string | null;
+      allowSubscriptionReplace?: boolean;
+      eventCreatedAt?: number;
+    }
+  | {
+      source: 'owner_sync';
+      authorizedBarId: string;
+      allowSubscriptionReplace?: boolean;
+      eventCreatedAt?: number;
+    };
 
 type OwnedSubscription = { barId: string; local: BarSubscription };
 
@@ -40,6 +57,7 @@ export class StripeSubscriptionSyncService {
     private readonly prisma: PrismaService,
     private readonly subscriptions: BarSubscriptionService,
     private readonly config: ConfigService,
+    private readonly redis: RedisService,
   ) {}
 
   async applyStripeSubscription(
@@ -49,6 +67,10 @@ export class StripeSubscriptionSyncService {
     const owned = await this.resolveOwnedSubscription(stripeSub, context, 'throw');
     if (!owned) return;
     const { barId, local } = owned;
+
+    if (await this.isStaleWebhookEvent(barId, stripeSub.id, context.eventCreatedAt)) {
+      return;
+    }
 
     const priceId = stripeSub.items.data[0]?.price?.id;
     const planFromPrice = priceId ? planForStripePriceId(priceId, this.config) : null;
@@ -84,12 +106,25 @@ export class StripeSubscriptionSyncService {
       { eventType, statusChange: local.status !== status, payload: { stripeSubscriptionId: stripeSub.id } },
       local,
     );
+
+    await this.rememberWebhookEvent(barId, stripeSub.id, context.eventCreatedAt);
   }
 
-  async markPastDue(stripeSub: Stripe.Subscription): Promise<void> {
-    const owned = await this.resolveOwnedSubscription(stripeSub, { source: 'webhook' }, 'skip');
+  async markPastDue(
+    stripeSub: Stripe.Subscription,
+    eventCreatedAt?: number,
+  ): Promise<void> {
+    const owned = await this.resolveOwnedSubscription(
+      stripeSub,
+      { source: 'webhook', eventCreatedAt },
+      'skip',
+    );
     if (!owned) return;
     const { barId, local } = owned;
+
+    if (await this.isStaleWebhookEvent(barId, stripeSub.id, eventCreatedAt)) {
+      return;
+    }
 
     await this.subscriptions.mutate(
       barId,
@@ -103,6 +138,60 @@ export class StripeSubscriptionSyncService {
       { eventType: SubscriptionEventType.STATUS_CHANGED, statusChange: true },
       local,
     );
+
+    await this.rememberWebhookEvent(barId, stripeSub.id, eventCreatedAt);
+  }
+
+  /** Descarta webhooks más viejos que el último aplicado para la misma sub. */
+  private async isStaleWebhookEvent(
+    barId: string,
+    subscriptionId: string,
+    eventCreatedAt?: number,
+  ): Promise<boolean> {
+    if (eventCreatedAt == null || !Number.isFinite(eventCreatedAt)) return false;
+    const key = `${EVENT_WATERMARK_PREFIX}${barId}:${subscriptionId}`;
+    try {
+      const client = this.redis.client as { status?: string; get: (k: string) => Promise<string | null> };
+      if (client.status && client.status !== 'ready') return false;
+      const raw = await client.get(key);
+      if (!raw) return false;
+      const last = Number.parseInt(raw, 10);
+      if (!Number.isFinite(last)) return false;
+      if (eventCreatedAt < last) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'stripe_webhook_stale_skipped',
+            barId,
+            subscriptionId,
+            eventCreatedAt,
+            lastApplied: last,
+          }),
+        );
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private async rememberWebhookEvent(
+    barId: string,
+    subscriptionId: string,
+    eventCreatedAt?: number,
+  ): Promise<void> {
+    if (eventCreatedAt == null || !Number.isFinite(eventCreatedAt)) return;
+    const key = `${EVENT_WATERMARK_PREFIX}${barId}:${subscriptionId}`;
+    try {
+      const client = this.redis.client as {
+        status?: string;
+        set: (k: string, v: string, ...rest: unknown[]) => Promise<unknown>;
+      };
+      if (client.status && client.status !== 'ready') return;
+      await client.set(key, String(eventCreatedAt), 'EX', EVENT_WATERMARK_TTL_SEC);
+    } catch {
+      // sin watermark no bloquea el flujo
+    }
   }
 
   /**
@@ -156,6 +245,25 @@ export class StripeSubscriptionSyncService {
       }
       if (local.stripeCustomerId && local.stripeCustomerId !== customerId) {
         throw new StripeOwnershipError('subscription_customer_mismatch');
+      }
+
+      // SEC-7A-21: anclar eventos a la suscripción local vigente.
+      // Evita que sub antigua (mismo customer) sobrescriba plan/estado tras un cambio.
+      if (
+        local.stripeSubscriptionId &&
+        local.stripeSubscriptionId !== stripeSub.id &&
+        !context.allowSubscriptionReplace
+      ) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'stripe_subscription_pin_skip',
+            source: context.source,
+            barId,
+            localSubscriptionId: local.stripeSubscriptionId,
+            eventSubscriptionId: stripeSub.id,
+          }),
+        );
+        return null;
       }
 
       return { barId, local };

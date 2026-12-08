@@ -72,26 +72,38 @@ export class StripeWebhookController {
             break;
           }
           const sub = await client.subscriptions.retrieve(subscriptionId);
-          await this.sync.applyStripeSubscription(sub, { source: 'webhook', claimedBarId });
+          // SEC-7A-21: solo el checkout completado puede reemplazar el id local.
+          await this.sync.applyStripeSubscription(sub, {
+            source: 'webhook',
+            claimedBarId,
+            allowSubscriptionReplace: true,
+            eventCreatedAt: event.created,
+          });
         }
         break;
       }
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
         const sub = event.data.object as Stripe.Subscription;
-        await this.sync.applyStripeSubscription(sub);
+        await this.sync.applyStripeSubscription(sub, {
+          source: 'webhook',
+          eventCreatedAt: event.created,
+        });
         break;
       }
       case 'customer.subscription.deleted': {
         const sub = event.data.object as Stripe.Subscription;
-        await this.sync.applyStripeSubscription(sub);
+        await this.sync.applyStripeSubscription(sub, {
+          source: 'webhook',
+          eventCreatedAt: event.created,
+        });
         break;
       }
       case 'invoice.payment_failed': {
         const invoice = event.data.object as Stripe.Invoice;
         if (invoice.subscription) {
           const sub = await client.subscriptions.retrieve(String(invoice.subscription));
-          await this.sync.markPastDue(sub);
+          await this.sync.markPastDue(sub, event.created);
         }
         break;
       }
@@ -99,7 +111,10 @@ export class StripeWebhookController {
         const invoice = event.data.object as Stripe.Invoice;
         if (invoice.subscription) {
           const sub = await client.subscriptions.retrieve(String(invoice.subscription));
-          await this.sync.applyStripeSubscription(sub);
+          await this.sync.applyStripeSubscription(sub, {
+            source: 'webhook',
+            eventCreatedAt: event.created,
+          });
         }
         break;
       }

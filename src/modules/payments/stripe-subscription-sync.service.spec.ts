@@ -13,15 +13,32 @@ import {
   stripeSubscription,
 } from './stripe-ownership.mock';
 
+function makeRedisMock() {
+  const kv = new Map<string, string>();
+  return {
+    client: {
+      status: 'ready',
+      get: jest.fn(async (k: string) => kv.get(k) ?? null),
+      set: jest.fn(async (k: string, v: string) => {
+        kv.set(k, v);
+        return 'OK';
+      }),
+      __kv: kv,
+    },
+  };
+}
+
 function setup(rows: LocalRow[]) {
   const prisma = makePrismaMock(rows);
   const mutate = jest.fn().mockResolvedValue({});
+  const redis = makeRedisMock();
   const service = new StripeSubscriptionSyncService(
     prisma as any,
     { mutate } as any,
     makeConfigMock() as any,
+    redis as any,
   );
-  return { prisma, mutate, service };
+  return { prisma, mutate, service, redis };
 }
 
 const ownerSyncA = { source: 'owner_sync' as const, authorizedBarId: BAR_A };
@@ -143,7 +160,19 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
       expect(mutate.mock.calls[0][1]).toMatchObject({ stripeCustomerId: 'cus_A' });
     });
 
-    it('Cambio de plan legítimo: nueva subscription del mismo customer con metadata propia', async () => {
+    it('SEC-7A-21 pin: nueva sub del mismo customer sin allowReplace → no muta', async () => {
+      const { service, mutate, prisma } = setup([rowA()]);
+      const sub = stripeSubscription({
+        id: 'sub_A2',
+        customer: 'cus_A',
+        metadata: { barId: BAR_A, plan: 'INTERMEDIATE' },
+        priceId: 'price_mixologist',
+      });
+      await expect(service.applyStripeSubscription(sub, ownerSyncA)).resolves.toBeUndefined();
+      expectNoDatabaseWrites(prisma, mutate);
+    });
+
+    it('SEC-7A-21: reemplazo controlado con allowSubscriptionReplace (checkout propio)', async () => {
       const { service, mutate } = setup([rowA()]);
       const sub = stripeSubscription({
         id: 'sub_A2',
@@ -151,7 +180,10 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
         metadata: { barId: BAR_A, plan: 'INTERMEDIATE' },
         priceId: 'price_mixologist',
       });
-      await service.applyStripeSubscription(sub, ownerSyncA);
+      await service.applyStripeSubscription(sub, {
+        ...ownerSyncA,
+        allowSubscriptionReplace: true,
+      });
       expect(mutate.mock.calls[0][1]).toMatchObject({
         plan: SubscriptionPlan.INTERMEDIATE,
         stripeSubscriptionId: 'sub_A2',
@@ -234,6 +266,68 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
         qrEnabled: false,
         promoEnabled: false,
       });
+    });
+
+    it('SEC-7A-21 pin: deleted/updated de sub antigua no cancela la vigente', async () => {
+      const { service, mutate, prisma } = setup([rowA()]);
+      await expect(
+        service.applyStripeSubscription(
+          stripeSubscription({
+            id: 'sub_OLD',
+            customer: 'cus_A',
+            metadata: { barId: BAR_A, plan: 'LEGEND' },
+            status: 'canceled',
+          }),
+        ),
+      ).resolves.toBeUndefined();
+      expectNoDatabaseWrites(prisma, mutate);
+    });
+
+    it('SEC-7A-21 pin: invoice.payment_failed de sub antigua no apaga entitlements', async () => {
+      const { service, mutate, prisma } = setup([rowA()]);
+      await service.markPastDue(
+        stripeSubscription({
+          id: 'sub_OLD',
+          customer: 'cus_A',
+          metadata: { barId: BAR_A },
+        }),
+      );
+      expectNoDatabaseWrites(prisma, mutate);
+    });
+
+    it('incomplete → PAST_DUE y qrEnabled false (sin beneficio anticipado)', async () => {
+      const { service, mutate } = setup([
+        localRow({ barId: BAR_A, stripeCustomerId: 'cus_A', stripeSubscriptionId: null }),
+      ]);
+      await service.applyStripeSubscription(
+        stripeSubscription({
+          id: 'sub_new',
+          customer: 'cus_A',
+          status: 'incomplete',
+          metadata: { barId: BAR_A, plan: 'LEGEND' },
+        }),
+      );
+      expect(mutate.mock.calls[0][1]).toMatchObject({
+        status: SubscriptionStatus.PAST_DUE,
+        qrEnabled: false,
+        promoEnabled: false,
+      });
+    });
+
+    it('SEC-7A-21: webhook fuera de orden de la misma sub no revierte estado', async () => {
+      const { service, mutate, redis } = setup([rowA()]);
+      await service.applyStripeSubscription(stripeSubscription({ status: 'active' }), {
+        source: 'webhook',
+        eventCreatedAt: 2_000,
+      });
+      expect(mutate).toHaveBeenCalledTimes(1);
+      mutate.mockClear();
+      await service.applyStripeSubscription(
+        stripeSubscription({ status: 'canceled' }),
+        { source: 'webhook', eventCreatedAt: 1_000 },
+      );
+      expect(mutate).not.toHaveBeenCalled();
+      expect(redis.client.set).toHaveBeenCalled();
     });
 
     it('markPastDue con referencias contradictorias → sin escrituras', async () => {

@@ -1,4 +1,4 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { BarStripeCheckoutService } from './bar-stripe-checkout.service';
 import { STRIPE_OWNERSHIP_DENIED_MESSAGE } from './stripe-ownership.util';
 import { StripeSubscriptionSyncService } from './stripe-subscription-sync.service';
@@ -30,7 +30,32 @@ function setup(
   ]);
   const mutate = jest.fn().mockResolvedValue({});
   const config = makeConfigMock();
-  const sync = new StripeSubscriptionSyncService(prisma as any, { mutate } as any, config as any);
+  const lockKv = new Map<string, string>();
+  const redis = {
+    client: {
+      status: 'ready',
+      get: jest.fn(async (k: string) => lockKv.get(k) ?? null),
+      set: jest.fn(async (k: string, v: string, ...args: unknown[]) => {
+        if (args.includes('NX') && lockKv.has(k)) return null;
+        lockKv.set(k, v);
+        return 'OK';
+      }),
+      eval: jest.fn(async (_script: string, _n: number, key: string, token: string) => {
+        if (lockKv.get(key) === token) {
+          lockKv.delete(key);
+          return 1;
+        }
+        return 0;
+      }),
+      __kv: lockKv,
+    },
+  };
+  const sync = new StripeSubscriptionSyncService(
+    prisma as any,
+    { mutate } as any,
+    config as any,
+    redis as any,
+  );
 
   const stripeClient = {
     checkout: {
@@ -40,6 +65,10 @@ function setup(
           if (!s) throw new Error(`No such checkout.session: ${id}`);
           return s;
         }),
+        create: jest.fn(async () => ({
+          id: 'cs_new',
+          url: 'https://checkout.stripe.test/session/cs_new',
+        })),
       },
     },
     subscriptions: {
@@ -48,11 +77,28 @@ function setup(
         if (!s) throw new Error(`No such subscription: ${id}`);
         return s;
       }),
+      update: jest.fn(async (id: string, params: any) => {
+        const base = stripeData.subscriptions?.[id] ?? stripeSubscription({ id });
+        const priceId = params?.items?.[0]?.price ?? (base as any).items.data[0].price.id;
+        return stripeSubscription({
+          id,
+          customer: (base as any).customer,
+          metadata: { ...(base as any).metadata, ...(params?.metadata ?? {}) },
+          priceId,
+          status: (base as any).status,
+        });
+      }),
       list: jest.fn(async () => ({ data: stripeData.list ?? [] })),
     },
-    customers: { create: jest.fn() },
+    customers: { create: jest.fn(async () => ({ id: 'cus_created' })) },
   };
-  const stripeService = { requireClient: jest.fn(() => stripeClient) };
+  const stripeService = {
+    requireClient: jest.fn(() => stripeClient),
+    checkoutSuccessUrl: jest.fn(
+      () => 'drinkquest://business/subscription?status=success&session_id={CHECKOUT_SESSION_ID}',
+    ),
+    checkoutCancelUrl: jest.fn(() => 'drinkquest://business/subscription?status=cancel'),
+  };
   const accessState = {
     getStateForOwner: jest.fn(async (ownerUserId: string) => ({ ownerUserId, synced: true })),
   };
@@ -62,8 +108,9 @@ function setup(
     config as any,
     sync,
     accessState as any,
+    redis as any,
   );
-  return { service, prisma, mutate, stripeClient, accessState };
+  return { service, prisma, mutate, stripeClient, accessState, redis };
 }
 
 const rowA = () => localRow({ barId: BAR_A, stripeCustomerId: 'cus_A', stripeSubscriptionId: 'sub_A_old' });
@@ -259,5 +306,218 @@ describe('BarStripeCheckoutService.syncSubscriptionFromStripe — titularidad (S
     ).rejects.toBeInstanceOf(NotFoundException);
     expect(t.stripeClient.checkout.sessions.retrieve).not.toHaveBeenCalled();
     expectNoDatabaseWrites(t.prisma, t.mutate);
+  });
+
+  it('SEC-7A-21: con stripeSubscriptionId local no lista “cualquier active”', async () => {
+    const t = setup([rowA()], {
+      subscriptions: { sub_A_old: stripeSubscription({ id: 'sub_A_old' }) },
+      list: [
+        stripeSubscription({ id: 'sub_other', status: 'active' }),
+        stripeSubscription({ id: 'sub_A_old' }),
+      ],
+    });
+    await t.service.syncSubscriptionFromStripe(OWNER_A);
+    expect(t.stripeClient.subscriptions.list).not.toHaveBeenCalled();
+    expect(t.stripeClient.subscriptions.retrieve).toHaveBeenCalledWith('sub_A_old');
+  });
+});
+
+describe('BarStripeCheckoutService.createCheckoutSession — lifecycle (SEC-7A-21)', () => {
+  it('primera contratación (sin stripeSubscriptionId) → Checkout Session nueva', async () => {
+    const t = setup([localRow({ barId: BAR_A, stripeCustomerId: 'cus_A' })]);
+    const res = await t.service.createCheckoutSession(OWNER_A, 'LEGEND');
+    expect(t.stripeClient.checkout.sessions.create).toHaveBeenCalledTimes(1);
+    expect(t.stripeClient.subscriptions.update).not.toHaveBeenCalled();
+    expect(res.checkoutUrl).toContain('checkout.stripe.test');
+    expect(res.sessionId).toBe('cs_new');
+    expect(res.plan).toBe('LEGEND');
+  });
+
+  it('upgrade con sub activa → subscriptions.update in-place (sin nuevo Checkout)', async () => {
+    const t = setup([rowA()], {
+      subscriptions: {
+        sub_A_old: {
+          ...stripeSubscription({
+            id: 'sub_A_old',
+            status: 'active',
+            priceId: 'price_explorer',
+            metadata: { barId: BAR_A, plan: 'EXPLORER' },
+          }),
+          items: { data: [{ id: 'si_1', price: { id: 'price_explorer' } }] },
+        },
+      },
+    });
+    const res = await t.service.createCheckoutSession(OWNER_A, 'INTERMEDIATE');
+    expect(t.stripeClient.subscriptions.update).toHaveBeenCalledWith(
+      'sub_A_old',
+      expect.objectContaining({
+        items: [{ id: 'si_1', price: 'price_mixologist' }],
+      }),
+      expect.objectContaining({
+        idempotencyKey: expect.stringContaining('dq-plan:'),
+      }),
+    );
+    expect(t.stripeClient.checkout.sessions.create).not.toHaveBeenCalled();
+    expect(t.mutate).toHaveBeenCalled();
+    expect(res.checkoutUrl).toContain('drinkquest://business/subscription');
+    expect(res.checkoutUrl).not.toContain('CHECKOUT_SESSION_ID');
+    // Android 2.0.6 BarCheckoutSessionDto.sessionId es String no-null.
+    expect(res.sessionId).toBe('');
+  });
+
+  it('titularidad incorrecta al actualizar → 403 y no update', async () => {
+    const t = setup([rowA()], {
+      subscriptions: {
+        sub_A_old: {
+          ...stripeSubscription({
+            id: 'sub_A_old',
+            customer: 'cus_B',
+            metadata: { barId: BAR_A },
+          }),
+          items: { data: [{ id: 'si_1', price: { id: 'price_explorer' } }] },
+        },
+      },
+    });
+    await expect(t.service.createCheckoutSession(OWNER_A, 'LEGEND')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(t.stripeClient.subscriptions.update).not.toHaveBeenCalled();
+    expect(t.stripeClient.checkout.sessions.create).not.toHaveBeenCalled();
+  });
+
+  it('sub canceled → fallback a Checkout nuevo', async () => {
+    const t = setup([rowA()], {
+      subscriptions: {
+        sub_A_old: {
+          ...stripeSubscription({ id: 'sub_A_old', status: 'canceled' }),
+          items: { data: [{ id: 'si_1', price: { id: 'price_explorer' } }] },
+        },
+      },
+    });
+    const res = await t.service.createCheckoutSession(OWNER_A, 'LEGEND');
+    expect(t.stripeClient.subscriptions.update).not.toHaveBeenCalled();
+    expect(t.stripeClient.checkout.sessions.create).toHaveBeenCalled();
+    expect(res.sessionId).toBe('cs_new');
+  });
+
+  it('intentos concurrentes de cambio se serializan (updates secuenciales)', async () => {
+    let releaseRetrieve: (() => void) | undefined;
+    const retrieveGate = new Promise<void>((r) => {
+      releaseRetrieve = r;
+    });
+    const t = setup([rowA()], {
+      subscriptions: {
+        sub_A_old: {
+          ...stripeSubscription({ id: 'sub_A_old', status: 'active' }),
+          items: { data: [{ id: 'si_1', price: { id: 'price_explorer' } }] },
+        },
+      },
+    });
+    const originalRetrieve = t.stripeClient.subscriptions.retrieve;
+    t.stripeClient.subscriptions.retrieve = jest.fn(async (id: string) => {
+      await retrieveGate;
+      return originalRetrieve(id);
+    });
+
+    const p1 = t.service.createCheckoutSession(OWNER_A, 'INTERMEDIATE');
+    const p2 = t.service.createCheckoutSession(OWNER_A, 'LEGEND');
+    releaseRetrieve?.();
+    await Promise.all([p1, p2]);
+    expect(t.stripeClient.subscriptions.update).toHaveBeenCalledTimes(2);
+    expect(t.stripeClient.checkout.sessions.create).not.toHaveBeenCalled();
+  });
+
+  it('update sustituye ítem existente (id+price) sin agregar línea', async () => {
+    const t = setup([rowA()], {
+      subscriptions: {
+        sub_A_old: {
+          ...stripeSubscription({ id: 'sub_A_old', status: 'active', priceId: 'price_explorer' }),
+          items: { data: [{ id: 'si_keep', price: { id: 'price_explorer' } }] },
+        },
+      },
+    });
+    await t.service.createCheckoutSession(OWNER_A, 'LEGEND');
+    const params = t.stripeClient.subscriptions.update.mock.calls[0][1];
+    expect(params.items).toEqual([{ id: 'si_keep', price: 'price_legend' }]);
+    expect(params.items).toHaveLength(1);
+    expect(params.proration_behavior).toBeUndefined();
+    expect(params.payment_behavior).toBeUndefined();
+    expect(params.billing_cycle_anchor).toBeUndefined();
+  });
+
+  it('checkout incompleto / sub pending adoptable evita nuevo Checkout', async () => {
+    const incomplete = {
+      ...stripeSubscription({
+        id: 'sub_pending',
+        status: 'incomplete',
+        metadata: { barId: BAR_A, plan: 'EXPLORER' },
+      }),
+      items: { data: [{ id: 'si_p', price: { id: 'price_explorer' } }] },
+    };
+    const t = setup([localRow({ barId: BAR_A, stripeCustomerId: 'cus_A' })], {
+      list: [incomplete],
+      subscriptions: { sub_pending: incomplete },
+    });
+    const res = await t.service.createCheckoutSession(OWNER_A, 'LEGEND');
+    expect(t.stripeClient.subscriptions.list).toHaveBeenCalled();
+    expect(t.stripeClient.subscriptions.update).toHaveBeenCalledWith(
+      'sub_pending',
+      expect.objectContaining({ items: [{ id: 'si_p', price: 'price_legend' }] }),
+      expect.any(Object),
+    );
+    expect(t.stripeClient.checkout.sessions.create).not.toHaveBeenCalled();
+    expect(res.sessionId).toBe('');
+  });
+
+  it('duplicados preexistentes active → log + adopta una (no cancela)', async () => {
+    const a1 = {
+      ...stripeSubscription({ id: 'sub_dup1', status: 'active' }),
+      items: { data: [{ id: 'si_1', price: { id: 'price_explorer' } }] },
+    };
+    const a2 = {
+      ...stripeSubscription({ id: 'sub_dup2', status: 'active' }),
+      items: { data: [{ id: 'si_2', price: { id: 'price_mixologist' } }] },
+    };
+    const t = setup([localRow({ barId: BAR_A, stripeCustomerId: 'cus_A' })], {
+      list: [a1, a2],
+      subscriptions: { sub_dup1: a1, sub_dup2: a2 },
+    });
+    await t.service.createCheckoutSession(OWNER_A, 'LEGEND');
+    expect(t.stripeClient.checkout.sessions.create).not.toHaveBeenCalled();
+    expect(t.stripeClient.subscriptions.update).toHaveBeenCalled();
+    // No cancel API
+    expect((t.stripeClient.subscriptions as any).cancel).toBeUndefined();
+  });
+
+  it('lock Redis ocupado → Conflict (multi-instancia)', async () => {
+    const t = setup([rowA()], {
+      subscriptions: {
+        sub_A_old: {
+          ...stripeSubscription({ id: 'sub_A_old', status: 'active' }),
+          items: { data: [{ id: 'si_1', price: { id: 'price_explorer' } }] },
+        },
+      },
+    });
+    t.redis.client.set.mockResolvedValueOnce(null);
+    await expect(t.service.createCheckoutSession(OWNER_A, 'LEGEND')).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(t.stripeClient.subscriptions.update).not.toHaveBeenCalled();
+  });
+
+  it('fallo PG tras update Stripe → Conflict recuperable (sin Checkout nuevo)', async () => {
+    const t = setup([rowA()], {
+      subscriptions: {
+        sub_A_old: {
+          ...stripeSubscription({ id: 'sub_A_old', status: 'active' }),
+          items: { data: [{ id: 'si_1', price: { id: 'price_explorer' } }] },
+        },
+      },
+    });
+    t.mutate.mockRejectedValueOnce(new Error('deadlock'));
+    await expect(t.service.createCheckoutSession(OWNER_A, 'INTERMEDIATE')).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(t.stripeClient.checkout.sessions.create).not.toHaveBeenCalled();
   });
 });
