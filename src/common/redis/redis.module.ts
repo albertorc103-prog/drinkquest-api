@@ -1,10 +1,11 @@
-import { Global, Module } from '@nestjs/common';
+import { Global, Logger, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { REDIS_CLIENT } from './redis.constants';
 import { RedisService } from './redis.service';
 import {
   createRedisClient,
   createRedisClientFromOptions,
+  warnIfInsecureProductionRedisUrl,
 } from './redis-url.util';
 
 @Global()
@@ -15,6 +16,9 @@ import {
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
         const url = config.get<string>('redis.url');
+        const nodeEnv = config.get<string>('app.nodeEnv') ?? process.env.NODE_ENV;
+        const logger = new Logger('RedisModule');
+        warnIfInsecureProductionRedisUrl(url, nodeEnv, (m) => logger.warn(m));
         if (url) return createRedisClient(url);
         return createRedisClientFromOptions({
           host: config.get<string>('redis.host'),

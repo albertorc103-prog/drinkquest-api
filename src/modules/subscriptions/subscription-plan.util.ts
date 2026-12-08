@@ -57,7 +57,10 @@ export function promotionsEnabledForPlan(plan: SubscriptionPlan): boolean {
 
 /**
  * Límite de promociones ACTIVAS simultáneas por plan.
- * `null` = ilimitado. Explorer permite hasta 3; el resto se define en fases posteriores.
+ * `null` = ilimitado en código.
+ * SEC-7A-20: discrepancia comercial — política de negocio describe Explorer
+ * **sin promociones**, pero el código tiene `promoEnabled=true` y tope **3**
+ * activas; Mixologist/Legend sin tope. No modificar sin autorización.
  */
 export function activePromotionLimitForPlan(plan: SubscriptionPlan): number | null {
   switch (normalizeSubscriptionPlan(plan)) {

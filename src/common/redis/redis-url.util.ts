@@ -137,6 +137,49 @@ export function sensitiveFingerprint(value: string | undefined | null): string {
  * Parseo compatible con ioredis. No usa WHATWG como puerta de fallo.
  * No aplica decodeURIComponent (evita doble decodificación respecto al legacy parse).
  */
+/**
+ * SEC-7A-20: en production, `redis://` hacia host no-privado sin TLS → warning
+ * (no desactiva TLS; no imprime credenciales).
+ */
+export function warnIfInsecureProductionRedisUrl(
+  rawUrl: string | undefined | null,
+  nodeEnv: string | undefined | null,
+  warn: (message: string) => void = (m) => {
+    // eslint-disable-next-line no-console
+    console.warn(m);
+  },
+): boolean {
+  if (String(nodeEnv ?? '').toLowerCase() !== 'production') return false;
+  if (!rawUrl?.trim()) return false;
+  try {
+    const { meta, options } = parseRedisUrlCompatible(rawUrl);
+    if (meta.tls || meta.scheme === 'rediss') return false;
+    const host = String(options.host ?? '').toLowerCase();
+    if (isLikelyPrivateOrLocalRedisHost(host)) return false;
+    warn(
+      JSON.stringify({
+        event: 'redis_url_insecure_scheme_production',
+        scheme: meta.scheme,
+        hostFingerprint: sensitiveFingerprint(host),
+        hint: 'Prefer rediss:// with certificate verification for external Redis',
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isLikelyPrivateOrLocalRedisHost(host: string): boolean {
+  if (!host) return true;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  if (host.endsWith('.local') || host.endsWith('.internal')) return true;
+  if (/^10\.\d+\.\d+\.\d+$/.test(host)) return true;
+  if (/^192\.168\.\d+\.\d+$/.test(host)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(host)) return true;
+  return false;
+}
+
 export function parseRedisUrlCompatible(rawUrl: string): {
   options: DrinkQuestRedisOptions;
   meta: RedisUrlParseMeta;

@@ -59,7 +59,7 @@ import {
   isAllowedRequestOrigin,
   normalizeRequestOriginHeader,
 } from '../common/utils/cors.util';
-import { consumeWsEventRateLimit } from './ws-event-rate-limit.util';
+import { consumeWsEventRateLimitDistributed } from './ws-event-rate-limit.redis';
 import { WsGatewayExceptionFilter } from './ws-gateway-exception.filter';
 
 const VALID_ROLES = new Set<string>(Object.values(Role));
@@ -604,7 +604,11 @@ export class ChatGateway
       });
     }
 
-    const rateLimit = consumeWsEventRateLimit(state.userId, eventName);
+    const rateLimit = await consumeWsEventRateLimitDistributed(
+      this.redis.client,
+      state.userId,
+      eventName,
+    );
     if (!rateLimit.allowed) {
       throw new WsException({
         code: 'RATE_LIMITED',

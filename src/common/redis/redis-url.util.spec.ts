@@ -11,6 +11,7 @@ import {
   redisOptionsFromUrl,
   sanitizeRedisUrlInput,
   sensitiveFingerprint,
+  warnIfInsecureProductionRedisUrl,
 } from './redis-url.util';
 
 const nodeRequire = createRequire(__filename);
@@ -244,5 +245,29 @@ describe('redis-url.util (compat ioredis + db 0)', () => {
     expect(sensitiveFingerprint('abc')).toBe(sensitiveFingerprint('abc'));
     expect(sensitiveFingerprint('abc')).not.toBe(sensitiveFingerprint('abd'));
     expect(sensitiveFingerprint('')).toBe('empty');
+  });
+
+  it('SEC-7A-20: production + redis:// externo → warning sin credenciales', () => {
+    const msgs: string[] = [];
+    const warned = warnIfInsecureProductionRedisUrl(
+      'redis://:supersecret@redis.example.com:6379/0',
+      'production',
+      (m) => msgs.push(m),
+    );
+    expect(warned).toBe(true);
+    expect(msgs.join('')).toContain('redis_url_insecure_scheme_production');
+    expect(msgs.join('')).not.toContain('supersecret');
+  });
+
+  it('SEC-7A-20: rediss o host privado no advierten', () => {
+    expect(
+      warnIfInsecureProductionRedisUrl('rediss://:x@redis.example.com:6379', 'production'),
+    ).toBe(false);
+    expect(
+      warnIfInsecureProductionRedisUrl('redis://:x@127.0.0.1:6379', 'production'),
+    ).toBe(false);
+    expect(
+      warnIfInsecureProductionRedisUrl('redis://:x@redis.example.com:6379', 'development'),
+    ).toBe(false);
   });
 });

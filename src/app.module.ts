@@ -5,6 +5,8 @@ import { ThrottlerModule } from '@nestjs/throttler';
 import { GlobalExceptionFilter } from './common/filters/global-exception.filter';
 import { AppThrottlerGuard } from './common/guards/app-throttler.guard';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
+import { RedisService } from './common/redis/redis.service';
+import { RedisThrottlerStorage } from './common/throttler/redis-throttler.storage';
 import { AdminModule } from './modules/admin/admin.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { EmailVerifiedGuard } from './modules/auth/guards/email-verified.guard';
@@ -47,15 +49,20 @@ import { SocketsModule } from './sockets/sockets.module';
     DatabaseModule,
     RedisModule,
     RealtimeModule,
-    ThrottlerModule.forRoot({
-      throttlers: [
-        {
-          // La app móvil hace muchas lecturas concurrentes (home + feed + notificaciones).
-          ttl: parseInt(process.env.THROTTLE_TTL_MS ?? '60000', 10),
-          limit: parseInt(process.env.THROTTLE_LIMIT ?? '300', 10),
-        },
-      ],
-      // Tracker efectivo: AppThrottlerGuard (IP + cuenta independientes).
+    // SEC-7A-20: storage Redis compartido; cuotas TTL/limit sin cambio.
+    ThrottlerModule.forRootAsync({
+      imports: [RedisModule],
+      inject: [RedisService],
+      useFactory: (redis: RedisService) => ({
+        throttlers: [
+          {
+            // La app móvil hace muchas lecturas concurrentes (home + feed + notificaciones).
+            ttl: parseInt(process.env.THROTTLE_TTL_MS ?? '60000', 10),
+            limit: parseInt(process.env.THROTTLE_LIMIT ?? '300', 10),
+          },
+        ],
+        storage: new RedisThrottlerStorage(redis),
+      }),
     }),
     HealthModule,
     AuthModule,
