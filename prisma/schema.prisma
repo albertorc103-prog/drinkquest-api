@@ -1805,12 +1805,16 @@ model DeviceToken {
   userId    String   @map("user_id") @db.Uuid
   token     String   @unique
   platform  String   @default("android")
+  /// Familia de sesión (JWT `fid` / RefreshToken.familyId). Null = legacy pre-binding (sin push privado).
+  familyId  String?  @map("family_id") @db.Uuid
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  @@index([familyId])
+  @@index([userId, familyId])
   @@map("device_tokens")
 }
 

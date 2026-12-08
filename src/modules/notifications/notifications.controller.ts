@@ -50,10 +50,12 @@ export class NotificationsController {
     @CurrentUser() user: JwtPayload,
     @Body() body: RegisterDeviceTokenDto,
   ) {
+    // Android 2.0.6: body sin fid; la familia sale del access JWT (SEC-7A-19 / C.3.2).
     return this.notifications.registerDeviceToken(
       user.sub,
       body.token,
       body.platform ?? 'android',
+      user.fid,
     );
   }
 

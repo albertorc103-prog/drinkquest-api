@@ -396,6 +396,10 @@ export function createStatefulAdminPrismaMock(seed?: {
             activeStateGetter = ensureWorking;
             return buildModelApi(ensureWorking).barDeletionAssistanceRequest;
           },
+          // SEC-7A-09: setUserRole purga FCM en la misma TX; mock no-op suficiente para política de roles.
+          deviceToken: {
+            deleteMany: jest.fn(async () => ({ count: 0 })),
+          },
         };
 
         const result = await fn(txApi);

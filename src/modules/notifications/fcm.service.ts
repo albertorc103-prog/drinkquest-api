@@ -29,9 +29,18 @@ type FirebaseMessaging = {
   }>;
 };
 
+type BoundDeviceToken = {
+  id: string;
+  token: string;
+  userId: string;
+  familyId: string;
+};
+
 /**
  * Push FCM vía firebase-admin.
- * Se activa solo si existe FIREBASE_SERVICE_ACCOUNT_JSON (JSON de service account).
+ * SEC-7A-09 C.3.2: solo tokens con familyId activo (refresh vigente).
+ * Legacy `familyId = null` no recibe contenido privado.
+ * Fallo PG → no envía (fail-closed).
  */
 @Injectable()
 export class FcmService implements OnModuleInit {
@@ -79,18 +88,9 @@ export class FcmService implements OnModuleInit {
     options?: FcmSendOptions,
   ): Promise<void> {
     if (!this.messaging) return;
-    const rows = await this.prisma.deviceToken.findMany({
-      where: { userId },
-      select: { id: true, token: true },
-    });
-    if (rows.length === 0) return;
-    await this.sendToTokens(
-      rows.map((r) => r.token),
-      title,
-      body,
-      data,
-      options,
-    );
+    const bound = await this.loadActiveBoundTokens([userId]);
+    if (bound.length === 0) return;
+    await this.sendToTokens(bound, title, body, data, options);
   }
 
   async sendToUsers(
@@ -101,25 +101,71 @@ export class FcmService implements OnModuleInit {
     options?: FcmSendOptions,
   ): Promise<void> {
     if (!this.messaging || userIds.length === 0) return;
-    const rows = await this.prisma.deviceToken.findMany({
-      where: { userId: { in: userIds } },
-      select: { token: true },
-    });
-    const tokens = [...new Set(rows.map((r) => r.token))];
-    if (tokens.length === 0) return;
-    for (let i = 0; i < tokens.length; i += 500) {
-      await this.sendToTokens(tokens.slice(i, i + 500), title, body, data, options);
+    const bound = await this.loadActiveBoundTokens(userIds);
+    if (bound.length === 0) return;
+    for (let i = 0; i < bound.length; i += 500) {
+      await this.sendToTokens(bound.slice(i, i + 500), title, body, data, options);
+    }
+  }
+
+  /**
+   * Tokens con familyId no nulo y refresh activo para esa familia.
+   * Fail-closed si PostgreSQL falla.
+   */
+  private async loadActiveBoundTokens(userIds: string[]): Promise<BoundDeviceToken[]> {
+    const uniqueUserIds = [...new Set(userIds.filter(Boolean))];
+    if (uniqueUserIds.length === 0) return [];
+    try {
+      const rows = await this.prisma.deviceToken.findMany({
+        where: {
+          userId: { in: uniqueUserIds },
+          familyId: { not: null },
+        },
+        select: { id: true, token: true, userId: true, familyId: true },
+      });
+      const withFamily = rows.filter(
+        (r): r is BoundDeviceToken => typeof r.familyId === 'string' && r.familyId.length > 0,
+      );
+      if (withFamily.length === 0) return [];
+
+      const familyIds = [...new Set(withFamily.map((r) => r.familyId))];
+      const active = await this.prisma.refreshToken.findMany({
+        where: {
+          userId: { in: uniqueUserIds },
+          familyId: { in: familyIds },
+          revokedAt: null,
+          expiresAt: { gt: new Date() },
+        },
+        select: { userId: true, familyId: true },
+      });
+      const activeKeys = new Set(active.map((a) => `${a.userId}|${a.familyId}`));
+      // Deduplicar token (UNIQUE) preservando el primero con familia activa.
+      const seen = new Set<string>();
+      const out: BoundDeviceToken[] = [];
+      for (const row of withFamily) {
+        if (!activeKeys.has(`${row.userId}|${row.familyId}`)) continue;
+        if (seen.has(row.token)) continue;
+        seen.add(row.token);
+        out.push(row);
+      }
+      return out;
+    } catch (err) {
+      this.logger.warn(
+        `FCM: no se pudieron cargar tokens vinculados (${err instanceof Error ? err.message : String(err)})`,
+      );
+      return [];
     }
   }
 
   private async sendToTokens(
-    tokens: string[],
+    rows: BoundDeviceToken[],
     title: string,
     body?: string,
     data?: Record<string, string>,
     options?: FcmSendOptions,
   ): Promise<void> {
-    if (!this.messaging || tokens.length === 0) return;
+    if (!this.messaging || rows.length === 0) return;
+    const tokens = rows.map((r) => r.token);
     const payloadData: Record<string, string> = {
       ...(data ?? {}),
       title,
@@ -128,7 +174,6 @@ export class FcmService implements OnModuleInit {
     try {
       const result = await this.messaging.sendEachForMulticast({
         tokens,
-        // Chat: solo data → onMessageReceived siempre, BigText / agrupación en app.
         ...(options?.dataOnly
           ? {}
           : { notification: { title, body: body ?? undefined } }),
@@ -147,7 +192,7 @@ export class FcmService implements OnModuleInit {
             : {}),
         },
       });
-      const stale: string[] = [];
+      const staleIds: string[] = [];
       result.responses.forEach((res, idx) => {
         if (res.success) return;
         const code = res.error?.code ?? '';
@@ -155,14 +200,15 @@ export class FcmService implements OnModuleInit {
           code.includes('registration-token-not-registered') ||
           code.includes('invalid-registration-token')
         ) {
-          stale.push(tokens[idx]);
+          staleIds.push(rows[idx].id);
         }
       });
-      if (stale.length > 0) {
+      // Borrar por id de la fila enviada: no tumba un upsert concurrente a otro userId/token reutilizado.
+      if (staleIds.length > 0) {
         await this.prisma.deviceToken.deleteMany({
-          where: { token: { in: stale } },
+          where: { id: { in: staleIds } },
         });
-        this.logger.log(`FCM: eliminados ${stale.length} tokens inválidos`);
+        this.logger.log(`FCM: eliminados ${staleIds.length} tokens inválidos`);
       }
     } catch (err) {
       this.logger.warn(

@@ -437,6 +437,8 @@ export class AdminService {
           where: { userId: target.id, revokedAt: null },
           data: { revokedAt: now },
         });
+        // SEC-7A-09 (FCM): cambio de rol revoca sesiones → purgar pushes de la identidad anterior.
+        await tx.deviceToken.deleteMany({ where: { userId: target.id } });
 
         const updatedUser = await tx.user.findFirst({
           where: { id: target.id, deletedAt: null },

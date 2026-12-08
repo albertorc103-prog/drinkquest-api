@@ -388,6 +388,7 @@ export class AuthService {
       }
 
       // Logout de dispositivo: revoca la familia/sesión actual (no otras) bajo lock.
+      // SEC-7A-09 C.3.2: purga FCM solo de esta familia (no otras sesiones).
       await this.prisma.$transaction(async (tx) => {
         await this.acquireUserSessionLock(tx, stored.userId);
         await tx.refreshToken.updateMany({
@@ -397,6 +398,9 @@ export class AuthService {
             revokedAt: null,
           },
           data: { revokedAt: new Date() },
+        });
+        await tx.deviceToken.deleteMany({
+          where: { userId: stored.userId, familyId: stored.familyId },
         });
       });
 
@@ -428,11 +432,11 @@ export class AuthService {
   }
 
   async logoutAll(userId: string): Promise<{ ok: true; revoked: number }> {
+    // SEC-7A-09 (FCM): purge de deviceToken dentro de bumpSecurityAndRevokeAll (misma TX).
     const { revokedCount, securityVersion } = await this.bumpSecurityAndRevokeAll(
       userId,
       'logout_all',
     );
-    await this.prisma.deviceToken.deleteMany({ where: { userId } });
     await this.notifySessionRevocation(userId, securityVersion, 'logout_all');
     this.logger.log(
       JSON.stringify({
@@ -475,6 +479,8 @@ export class AuthService {
         where: { userId, revokedAt: null },
         data: { revokedAt: new Date() },
       });
+      // SEC-7A-09: compromiso de credenciales → invalidar FCM de todos los dispositivos.
+      await tx.deviceToken.deleteMany({ where: { userId } });
       return nextUser;
     });
     const nextSecurityVersion = updated?.securityVersion ?? user.securityVersion + 1;
@@ -560,6 +566,8 @@ export class AuthService {
         where: { userId: row.userId, revokedAt: null },
         data: { revokedAt: new Date() },
       });
+      // SEC-7A-09: reset de contraseña → purgar FCM previos (mismo alcance que logout-all).
+      await tx.deviceToken.deleteMany({ where: { userId: row.userId } });
       return user;
     });
     await this.notifySessionRevocation(row.userId, updated.securityVersion, 'password_reset');
@@ -1000,7 +1008,10 @@ export class AuthService {
     return result.count;
   }
 
-  /** Incrementa securityVersion y revoca todos los refresh (eventos de seguridad globales). */
+  /**
+   * Incrementa securityVersion, revoca todos los refresh y purga DeviceToken FCM
+   * en la misma transacción (SEC-7A-09 componente FCM).
+   */
   private async bumpSecurityAndRevokeAll(
     userId: string,
     reason: string,
@@ -1016,6 +1027,7 @@ export class AuthService {
         where: { userId, revokedAt: null },
         data: { revokedAt: new Date() },
       });
+      await tx.deviceToken.deleteMany({ where: { userId } });
       this.logger.log(
         JSON.stringify({
           event: 'security_version_increment',

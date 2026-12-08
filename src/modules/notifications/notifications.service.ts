@@ -1,5 +1,11 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { NotificationType, Prisma, Role } from '@prisma/client';
+import { userAccountAdvisoryLockKey } from '../../common/auth/session-security.util';
 import { PrismaService } from '../../database/prisma.service';
 import { RealtimeHub } from '../../common/realtime/realtime-hub.service';
 import { FcmService } from './fcm.service';
@@ -81,30 +87,77 @@ export class NotificationsService {
     private readonly fcm: FcmService,
   ) {}
 
-  async registerDeviceToken(userId: string, token: string, platform = 'android') {
+  /**
+   * Vincula token FCM a usuario + familia de sesión (`fid` del access JWT).
+   * JWT sin fid → no crea registro privado (legacy access).
+   * Familia inválida/revocada → 401.
+   */
+  async registerDeviceToken(
+    userId: string,
+    token: string,
+    platform = 'android',
+    familyId?: string | null,
+  ) {
     const trimmed = token.trim();
     if (!trimmed) {
       throw new BadRequestException('Token FCM vacío');
     }
-    // Reasignación solo vía JWT del caller: el token FCM es del dispositivo,
-    // no se puede asociar a otra cuenta sin conocer el token + estar autenticado.
-    const existing = await this.prisma.deviceToken.findUnique({
-      where: { token: trimmed },
-    });
-    if (existing) {
-      return this.prisma.deviceToken.update({
-        where: { token: trimmed },
-        data: { userId, platform },
-      });
+    const fid =
+      typeof familyId === 'string' && familyId.trim()
+        ? familyId.trim().toLowerCase()
+        : '';
+    if (!fid) {
+      // Access legacy sin fid: no inventar familia ni registrar push privado.
+      throw new BadRequestException(
+        'Sesión sin familia; vuelve a iniciar sesión para activar notificaciones.',
+      );
     }
-    return this.prisma.deviceToken.create({
-      data: { userId, token: trimmed, platform },
+
+    // Token FCM único → un usuario/familia. Reasignación al cambiar de cuenta.
+    // No se registra el token completo en logs (SEC-7A-09).
+    return this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as { $executeRaw?: unknown }).$executeRaw === 'function') {
+        const lockKey = userAccountAdvisoryLockKey(userId);
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockKey})`;
+      }
+
+      const activeFamily = await tx.refreshToken.findFirst({
+        where: {
+          userId,
+          familyId: fid,
+          revokedAt: null,
+          expiresAt: { gt: new Date() },
+        },
+        select: { id: true },
+      });
+      if (!activeFamily) {
+        throw new UnauthorizedException('Sesión revocada');
+      }
+
+      const existing = await tx.deviceToken.findUnique({
+        where: { token: trimmed },
+        select: { id: true, userId: true },
+      });
+      if (existing) {
+        return tx.deviceToken.update({
+          where: { token: trimmed },
+          data: { userId, platform, familyId: fid },
+        });
+      }
+      return tx.deviceToken.create({
+        data: { userId, token: trimmed, platform, familyId: fid },
+      });
     });
   }
 
   async unregisterDeviceToken(userId: string, token: string) {
+    const trimmed = token.trim();
+    if (!trimmed) {
+      return { ok: true };
+    }
+    // Alcance: solo el token del caller (logout individual vía Android unregister).
     await this.prisma.deviceToken.deleteMany({
-      where: { userId, token: token.trim() },
+      where: { userId, token: trimmed },
     });
     return { ok: true };
   }
