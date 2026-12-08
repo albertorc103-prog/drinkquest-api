@@ -65,6 +65,12 @@ export class UsersService {
     if (!user) throw new NotFoundException('Usuario no encontrado');
 
     const isSelf = !!viewerId && userId === viewerId;
+
+    // SEC-7A-03: bloqueo bilateral → 404 uniforme (sin filtrar existencia).
+    if (!isSelf && viewerId && (await this.areBlocked(viewerId, userId))) {
+      throw new NotFoundException('Usuario no encontrado');
+    }
+
     const isFriend = isSelf ? true : viewerId ? await this.areFriends(userId, viewerId) : false;
     if (user.profileVisibility === ProfileVisibility.PRIVATE && !isSelf && !isFriend) {
       return { id: user.id, displayName: user.displayName, profileVisibility: 'PRIVATE' };
@@ -73,15 +79,21 @@ export class UsersService {
     const questMap = this.asQuestMap(user.questProgress);
     const achievementMap = this.asAchievementMap(user.achievementProgress);
     const social = await this.buildSocialExtras(userId, questMap, achievementMap);
+    const createdAt = user.createdAt.toISOString();
 
-    const { questProgress: _q, achievementProgress: _a, createdAt, ...rest } = user;
-    return {
-      ...rest,
-      createdAt: createdAt.toISOString(),
-      questProgress: questMap,
-      achievementProgress: achievementMap,
-      ...social,
-    };
+    if (isSelf) {
+      const { questProgress: _q, achievementProgress: _a, createdAt: _c, ...rest } = user;
+      return {
+        ...rest,
+        createdAt,
+        questProgress: questMap,
+        achievementProgress: achievementMap,
+        ...social,
+      };
+    }
+
+    // Perfil ajeno (público o amigo): proyección explícita sin PII ni rachas/economía.
+    return this.toPublicProfileView(user, createdAt, questMap, achievementMap, social);
   }
 
   async getSocialProfile(targetId: string, viewerId: string) {
@@ -97,19 +109,8 @@ export class UsersService {
     if (!user) throw new NotFoundException('Usuario no encontrado');
 
     const isSelf = targetId === viewerId;
-    if (!isSelf) {
-      const blocked = await this.prisma.userBlock.findFirst({
-        where: {
-          OR: [
-            { initiatorId: viewerId, targetId },
-            { initiatorId: targetId, targetId: viewerId },
-          ],
-        },
-        select: { id: true },
-      });
-      if (blocked) {
-        throw new NotFoundException('Usuario no encontrado');
-      }
+    if (!isSelf && (await this.areBlocked(viewerId, targetId))) {
+      throw new NotFoundException('Usuario no encontrado');
     }
 
     const isFriend = isSelf ? true : await this.areFriends(targetId, viewerId);
@@ -125,7 +126,38 @@ export class UsersService {
     const questMap = this.asQuestMap(user.questProgress);
     const achievementMap = this.asAchievementMap(user.achievementProgress);
     const social = await this.buildSocialExtras(targetId, questMap, achievementMap);
+    const createdAt = user.createdAt.toISOString();
 
+    if (isSelf) {
+      return {
+        ...this.toPublicProfileView(user, createdAt, questMap, achievementMap, social),
+        isPrivate: false,
+        // Propietario en ruta social: no se añaden email/coins aquí (contrato SocialUserProfileDto).
+      };
+    }
+
+    return {
+      ...this.toPublicProfileView(user, createdAt, questMap, achievementMap, social),
+      isPrivate: false,
+    };
+  }
+
+  private toPublicProfileView(
+    user: {
+      id: string;
+      displayName: string;
+      bio: string | null;
+      avatarUrl: string | null;
+      profileVisibility: ProfileVisibility;
+      isOnline: boolean;
+      totalXp: number;
+      level: number;
+    },
+    createdAt: string,
+    questMap: QuestMap,
+    achievementMap: AchievementMap,
+    social: Awaited<ReturnType<UsersService['buildSocialExtras']>>,
+  ) {
     return {
       id: user.id,
       displayName: user.displayName,
@@ -135,8 +167,7 @@ export class UsersService {
       isOnline: user.isOnline,
       totalXp: user.totalXp,
       level: user.level,
-      createdAt: user.createdAt.toISOString(),
-      isPrivate: false,
+      createdAt,
       questProgress: questMap,
       achievementProgress: achievementMap,
       ...social,
@@ -270,6 +301,21 @@ export class UsersService {
     return !!f;
   }
 
+  /** Bloqueo bilateral (A↔B), alineado con FriendsService.areBlocked. */
+  private async areBlocked(a: string, b: string): Promise<boolean> {
+    if (!a || !b || a === b) return false;
+    const block = await this.prisma.userBlock.findFirst({
+      where: {
+        OR: [
+          { initiatorId: a, targetId: b },
+          { initiatorId: b, targetId: a },
+        ],
+      },
+      select: { id: true },
+    });
+    return !!block;
+  }
+
   /** Perfil propio con snapshot de misiones/medallas (users/me). */
   async getOwnProfileWithProgress(userId: string) {
     const profile = await this.getProfile(userId, userId);
@@ -368,10 +414,24 @@ export class UsersService {
     const q = query?.trim() ?? '';
     if (q.length < 2) return [];
     const take = Math.min(Math.max(limit, 1), 30);
+
+    // Bloqueos primero → exclusión en el WHERE antes de paginar (sin conteos públicos).
+    const blocks = await this.prisma.userBlock.findMany({
+      where: {
+        OR: [{ initiatorId: excludeUserId }, { targetId: excludeUserId }],
+      },
+      select: { initiatorId: true, targetId: true },
+    });
+    const blockedIds = new Set<string>();
+    for (const b of blocks) {
+      blockedIds.add(b.initiatorId === excludeUserId ? b.targetId : b.initiatorId);
+    }
+    const excludeIds = [excludeUserId, ...blockedIds];
+
     return this.prisma.user.findMany({
       where: {
         deletedAt: null,
-        id: { not: excludeUserId },
+        id: { notIn: excludeIds },
         // Solo displayName — no filtrar/exponer por email (enumeración).
         displayName: { contains: q, mode: 'insensitive' },
       },
