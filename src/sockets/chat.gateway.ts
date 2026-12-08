@@ -48,6 +48,11 @@ import {
   ToggleReactionWsDto,
   TypingDto,
 } from './dto/chat-gateway.dto';
+import {
+  isAllowedRequestOrigin,
+  normalizeRequestOriginHeader,
+} from '../common/utils/cors.util';
+import { consumeWsEventRateLimit } from './ws-event-rate-limit.util';
 import { WsGatewayExceptionFilter } from './ws-gateway-exception.filter';
 
 const VALID_ROLES = new Set<string>(Object.values(Role));
@@ -205,6 +210,17 @@ export class ChatGateway
     next: (err?: Error) => void,
   ): Promise<void> {
     try {
+      const handshakeOrigin = this.resolveHandshakeOrigin(client);
+      const nodeEnv = this.config.get<string>('app.nodeEnv', 'development');
+      const corsOriginsRaw = this.config.get<string>('app.corsOrigins', '');
+      const publicUrl = this.config.get<string>('app.url', '');
+      if (
+        !isAllowedRequestOrigin(handshakeOrigin, nodeEnv, corsOriginsRaw, publicUrl)
+      ) {
+        next(createWsHandshakeError('CORS_ORIGIN_DENIED', 'Origen no permitido'));
+        return;
+      }
+
       const state = await this.authenticateSocketHandshake(client);
       this.bindSocketState(client, state);
       next();
@@ -575,6 +591,15 @@ export class ChatGateway
       throw new WsException({
         code: 'UNAUTHORIZED',
         message: 'Sesión no autenticada o revocada',
+      });
+    }
+
+    const rateLimit = consumeWsEventRateLimit(state.userId, eventName);
+    if (!rateLimit.allowed) {
+      throw new WsException({
+        code: 'RATE_LIMITED',
+        message: 'Demasiados eventos en la ventana de tiempo',
+        retryAfterMs: rateLimit.retryAfterMs,
       });
     }
 
@@ -981,6 +1006,10 @@ export class ChatGateway
         }),
       );
     }
+  }
+
+  private resolveHandshakeOrigin(client: Socket): string | undefined {
+    return normalizeRequestOriginHeader(client.handshake?.headers?.origin);
   }
 
   private requireNonEmptyString(value: unknown, field: string): string {

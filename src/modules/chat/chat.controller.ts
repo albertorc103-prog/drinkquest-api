@@ -74,6 +74,7 @@ export class ChatController {
 
   @Post('messages/:messageId/reactions')
   @RequireVerifiedEmail()
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
   toggleReaction(
     @CurrentUser() user: JwtPayload,
     @Param('messageId') messageId: string,

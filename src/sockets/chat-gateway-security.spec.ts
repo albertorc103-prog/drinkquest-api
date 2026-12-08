@@ -307,6 +307,12 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
     };
 
     const config = {
+      get: (k: string, defaultVal?: unknown) => {
+        if (k === 'app.nodeEnv') return 'development';
+        if (k === 'app.corsOrigins') return '';
+        if (k === 'app.url') return 'http://localhost:3000';
+        return defaultVal;
+      },
       getOrThrow: (k: string) => {
         if (k === 'auth.accessSecret') return ACCESS_SECRET;
         throw new Error(`Missing config ${k}`);

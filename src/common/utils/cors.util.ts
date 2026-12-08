@@ -34,6 +34,17 @@ function stripTrailingSlash(value: string): string {
   return value.replace(/\/+$/, '');
 }
 
+/** Primer Origin válido de cabecera HTTP / handshake (string o array). */
+export function normalizeRequestOriginHeader(
+  origin: string | string[] | undefined | null,
+): string | undefined {
+  if (origin == null) return undefined;
+  const first = Array.isArray(origin) ? origin[0] : origin;
+  if (typeof first !== 'string') return undefined;
+  const trimmed = stripTrailingSlash(first.trim());
+  return trimmed || undefined;
+}
+
 /** Parsea lista separada por comas de orígenes CORS. */
 export function parseCorsOrigins(raw: string): string[] {
   return raw
@@ -111,6 +122,43 @@ export function mergeCorsOrigins(
 }
 
 /**
+ * Valida un Origin de petición (REST preflight, Socket.IO handshake) con el mismo
+ * criterio que `buildCorsOptions`, sin lanzar en configuración inválida de producción.
+ */
+export function isAllowedRequestOrigin(
+  origin: string | string[] | undefined | null,
+  nodeEnv: string,
+  corsOriginsRaw: string,
+  appPublicUrl?: string,
+): boolean {
+  const trimmed = normalizeRequestOriginHeader(origin) ?? '';
+  if (!trimmed) {
+    return true;
+  }
+
+  const envOrigins = parseCorsOrigins(corsOriginsRaw);
+  const isProduction = nodeEnv === 'production';
+  const allowAll = envOrigins.length === 0 && !corsOriginsRaw.trim();
+
+  if (!isProduction && (allowAll || envOrigins.includes('*'))) {
+    return true;
+  }
+
+  if (isProduction && isDevelopmentOrigin(trimmed)) {
+    return false;
+  }
+
+  const allowed = new Set(
+    mergeCorsOrigins(corsOriginsRaw, appPublicUrl, {
+      includeDevOrigins: !isProduction,
+      stripDevelopmentOrigins: isProduction,
+    }),
+  );
+
+  return allowed.has(trimmed);
+}
+
+/**
  * CORS para REST y Socket.IO.
  *
  * - Producción: allowlist exacta; sin localhost/loopback aunque estén en CORS_ORIGINS;
@@ -154,17 +202,18 @@ export function buildCorsOptions(
 
   return {
     origin: (origin, callback) => {
+      const normalized = normalizeRequestOriginHeader(origin);
       // Apps nativas y herramientas sin Origin no usan CORS del navegador.
-      if (!origin) {
+      if (!normalized) {
         callback(null, true);
         return;
       }
       // Coincidencia exacta; en production también barrera contra loopback colado.
-      if (isProduction && isDevelopmentOrigin(origin)) {
+      if (isProduction && isDevelopmentOrigin(normalized)) {
         callback(null, false);
         return;
       }
-      if (allowed.has(origin)) {
+      if (allowed.has(normalized)) {
         callback(null, true);
         return;
       }

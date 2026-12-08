@@ -3,6 +3,7 @@ import {
   DEFAULT_WEB_PROD_ORIGINS,
   buildCorsOptions,
   buildSocketIoCorsOptions,
+  isAllowedRequestOrigin,
   mergeCorsOrigins,
   parseCorsOrigins,
 } from './cors.util';
@@ -140,6 +141,72 @@ describe('cors.util (SEC-7A-10 / Fase 6.3.7C.5)', () => {
         expect(ok).toBe(false);
       });
     }
+  });
+
+  describe('isAllowedRequestOrigin (SEC-7A-14)', () => {
+    const prodCors = 'https://drinkquest.app,https://www.drinkquest.app';
+
+    it('normaliza Origin en array (proxy / doble cabecera)', () => {
+      expect(
+        isAllowedRequestOrigin(
+          ['https://drinkquest.app', 'https://evil.example'],
+          'production',
+          prodCors,
+          'https://api.drinkquest.app',
+        ),
+      ).toBe(true);
+      expect(
+        isAllowedRequestOrigin(
+          ['https://evil.example'],
+          'production',
+          prodCors,
+          'https://api.drinkquest.app',
+        ),
+      ).toBe(false);
+    });
+
+    it('sin Origin / vacío → permitido (Android)', () => {
+      expect(
+        isAllowedRequestOrigin(undefined, 'production', prodCors, 'https://api.drinkquest.app'),
+      ).toBe(true);
+      expect(isAllowedRequestOrigin(null, 'production', prodCors, 'https://api.drinkquest.app')).toBe(
+        true,
+      );
+      expect(isAllowedRequestOrigin('', 'production', prodCors, 'https://api.drinkquest.app')).toBe(
+        true,
+      );
+    });
+
+    it('producción permite allowlist y rechaza dev/evil', () => {
+      expect(
+        isAllowedRequestOrigin(
+          'https://drinkquest.app',
+          'production',
+          prodCors,
+          'https://api.drinkquest.app',
+        ),
+      ).toBe(true);
+      expect(
+        isAllowedRequestOrigin(
+          'http://localhost:3000',
+          'production',
+          prodCors,
+          'https://api.drinkquest.app',
+        ),
+      ).toBe(false);
+      expect(
+        isAllowedRequestOrigin(
+          'https://evil.example',
+          'production',
+          prodCors,
+          'https://api.drinkquest.app',
+        ),
+      ).toBe(false);
+    });
+
+    it('desarrollo allow-all acepta cualquier origen', () => {
+      expect(isAllowedRequestOrigin('https://random.dev', 'development', '', '')).toBe(true);
+    });
   });
 
   it('Socket.IO CORS comparte la misma allowlist/credentials que HTTP', () => {
