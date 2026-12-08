@@ -15,7 +15,7 @@
     "render:start": "node scripts/render-bootstrap.mjs",
     "prod:preflight:bar-medals": "node tools/bar-medal-db-check.mjs",
     "prod:postcheck:bar-medals": "node tools/run-bar-medal-postcheck.mjs",
-    "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
+    "lint": "eslint \"{src,apps,libs,test}/**/*.ts\"",
     "test": "jest",
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
