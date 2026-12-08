@@ -16,6 +16,7 @@ import {
   sessionAuditFingerprint,
   userAccountAdvisoryLockKey,
 } from '../../common/auth/session-security.util';
+import { normalizeIpAddress } from '../../common/http/client-ip.util';
 import { sanitizeErrorForLog } from '../../common/logging/log-sanitize.util';
 import { RealtimeHub } from '../../common/realtime/realtime-hub.service';
 import { PrismaService } from '../../database/prisma.service';
@@ -781,14 +782,7 @@ export class AuthService {
   }
 
   private normalizeClientIp(raw?: string): string {
-    const trimmed = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-    if (!trimmed || trimmed === 'unknown') return 'unknown';
-    // Quitar zona IPv6 / puerto residual de proxies.
-    const withoutZone = trimmed.split('%')[0] ?? trimmed;
-    if (withoutZone.startsWith('::ffff:')) {
-      return withoutZone.slice('::ffff:'.length);
-    }
-    return withoutZone.slice(0, 128);
+    return normalizeIpAddress(raw);
   }
 
   private async resolveOptionalActorUserId(

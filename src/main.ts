@@ -39,10 +39,9 @@ async function bootstrap() {
   const publicUrl = config.get<string>('app.url', '');
   const apiBaseUrl = config.get<string>('app.apiBaseUrl', '');
 
-  const trustProxy = config.get<boolean>('app.trustProxy', nodeEnv === 'production');
-  if (trustProxy) {
-    app.getHttpAdapter().getInstance().set('trust proxy', true);
-  }
+  // SEC-7A-04: trust proxy numérico explícito (nunca boolean true).
+  const trustProxyHops = config.get<number>('app.trustProxyHops', 0);
+  app.getHttpAdapter().getInstance().set('trust proxy', trustProxyHops);
 
   // Version lives in API_PREFIX (e.g. api/v1). Do not enable URI versioning — it would duplicate /v1.
   app.setGlobalPrefix(prefix);

@@ -9,11 +9,13 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import type { Request } from 'express';
 import { ApiBearerAuth, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { resolveClientIp } from '../../common/http/client-ip.util';
 import { AuthService } from './auth.service';
 import { AuthMeResponseDto } from './dto/auth-me-response.dto';
 import { AuthSessionResponseDto } from './dto/auth-session-response.dto';
@@ -29,7 +31,10 @@ import { VerifyEmailDto } from './dto/verify-email.dto';
 @ApiTags('auth')
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly auth: AuthService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly config: ConfigService,
+  ) {}
 
   @Post('register')
   @HttpCode(HttpStatus.CREATED)
@@ -128,16 +133,11 @@ export class AuthController {
     @Req() req: Request,
     @Headers('authorization') authorization?: string,
   ) {
-    const forwarded = req.headers['x-forwarded-for'];
-    const forwardedIp =
-      typeof forwarded === 'string'
-        ? forwarded.split(',')[0]?.trim()
-        : Array.isArray(forwarded)
-          ? forwarded[0]
-          : undefined;
+    // SEC-7A-04: no usar el extremo izquierdo de X-Forwarded-For (inyectable).
+    const hops = this.config.get<number>('app.trustProxyHops', 0);
     return this.auth.verifyEmail(dto.token, {
       authorizationHeader: authorization,
-      clientIp: forwardedIp || req.ip || req.socket?.remoteAddress,
+      clientIp: resolveClientIp(req, hops),
     });
   }
 

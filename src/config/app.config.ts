@@ -1,4 +1,5 @@
 import { registerAs } from '@nestjs/config';
+import { resolveTrustProxyHops } from '../common/http/client-ip.util';
 
 function stripTrailingSlash(value: string): string {
   return value.replace(/\/+$/, '');
@@ -54,11 +55,19 @@ export default registerAs('app', () => {
     /** Full API path prefix including version (e.g. api/v1). Not combined with Nest URI versioning. */
     prefix,
     corsOrigins: process.env.CORS_ORIGINS ?? '',
-    /** Detrás de Cloudflare/Render: true o número de saltos proxy. */
-    trustProxy:
-      process.env.TRUST_PROXY === 'true' ||
-      process.env.TRUST_PROXY === '1' ||
-      nodeEnv === 'production',
+    /**
+     * SEC-7A-04: saltos de proxy confiables (entero). Nunca `trust proxy: true`.
+     * Production exige TRUST_PROXY_HOPS (fail-closed). Ver client-ip.util.ts.
+     */
+    ...(() => {
+      const trust = resolveTrustProxyHops(process.env);
+      return {
+        trustProxyHops: trust.hops,
+        trustProxySource: trust.source,
+        /** @deprecated usar trustProxyHops; true solo si hops>0 (compat lectura). */
+        trustProxy: trust.hops > 0,
+      };
+    })(),
     nodeEnv,
     qrSessionTtlMinutes: parseInt(process.env.QR_SESSION_TTL_MINUTES ?? '10', 10),
   };

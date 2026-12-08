@@ -1,8 +1,9 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { GlobalExceptionFilter } from './common/filters/global-exception.filter';
+import { AppThrottlerGuard } from './common/guards/app-throttler.guard';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import { AdminModule } from './modules/admin/admin.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -45,15 +46,15 @@ import { SocketsModule } from './sockets/sockets.module';
     DatabaseModule,
     RedisModule,
     RealtimeModule,
-    ThrottlerModule.forRootAsync({
-      inject: [],
-      useFactory: () => [
+    ThrottlerModule.forRoot({
+      throttlers: [
         {
           // La app móvil hace muchas lecturas concurrentes (home + feed + notificaciones).
           ttl: parseInt(process.env.THROTTLE_TTL_MS ?? '60000', 10),
           limit: parseInt(process.env.THROTTLE_LIMIT ?? '300', 10),
         },
       ],
+      // Tracker efectivo: AppThrottlerGuard (IP + cuenta independientes).
     }),
     HealthModule,
     AuthModule,
@@ -84,7 +85,7 @@ import { SocketsModule } from './sockets/sockets.module';
     SocketsModule,
   ],
   providers: [
-    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    { provide: APP_GUARD, useClass: AppThrottlerGuard },
     { provide: APP_FILTER, useClass: GlobalExceptionFilter },
     { provide: APP_INTERCEPTOR, useClass: RequestLoggingInterceptor },
   ],
