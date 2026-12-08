@@ -48,7 +48,12 @@ export class WsGatewayExceptionFilter implements ExceptionFilter {
       if (typeof res === 'string' && res.trim().length > 0) {
         message = res;
       } else if (res && typeof res === 'object') {
-        const raw = (res as { message?: string | string[] }).message;
+        const typed = res as { code?: unknown; message?: string | string[] };
+        // Preferir código de negocio (p. ej. AUTH_EMAIL_NOT_VERIFIED) sobre HTTP_403 genérico.
+        if (typeof typed.code === 'string' && typed.code.trim().length > 0) {
+          code = typed.code.trim();
+        }
+        const raw = typed.message;
         if (Array.isArray(raw) && raw.length > 0) {
           message = raw.join(', ');
         } else if (typeof raw === 'string' && raw.trim().length > 0) {

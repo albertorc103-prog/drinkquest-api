@@ -5,6 +5,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { TrackPromotionEventDto } from './dto/track-promotion-event.dto';
 import { PromotionActivationService } from './promotion-activation.service';
@@ -28,6 +29,7 @@ export class PromotionAnalyticsController {
   }
 
   @Post(':id/activate')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Activar promoción escaneando su QR (otorga XP una vez)' })
   activate(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.activations.activateByQr(user.sub, id);
@@ -52,6 +54,7 @@ export class PromotionAnalyticsController {
   }
 
   @Post(':id/qr-scan')
+  @RequireVerifiedEmail()
   qrScan(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,

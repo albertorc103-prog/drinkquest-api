@@ -36,6 +36,7 @@ import {
   RealtimeHub,
 } from '../common/realtime/realtime-hub.service';
 import { RedisService } from '../common/redis/redis.service';
+import { EmailVerificationAccessService } from '../modules/auth/email-verification-access.service';
 import { ChatService } from '../modules/chat/chat.service';
 import { FriendsService } from '../modules/friends/friends.service';
 import { UsersService } from '../modules/users/users.service';
@@ -116,6 +117,7 @@ export class ChatGateway
     private readonly realtime: RealtimeHub,
     private readonly accessRevocation: AccessRevocationService,
     private readonly friends: FriendsService,
+    private readonly emailVerification: EmailVerificationAccessService,
   ) {}
 
   afterInit(server: Server | Namespace) {
@@ -593,6 +595,9 @@ export class ChatGateway
     try {
       await previous;
       await this.revalidateSocketSession(client, eventName);
+      if (this.emailVerification.requiresVerifiedForWsEvent(eventName)) {
+        await this.emailVerification.assertEmailVerified(state.userId, state.role);
+      }
       const result = await handler(state);
       this.assertStillActivePostAwait(client, state);
       return result;

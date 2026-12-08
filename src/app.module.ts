@@ -7,6 +7,7 @@ import { AppThrottlerGuard } from './common/guards/app-throttler.guard';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import { AdminModule } from './modules/admin/admin.module';
 import { AuthModule } from './modules/auth/auth.module';
+import { EmailVerifiedGuard } from './modules/auth/guards/email-verified.guard';
 import { BarMissionsModule } from './modules/bar-missions/bar-missions.module';
 import { BarsModule } from './modules/bars/bars.module';
 import { PaymentsModule } from './modules/payments/payments.module';
@@ -86,6 +87,7 @@ import { SocketsModule } from './sockets/sockets.module';
   ],
   providers: [
     { provide: APP_GUARD, useClass: AppThrottlerGuard },
+    { provide: APP_GUARD, useClass: EmailVerifiedGuard },
     { provide: APP_FILTER, useClass: GlobalExceptionFilter },
     { provide: APP_INTERCEPTOR, useClass: RequestLoggingInterceptor },
   ],

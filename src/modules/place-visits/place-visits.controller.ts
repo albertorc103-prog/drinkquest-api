@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { CheckInPlaceDto } from './dto/check-in-place.dto';
 import {
@@ -28,6 +29,7 @@ export class PlaceVisitsController {
   ) {}
 
   @Post('check-in')
+  @RequireVerifiedEmail()
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @ApiOperation({
     summary: 'Registrar visita a Bar DrinkQuest o Google Place (Quest Places)',
@@ -95,6 +97,7 @@ export class PlaceVisitsController {
   }
 
   @Post('reviews')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Publicar o actualizar mi calificación/opinión' })
   upsertReview(
     @CurrentUser() user: JwtPayload,

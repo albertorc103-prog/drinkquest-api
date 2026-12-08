@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { BarDeletionAssistanceDto } from './dto/bar-deletion-assistance.dto';
 import { SyncGamificationDto } from './dto/user-gamification.dto';
@@ -60,6 +61,7 @@ export class UsersController {
   }
 
   @Post('me/daily-login')
+  @RequireVerifiedEmail()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   recordDailyLogin(@CurrentUser() user: JwtPayload) {
@@ -67,6 +69,7 @@ export class UsersController {
   }
 
   @Patch('me/gamification')
+  @RequireVerifiedEmail()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   syncGamification(@CurrentUser() user: JwtPayload, @Body() body: SyncGamificationDto) {

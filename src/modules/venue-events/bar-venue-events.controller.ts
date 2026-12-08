@@ -14,6 +14,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import {
   ActivateVenueEventDto,
@@ -37,12 +38,14 @@ export class BarVenueEventsController {
   }
 
   @Post()
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Crear borrador de evento del lugar' })
   create(@CurrentUser() user: JwtPayload, @Body() dto: CreateVenueEventDto) {
     return this.events.create(user.sub, dto);
   }
 
   @Patch(':id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Editar evento del lugar' })
   update(
     @CurrentUser() user: JwtPayload,
@@ -53,6 +56,7 @@ export class BarVenueEventsController {
   }
 
   @Patch(':id/activate')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Publicar evento (requiere aceptar políticas)' })
   activate(
     @CurrentUser() user: JwtPayload,
@@ -63,12 +67,14 @@ export class BarVenueEventsController {
   }
 
   @Patch(':id/pause')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Pausar evento activo (vuelve a borrador)' })
   pause(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.events.pause(user.sub, id);
   }
 
   @Delete(':id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Eliminar (soft delete) evento del lugar' })
   remove(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.events.softDelete(user.sub, id);

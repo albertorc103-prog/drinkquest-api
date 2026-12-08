@@ -10,6 +10,7 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { CreateDrinkHistoryDto } from './dto/create-drink-history.dto';
 import { DrinksQueryDto } from './dto/drinks-query.dto';
@@ -58,6 +59,7 @@ export class DrinksController {
   }
 
   @Post('me/history')
+  @RequireVerifiedEmail()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   logHistory(@CurrentUser() user: JwtPayload, @Body() body: CreateDrinkHistoryDto) {

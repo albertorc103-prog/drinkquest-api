@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { CreateGroupChatDto } from './dto/create-group-chat.dto';
 import { MarkChatMessageReadDto } from './dto/mark-chat-message-read.dto';
@@ -29,11 +30,13 @@ export class ChatController {
   }
 
   @Post('rooms')
+  @RequireVerifiedEmail()
   open(@CurrentUser() user: JwtPayload, @Body() body: OpenChatRoomDto) {
     return this.chat.getOrCreateRoom(user.sub, body.friendId);
   }
 
   @Post('groups')
+  @RequireVerifiedEmail()
   createGroup(
     @CurrentUser() user: JwtPayload,
     @Body() body: CreateGroupChatDto,
@@ -51,6 +54,7 @@ export class ChatController {
   }
 
   @Post('rooms/:roomId/messages')
+  @RequireVerifiedEmail()
   @Throttle({ default: { limit: 60, ttl: 60_000 } })
   async send(
     @CurrentUser() user: JwtPayload,
@@ -69,6 +73,7 @@ export class ChatController {
   }
 
   @Post('messages/:messageId/reactions')
+  @RequireVerifiedEmail()
   toggleReaction(
     @CurrentUser() user: JwtPayload,
     @Param('messageId') messageId: string,
@@ -82,6 +87,7 @@ export class ChatController {
     return this.chat.markRoomRead(roomId, user.sub);
   }
 
+  /** Operación protectora (ocultar sala): OPEN sin email verificado (SEC-7A-13 / D.3.1). */
   @Delete('rooms/:roomId')
   hideRoom(@CurrentUser() user: JwtPayload, @Param('roomId') roomId: string) {
     return this.chat.hideRoom(roomId, user.sub);

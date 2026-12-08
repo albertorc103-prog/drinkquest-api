@@ -5,6 +5,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import {
   CreateBarMissionSeasonDto,
@@ -33,12 +34,14 @@ export class BarMissionSeasonsController {
   }
 
   @Post()
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Crear temporada con exactamente 3 misiones' })
   create(@CurrentUser() user: JwtPayload, @Body() dto: CreateBarMissionSeasonDto) {
     return this.barMissions.createSeason(user.sub, dto);
   }
 
   @Patch(':id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Editar temporada en borrador' })
   update(
     @CurrentUser() user: JwtPayload,
@@ -49,12 +52,14 @@ export class BarMissionSeasonsController {
   }
 
   @Post(':id/activate')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Activar temporada (finaliza la ACTIVE previa)' })
   activate(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.barMissions.activateSeason(user.sub, id);
   }
 
   @Post(':id/end')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Finalizar temporada' })
   end(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.barMissions.endSeason(user.sub, id);

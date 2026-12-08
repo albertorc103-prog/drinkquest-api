@@ -5,6 +5,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { CreatePromotionDto } from './dto/create-promotion.dto';
 import { UpdatePromotionDto } from './dto/update-promotion.dto';
@@ -27,6 +28,7 @@ export class BarPromotionsController {
   }
 
   @Post()
+  @RequireVerifiedEmail()
   create(@CurrentUser() user: JwtPayload, @Body() dto: CreatePromotionDto) {
     this.logger.log(
       JSON.stringify({
@@ -44,6 +46,7 @@ export class BarPromotionsController {
   }
 
   @Patch(':id')
+  @RequireVerifiedEmail()
   update(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
@@ -53,21 +56,25 @@ export class BarPromotionsController {
   }
 
   @Patch(':id/activate')
+  @RequireVerifiedEmail()
   activate(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.promotions.activatePromotion(user.sub, id);
   }
 
   @Patch(':id/pause')
+  @RequireVerifiedEmail()
   pause(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.promotions.pausePromotion(user.sub, id);
   }
 
   @Patch(':id/resubmit')
+  @RequireVerifiedEmail()
   resubmit(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.promotions.resubmitPromotion(user.sub, id);
   }
 
   @Delete(':id')
+  @RequireVerifiedEmail()
   remove(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.promotions.deletePromotion(user.sub, id);
   }

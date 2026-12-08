@@ -5,8 +5,11 @@ import { PassportModule } from '@nestjs/passport';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { SubscriptionsModule } from '../subscriptions/subscriptions.module';
 import { UsersModule } from '../users/users.module';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { EmailVerificationAccessService } from './email-verification-access.service';
+import { EmailVerifiedGuard } from './guards/email-verified.guard';
 import { PermissionsGuard } from './guards/permissions.guard';
 import { JwtStrategy } from './strategies/jwt.strategy';
 
@@ -32,7 +35,21 @@ import { JwtStrategy } from './strategies/jwt.strategy';
     UsersModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy, PermissionsGuard],
-  exports: [AuthService, JwtModule, PermissionsGuard],
+  providers: [
+    AuthService,
+    JwtStrategy,
+    PermissionsGuard,
+    JwtAuthGuard,
+    EmailVerificationAccessService,
+    EmailVerifiedGuard,
+  ],
+  exports: [
+    AuthService,
+    JwtModule,
+    PermissionsGuard,
+    JwtAuthGuard,
+    EmailVerificationAccessService,
+    EmailVerifiedGuard,
+  ],
 })
 export class AuthModule {}

@@ -5,6 +5,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { BarMissionMedalService } from './bar-mission-medal.service';
 import { BarMissionMedalStatsService } from './bar-mission-medal-stats.service';
@@ -44,6 +45,7 @@ export class BarMissionMedalController {
   }
 
   @Post()
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Crear borrador v1 de medalla (requiere BAR_CUSTOM_MEDAL)' })
   create(
     @CurrentUser() user: JwtPayload,
@@ -54,12 +56,14 @@ export class BarMissionMedalController {
   }
 
   @Post('new-version')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Crear nueva versión DRAFT clonando la ACTIVE/última' })
   newVersion(@CurrentUser() user: JwtPayload, @Param('seasonId') seasonId: string) {
     return this.medals.createNextVersion(user.sub, seasonId);
   }
 
   @Patch(':versionId')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Editar borrador DRAFT o CHANGES_REQUESTED' })
   update(
     @CurrentUser() user: JwtPayload,
@@ -71,6 +75,7 @@ export class BarMissionMedalController {
   }
 
   @Post(':versionId/submit')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Enviar versión a revisión administrativa' })
   submit(
     @CurrentUser() user: JwtPayload,
@@ -91,6 +96,7 @@ export class BarMissionMedalController {
   }
 
   @Post(':versionId/design-proposals/:proposalId/select')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Confirmar selección definitiva de una propuesta' })
   selectDesignProposal(
     @CurrentUser() user: JwtPayload,

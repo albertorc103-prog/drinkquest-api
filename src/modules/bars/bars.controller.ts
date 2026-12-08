@@ -5,6 +5,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { PrismaService } from '../../database/prisma.service';
 import { BarStripeCheckoutService } from '../payments/bar-stripe-checkout.service';
@@ -43,6 +44,7 @@ export class BarsController {
   }
 
   @Post('subscription/checkout')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Crea sesión Stripe Checkout para contratar o cambiar plan' })
   createSubscriptionCheckout(
     @CurrentUser() user: JwtPayload,
@@ -52,6 +54,7 @@ export class BarsController {
   }
 
   @Post('subscription/sync')
+  @RequireVerifiedEmail()
   @ApiOperation({
     summary:
       'Sincroniza el plan local con Stripe tras el checkout (fallback si el webhook tarda o falla)',
@@ -69,16 +72,19 @@ export class BarsController {
   }
 
   @Patch('me')
+  @RequireVerifiedEmail()
   update(@CurrentUser() user: JwtPayload, @Body() body: UpdateBarProfileDto) {
     return this.bars.updateProfile(user.sub, body as Record<string, unknown>);
   }
 
   @Post('menu')
+  @RequireVerifiedEmail()
   setMenu(@CurrentUser() user: JwtPayload, @Body() body: SetBarMenuDto) {
     return this.bars.setMenuItem(user.sub, body.drinkId, body.active, body.featured);
   }
 
   @Post('menu/seed-default')
+  @RequireVerifiedEmail()
   async seedMenu(@CurrentUser() user: JwtPayload) {
     const bar = await this.bars.getByOwner(user.sub);
     if (!bar) return { seeded: false };

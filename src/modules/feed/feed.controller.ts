@@ -16,6 +16,7 @@ import { SkipThrottle } from '@nestjs/throttler';
 import { FeedPostType } from '@prisma/client';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { CreateFeedCommentDto } from './dto/create-feed-comment.dto';
 import { CreateFeedPostDto } from './dto/create-feed-post.dto';
@@ -40,6 +41,7 @@ export class FeedController {
   }
 
   @Post('posts')
+  @RequireVerifiedEmail()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   create(
@@ -57,6 +59,7 @@ export class FeedController {
     );
   }
 
+  /** Operación protectora (contenido propio): OPEN sin email verificado (SEC-7A-13 / D.3.1). */
   @Delete('posts/:id')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
@@ -70,6 +73,7 @@ export class FeedController {
   }
 
   /** Alias POST (mismo estilo que like/share; evita proxies que bloquean DELETE). */
+  /** Operación protectora (contenido propio): OPEN sin email verificado (SEC-7A-13 / D.3.1). */
   @Post('posts/:id/delete')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
@@ -83,6 +87,7 @@ export class FeedController {
   }
 
   @Post('posts/:id/like')
+  @RequireVerifiedEmail()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   like(
@@ -111,6 +116,7 @@ export class FeedController {
   }
 
   @Post('posts/:id/comments')
+  @RequireVerifiedEmail()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   comment(
@@ -122,6 +128,7 @@ export class FeedController {
   }
 
   @Post('posts/:postId/comments/:commentId/like')
+  @RequireVerifiedEmail()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Me gusta en un comentario (toggle)' })
@@ -134,6 +141,7 @@ export class FeedController {
   }
 
   @Post('posts/:id/share')
+  @RequireVerifiedEmail()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   share(@Param('id', new ParseUUIDPipe({ version: '4' })) id: string) {

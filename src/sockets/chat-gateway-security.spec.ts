@@ -319,6 +319,10 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
       listPresenceRecipientIds: jest.fn(async () => [] as string[]),
       areBlocked: jest.fn(async () => false),
     };
+    const emailVerification = {
+      requiresVerifiedForWsEvent: jest.fn(() => false),
+      assertEmailVerified: jest.fn(async () => undefined),
+    };
     const gateway = new ChatGateway(
       jwt,
       config as any,
@@ -328,6 +332,7 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
       realtime,
       accessRevocation,
       friendsService as any,
+      emailVerification as any,
     );
 
     accessRevocation.onModuleInit();

@@ -5,6 +5,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { CreateRooftopPackageDto, UpdateRooftopPackageDto } from './dto/rooftop-package.dto';
 import { RooftopPackagesService } from './rooftop-packages.service';
@@ -24,12 +25,14 @@ export class BarRooftopPackagesController {
   }
 
   @Post()
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Crear paquete Rooftop (pendiente de revisión)' })
   create(@CurrentUser() user: JwtPayload, @Body() dto: CreateRooftopPackageDto) {
     return this.packages.create(user.sub, dto);
   }
 
   @Patch(':id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Editar paquete Rooftop (vuelve a revisión si ya estaba moderado)' })
   update(
     @CurrentUser() user: JwtPayload,
@@ -40,12 +43,14 @@ export class BarRooftopPackagesController {
   }
 
   @Patch(':id/resubmit')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Reenviar paquete a revisión' })
   resubmit(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.packages.resubmit(user.sub, id);
   }
 
   @Delete(':id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Eliminar (soft delete) paquete Rooftop' })
   remove(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.packages.softDelete(user.sub, id);

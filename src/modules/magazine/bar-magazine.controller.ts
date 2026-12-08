@@ -14,6 +14,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import {
   CreateBarParaDateMagazineDto,
@@ -40,12 +41,14 @@ export class BarMagazineController {
   }
 
   @Post('strong')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Publicar promo de shot/bebida fuerte en Fuerte (Legend)' })
   createStrong(@CurrentUser() user: JwtPayload, @Body() body: CreateBarStrongMagazineDto) {
     return this.magazine.createStrongForBar(user.sub, body);
   }
 
   @Patch('strong/:id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Actualizar promo Fuerte del local' })
   updateStrong(
     @CurrentUser() user: JwtPayload,
@@ -56,6 +59,7 @@ export class BarMagazineController {
   }
 
   @Delete('strong/:id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Retirar promo Fuerte del local' })
   removeStrong(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.magazine.removeStrongForBar(user.sub, id);
@@ -68,12 +72,14 @@ export class BarMagazineController {
   }
 
   @Post('para-date')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Publicar experiencia ParaDate (Legend)' })
   createParaDate(@CurrentUser() user: JwtPayload, @Body() body: CreateBarParaDateMagazineDto) {
     return this.magazine.createParaDateForBar(user.sub, body);
   }
 
   @Patch('para-date/:id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Actualizar pieza ParaDate del local' })
   updateParaDate(
     @CurrentUser() user: JwtPayload,
@@ -84,6 +90,7 @@ export class BarMagazineController {
   }
 
   @Delete('para-date/:id')
+  @RequireVerifiedEmail()
   @ApiOperation({ summary: 'Retirar pieza ParaDate del local' })
   removeParaDate(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.magazine.removeParaDateForBar(user.sub, id);

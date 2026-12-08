@@ -17,6 +17,7 @@ import { ApiBearerAuth, ApiBody, ApiConsumes, ApiOperation, ApiTags } from '@nes
 import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { PrismaService } from '../../database/prisma.service';
 import { StorageService } from './storage.service';
@@ -50,6 +51,7 @@ export class UploadsController {
   ) {}
 
   @Post('direct')
+  @RequireVerifiedEmail()
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @ApiOperation({
     summary: 'Sube imagen/audio vía API (multipart → MinIO/R2). Object key generado en servidor.',
@@ -141,6 +143,7 @@ export class UploadsController {
   }
 
   @Delete(':uploadId')
+  @RequireVerifiedEmail()
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @ApiOperation({ summary: 'Elimina un upload propio (metadata + objeto MinIO).' })
   async deleteOwned(
