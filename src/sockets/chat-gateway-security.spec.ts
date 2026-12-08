@@ -315,6 +315,10 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
 
     const realtime = new RealtimeHub();
     const accessRevocation = new AccessRevocationService(shared.redisNode.redisService as any);
+    const friendsService = {
+      listPresenceRecipientIds: jest.fn(async () => [] as string[]),
+      areBlocked: jest.fn(async () => false),
+    };
     const gateway = new ChatGateway(
       jwt,
       config as any,
@@ -323,6 +327,7 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
       shared.redisNode.redisService as any,
       realtime,
       accessRevocation,
+      friendsService as any,
     );
 
     accessRevocation.onModuleInit();
@@ -364,6 +369,7 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
       accessRevocation,
       usersService,
       chatService,
+      friendsService,
       mockServer,
       connectClient,
     };
@@ -444,6 +450,49 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
     };
   }
 
+  describe('SEC-7A-10 presencia acotada', () => {
+    it('emite presence solo a amigos autorizados (no broadcast global ni desconocidos)', async () => {
+      const ctx = buildScenario();
+      const emitSpy = jest.spyOn(ctx.replicaA.realtime, 'emitToUser');
+      ctx.replicaA.friendsService.listPresenceRecipientIds.mockResolvedValue([USER_B]);
+
+      const tokenA = await signAccessToken({ sub: USER_A, sv: 1, type: undefined });
+      const resA = await ctx.replicaA.connectClient({ id: 'sock-a-pres', authToken: tokenA });
+      expect(resA.accepted).toBe(true);
+
+      expect(ctx.replicaA.mockServer.serverBroadcasts.filter((b: any) => b.event === 'presence')).toEqual(
+        [],
+      );
+      expect(emitSpy).toHaveBeenCalledWith(USER_A, 'presence', { userId: USER_A, online: true });
+      expect(emitSpy).toHaveBeenCalledWith(USER_B, 'presence', { userId: USER_A, online: true });
+      emitSpy.mockRestore();
+    });
+
+    it('fallo Redis en scard no fuerza offline ni broadcast (fail-closed)', async () => {
+      const ctx = buildScenario();
+      const emitSpy = jest.spyOn(ctx.replicaA.realtime, 'emitToUser');
+      const tokenA = await signAccessToken({ sub: USER_A, sv: 1 });
+      const res = await ctx.replicaA.connectClient({ id: 'sock-a-redis', authToken: tokenA });
+      expect(res.accepted).toBe(true);
+      emitSpy.mockClear();
+
+      ctx.redisCluster.setRedisDown(true);
+      res.socket.disconnect();
+      await new Promise((r) => setImmediate(r));
+      await ctx.replicaA.gateway.handleDisconnect(res.socket);
+
+      expect(ctx.replicaA.mockServer.serverBroadcasts.filter((b: any) => b.event === 'presence')).toEqual(
+        [],
+      );
+      expect(emitSpy).not.toHaveBeenCalledWith(
+        expect.anything(),
+        'presence',
+        expect.objectContaining({ online: false }),
+      );
+      emitSpy.mockRestore();
+    });
+  });
+
   describe('1. Handshake WebSocket antes de aceptar conexión', () => {
     it('acepta handshake válido por auth.token (contrato Android 2.0.6) y por header Bearer', async () => {
       const ctx = buildScenario();
@@ -465,10 +514,11 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
         payload: expect.objectContaining({ viewerId: USER_A }),
       });
       expect(ctx.dbUsers.get(USER_A)?.isOnline).toBe(true);
-      expect(ctx.replicaA.mockServer.serverBroadcasts).toContainEqual({
-        event: 'presence',
-        payload: { userId: USER_A, online: true },
-      });
+      // SEC-7A-10: sin broadcast global de presencia.
+      expect(ctx.replicaA.mockServer.serverBroadcasts).not.toContainEqual(
+        expect.objectContaining({ event: 'presence' }),
+      );
+      expect(ctx.replicaA.friendsService.listPresenceRecipientIds).toHaveBeenCalledWith(USER_A);
     });
 
     it('rechaza antes de aceptar conexión: sin token, firma inválida, refresh token, sin sv, expirado y revocado', async () => {
@@ -947,10 +997,10 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
       await new Promise((r) => setImmediate(r));
       await ctx.replicaA.gateway.handleDisconnect(tab2.socket);
       expect(ctx.dbUsers.get(USER_A)?.isOnline).toBe(false);
-      expect(ctx.replicaA.mockServer.serverBroadcasts).toContainEqual({
-        event: 'presence',
-        payload: { userId: USER_A, online: false },
-      });
+      expect(ctx.replicaA.mockServer.serverBroadcasts).not.toContainEqual(
+        expect.objectContaining({ event: 'presence' }),
+      );
+      expect(ctx.replicaA.friendsService.listPresenceRecipientIds).toHaveBeenCalledWith(USER_A);
     });
 
     it('WsGatewayExceptionFilter traduce ForbiddenException y WsException sin exponer stack traces', () => {

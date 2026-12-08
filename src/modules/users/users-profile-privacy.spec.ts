@@ -308,6 +308,22 @@ describe('FASE 6.3.7C.1 — SEC-7A-03 privacidad de perfiles y UserBlock', () =>
     expect(profile.email).toBeUndefined();
   });
 
+  it('SEC-7A-10: desconocido no ve presencia real (isOnline false) en perfil PUBLIC', async () => {
+    const { service } = makeHarness();
+    const profile: any = await service.getProfile(OTHER, SELF);
+    expect(profile.isOnline).toBe(false);
+  });
+
+  it('SEC-7A-10: amigo sí ve isOnline; search no revela presencia', async () => {
+    const { service } = makeHarness({
+      friendships: [[SELF, OTHER]],
+    });
+    const profile: any = await service.getProfile(OTHER, SELF);
+    expect(profile.isOnline).toBe(true);
+    const results = await service.search('Other', SELF);
+    expect(results.every((r) => r.isOnline === false)).toBe(true);
+  });
+
   it('bloqueo bilateral prevalece sobre amistad y perfil PUBLIC', async () => {
     const { service } = makeHarness({
       friendships: [[SELF, BLOCKED]],

@@ -20,6 +20,42 @@ export class FriendsService {
     return this.isBlocked(a, b);
   }
 
+  /**
+   * Destinatarios autorizados de eventos `presence` (SEC-7A-10):
+   * amigos activos, sin bloqueo bilateral, distintos del emisor.
+   * No incluye desconocidos ni audiencia global.
+   */
+  async listPresenceRecipientIds(userId: string): Promise<string[]> {
+    if (!userId) return [];
+    const rows = await this.prisma.friendship.findMany({
+      where: { OR: [{ userAId: userId }, { userBId: userId }] },
+      select: { userAId: true, userBId: true },
+    });
+    const peerIds = [
+      ...new Set(
+        rows
+          .map((r) => (r.userAId === userId ? r.userBId : r.userAId))
+          .filter((id) => !!id && id !== userId),
+      ),
+    ];
+    if (peerIds.length === 0) return [];
+
+    const blocks = await this.prisma.userBlock.findMany({
+      where: {
+        OR: [
+          { initiatorId: userId, targetId: { in: peerIds } },
+          { targetId: userId, initiatorId: { in: peerIds } },
+        ],
+      },
+      select: { initiatorId: true, targetId: true },
+    });
+    const blocked = new Set<string>();
+    for (const b of blocks) {
+      blocked.add(b.initiatorId === userId ? b.targetId : b.initiatorId);
+    }
+    return peerIds.filter((id) => !blocked.has(id));
+  }
+
   private async isBlocked(a: string, b: string) {
     if (!a || !b || a === b) return false;
     const block = await this.prisma.userBlock.findFirst({
@@ -239,8 +275,28 @@ export class FriendsService {
       .filter((p): p is NonNullable<typeof p> => !!p && p.id !== userId);
 
     // Deduplicar por si hay filas duplicadas históricas.
-    const uniquePeers = Array.from(new Map(peers.map((p) => [p.id, p])).values());
+    let uniquePeers = Array.from(new Map(peers.map((p) => [p.id, p])).values());
     if (uniquePeers.length === 0) return [];
+
+    // Bloqueo bilateral: no listar ni revelar presencia de pares bloqueados.
+    const peerIdsForBlock = uniquePeers.map((p) => p.id);
+    const blockRows = await this.prisma.userBlock.findMany({
+      where: {
+        OR: [
+          { initiatorId: userId, targetId: { in: peerIdsForBlock } },
+          { targetId: userId, initiatorId: { in: peerIdsForBlock } },
+        ],
+      },
+      select: { initiatorId: true, targetId: true },
+    });
+    if (blockRows.length > 0) {
+      const blocked = new Set<string>();
+      for (const b of blockRows) {
+        blocked.add(b.initiatorId === userId ? b.targetId : b.initiatorId);
+      }
+      uniquePeers = uniquePeers.filter((p) => !blocked.has(p.id));
+      if (uniquePeers.length === 0) return [];
+    }
 
     const ids = uniquePeers.map((p) => p.id);
     const weekAgo = new Date();

@@ -98,6 +98,86 @@ describe('FriendsService authorization', () => {
     );
   });
 
+  it('SEC-7A-10: listPresenceRecipientIds excluye bloqueados y conserva amigos', async () => {
+    const prisma = makePrisma({}) as any;
+    prisma.friendship.findMany = jest.fn(async () => [
+      { userAId: 'u1', userBId: 'friend-ok' },
+      { userAId: 'blocked-peer', userBId: 'u1' },
+    ]);
+    prisma.userBlock.findMany = jest.fn(async () => [
+      { initiatorId: 'u1', targetId: 'blocked-peer' },
+    ]);
+    const service = makeService(prisma);
+    await expect(service.listPresenceRecipientIds('u1')).resolves.toEqual(['friend-ok']);
+  });
+
+  it('SEC-7A-10: listFriends no revela presencia de pares con bloqueo bilateral', async () => {
+    const prisma = makePrisma({}) as any;
+    prisma.friendship.findMany = jest.fn(async () => [
+      {
+        id: 'f-ok',
+        userAId: 'u1',
+        userBId: 'friend-ok',
+        userA: {
+          id: 'u1',
+          displayName: 'U1',
+          avatarUrl: null,
+          isOnline: true,
+          lastSeenAt: null,
+          level: 1,
+          totalXp: 0,
+        },
+        userB: {
+          id: 'friend-ok',
+          displayName: 'Friend',
+          avatarUrl: null,
+          isOnline: true,
+          lastSeenAt: null,
+          level: 2,
+          totalXp: 10,
+        },
+      },
+      {
+        id: 'f-blocked',
+        userAId: 'u1',
+        userBId: 'blocked-peer',
+        userA: {
+          id: 'u1',
+          displayName: 'U1',
+          avatarUrl: null,
+          isOnline: true,
+          lastSeenAt: null,
+          level: 1,
+          totalXp: 0,
+        },
+        userB: {
+          id: 'blocked-peer',
+          displayName: 'Blocked',
+          avatarUrl: null,
+          isOnline: true,
+          lastSeenAt: null,
+          level: 3,
+          totalXp: 20,
+        },
+      },
+    ]);
+    prisma.userBlock.findMany = jest.fn(async () => [
+      { initiatorId: 'blocked-peer', targetId: 'u1' },
+    ]);
+    prisma.userDrinkUnlock = {
+      groupBy: jest.fn(async () => []),
+    };
+    presence.areOnline = jest.fn(async (ids: string[]) => {
+      const map = new Map<string, boolean>();
+      for (const id of ids) map.set(id, id === 'friend-ok');
+      return map;
+    });
+    const service = makeService(prisma);
+    const friends = await service.listFriends('u1');
+    expect(friends.map((f) => f.id)).toEqual(['friend-ok']);
+    expect(friends[0]?.isOnline).toBe(true);
+  });
+
   it('TEST 4: aceptar request ajena → FAIL', async () => {
     const service = makeService(
       makePrisma({

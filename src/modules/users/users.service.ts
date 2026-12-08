@@ -93,7 +93,10 @@ export class UsersService {
     }
 
     // Perfil ajeno (público o amigo): proyección explícita sin PII ni rachas/economía.
-    return this.toPublicProfileView(user, createdAt, questMap, achievementMap, social);
+    // Presencia solo para amigos (SEC-7A-10); desconocidos ven isOnline=false.
+    return this.toPublicProfileView(user, createdAt, questMap, achievementMap, social, {
+      includePresence: isFriend,
+    });
   }
 
   async getSocialProfile(targetId: string, viewerId: string) {
@@ -130,14 +133,18 @@ export class UsersService {
 
     if (isSelf) {
       return {
-        ...this.toPublicProfileView(user, createdAt, questMap, achievementMap, social),
+        ...this.toPublicProfileView(user, createdAt, questMap, achievementMap, social, {
+          includePresence: true,
+        }),
         isPrivate: false,
         // Propietario en ruta social: no se añaden email/coins aquí (contrato SocialUserProfileDto).
       };
     }
 
     return {
-      ...this.toPublicProfileView(user, createdAt, questMap, achievementMap, social),
+      ...this.toPublicProfileView(user, createdAt, questMap, achievementMap, social, {
+        includePresence: isFriend,
+      }),
       isPrivate: false,
     };
   }
@@ -157,6 +164,7 @@ export class UsersService {
     questMap: QuestMap,
     achievementMap: AchievementMap,
     social: Awaited<ReturnType<UsersService['buildSocialExtras']>>,
+    opts?: { includePresence?: boolean },
   ) {
     return {
       id: user.id,
@@ -164,7 +172,8 @@ export class UsersService {
       bio: user.bio,
       avatarUrl: user.avatarUrl,
       profileVisibility: user.profileVisibility,
-      isOnline: user.isOnline,
+      // Campo presente (contrato Android); valor real solo si el viewer está autorizado.
+      isOnline: opts?.includePresence === true ? user.isOnline : false,
       totalXp: user.totalXp,
       level: user.level,
       createdAt,
@@ -428,7 +437,7 @@ export class UsersService {
     }
     const excludeIds = [excludeUserId, ...blockedIds];
 
-    return this.prisma.user.findMany({
+    const rows = await this.prisma.user.findMany({
       where: {
         deletedAt: null,
         id: { notIn: excludeIds },
@@ -436,8 +445,10 @@ export class UsersService {
         displayName: { contains: q, mode: 'insensitive' },
       },
       take,
-      select: { id: true, displayName: true, avatarUrl: true, isOnline: true },
+      select: { id: true, displayName: true, avatarUrl: true },
     });
+    // SEC-7A-10: búsqueda no revela presencia (desconocidos).
+    return rows.map((r) => ({ ...r, isOnline: false }));
   }
 
   /** Snapshot mínimo para validación de sesión Socket.IO (rol activo + securityVersion). */

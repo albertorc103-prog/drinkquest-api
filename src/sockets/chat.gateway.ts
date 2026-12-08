@@ -35,6 +35,7 @@ import {
 } from '../common/realtime/realtime-hub.service';
 import { RedisService } from '../common/redis/redis.service';
 import { ChatService } from '../modules/chat/chat.service';
+import { FriendsService } from '../modules/friends/friends.service';
 import { UsersService } from '../modules/users/users.service';
 import { WsGatewayExceptionFilter } from './ws-gateway-exception.filter';
 
@@ -96,6 +97,7 @@ export class ChatGateway
     private readonly redis: RedisService,
     private readonly realtime: RealtimeHub,
     private readonly accessRevocation: AccessRevocationService,
+    private readonly friends: FriendsService,
   ) {}
 
   afterInit(server: Server | Namespace) {
@@ -250,7 +252,7 @@ export class ChatGateway
         client.join(`room:${roomId}`);
       }
 
-      this.server?.emit('presence', { userId: state.userId, online: true });
+      await this.emitAuthorizedPresence(state.userId, true);
 
       const summary = await this.chat.getSummary(state.userId);
       if (!this.isSocketAlive(client, state)) {
@@ -908,6 +910,7 @@ export class ChatGateway
         await this.markUserOfflineSafe(userId);
       }
     } catch (err) {
+      // Fail-closed: sin Redis no afirmamos offline (evita tumbar sesión nueva en otra réplica).
       this.logger.warn(
         JSON.stringify({
           event: 'ws_presence_redis_scard_failed',
@@ -915,17 +918,53 @@ export class ChatGateway
           error: err instanceof Error ? err.message : 'unknown',
         }),
       );
-      await this.markUserOfflineSafe(userId);
     }
   }
 
   private async markUserOfflineSafe(userId: string): Promise<void> {
+    // Revalidar: una sesión nueva puede haber ganado la carrera tras el scard.
+    if (this.realtime.countActiveSocketsForUser(userId) > 0) {
+      return;
+    }
+    try {
+      const stillInRedis = await this.redis.client.scard(`online:${userId}`);
+      if (Number(stillInRedis) > 0) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
     try {
       await this.users.setOnline(userId, false);
     } catch {
       // Si el usuario fue eliminado físicamente (hard-delete), setOnline puede lanzar P2025; se ignora de forma segura.
     }
-    this.server?.emit('presence', { userId, online: false });
+    await this.emitAuthorizedPresence(userId, false);
+  }
+
+  /**
+   * SEC-7A-10: presencia solo a amigos no bloqueados (+ multi-dispositivo del propio user).
+   * Sin broadcast global. `emitToUser` revalida destinatarios (sv / revocación).
+   */
+  private async emitAuthorizedPresence(userId: string, online: boolean): Promise<void> {
+    const payload = { userId, online };
+    // Otras pestañas/dispositivos del mismo usuario.
+    this.realtime.emitToUser(userId, 'presence', payload);
+    try {
+      const recipients = await this.friends.listPresenceRecipientIds(userId);
+      for (const recipientId of recipients) {
+        this.realtime.emitToUser(recipientId, 'presence', payload);
+      }
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_presence_recipients_failed',
+          userIdHash: sessionAuditFingerprint(userId),
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+    }
   }
 
   private requireNonEmptyString(value: unknown, field: string): string {

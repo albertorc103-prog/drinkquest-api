@@ -1,6 +1,6 @@
 import type { CorsOptions } from '@nestjs/common/interfaces/external/cors-options.interface';
 
-/** Orígenes típicos de desarrollo (localhost + emulador Android). */
+/** Orígenes típicos de desarrollo (localhost + emulador Android). Nunca en production. */
 export const DEFAULT_DEV_CORS_ORIGINS = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
@@ -43,11 +43,54 @@ export function parseCorsOrigins(raw: string): string[] {
 }
 
 /**
- * Combina CORS_ORIGINS con orígenes de dev, web oficial y la URL pública de la API (Swagger en /docs).
+ * True si el origen es de desarrollo / loopback / emulador.
+ * Se usa para excluirlos de production aunque figuren en CORS_ORIGINS por error.
  */
-export function mergeCorsOrigins(corsOriginsRaw: string, appPublicUrl?: string): string[] {
+export function isDevelopmentOrigin(origin: string): boolean {
+  const raw = stripTrailingSlash(origin.trim());
+  if (!raw || raw === '*') return true;
+  try {
+    const url = new URL(raw);
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '10.0.2.2'
+    ) {
+      return true;
+    }
+    if (host.endsWith('.localhost') || host.endsWith('.local')) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export type MergeCorsOriginsOptions = {
+  /** Si false, no incorpora localhost / 127.0.0.1 / 10.0.2.2 (production). */
+  includeDevOrigins?: boolean;
+  /**
+   * Si true (production), elimina orígenes de desarrollo incluso si vienen
+   * en CORS_ORIGINS / appPublicUrl de forma incorrecta.
+   */
+  stripDevelopmentOrigins?: boolean;
+};
+
+/**
+ * Combina CORS_ORIGINS con orígenes autorizados (web oficial, API pública).
+ * Orígenes de desarrollo solo si `includeDevOrigins` (nunca en production).
+ */
+export function mergeCorsOrigins(
+  corsOriginsRaw: string,
+  appPublicUrl?: string,
+  options?: MergeCorsOriginsOptions,
+): string[] {
+  const includeDevOrigins = options?.includeDevOrigins === true;
+  const stripDev = options?.stripDevelopmentOrigins === true;
   const merged = new Set<string>([
-    ...DEFAULT_DEV_CORS_ORIGINS,
+    ...(includeDevOrigins ? DEFAULT_DEV_CORS_ORIGINS : []),
     DEFAULT_RENDER_API_ORIGIN,
     DEFAULT_API_CUSTOM_ORIGIN,
     ...DEFAULT_WEB_PROD_ORIGINS,
@@ -57,16 +100,22 @@ export function mergeCorsOrigins(corsOriginsRaw: string, appPublicUrl?: string):
     merged.add(stripTrailingSlash(appPublicUrl.trim()));
   }
   merged.delete('*');
+
+  if (stripDev) {
+    for (const origin of [...merged]) {
+      if (isDevelopmentOrigin(origin)) merged.delete(origin);
+    }
+  }
+
   return [...merged];
 }
 
 /**
  * CORS para REST y Socket.IO.
  *
- * - Producción: lista explícita en CORS_ORIGINS (nunca `*` con credentials).
- *   Peticiones sin cabecera `Origin` (app Android/iOS, curl) se permiten.
- * - Desarrollo: `*` o vacío → cualquier origen (`origin: true`).
- *   DrinkQuest usa Bearer JWT; `credentials: true` queda para cookies futuras.
+ * - Producción: allowlist exacta; sin localhost/loopback aunque estén en CORS_ORIGINS;
+ *   sin comodín `*` con credentials. Sin Origin (Android) → permitido.
+ * - Desarrollo: `*` o vacío → `origin: true`; con lista → merge + localhost.
  */
 export function buildCorsOptions(
   nodeEnv: string,
@@ -77,9 +126,14 @@ export function buildCorsOptions(
   const isProduction = nodeEnv === 'production';
   const allowAll = envOrigins.length === 0 && !corsOriginsRaw.trim();
 
+  if (isProduction && envOrigins.includes('*')) {
+    throw new Error(
+      'CORS_ORIGINS wildcard * is not allowed in production when credentials are enabled.',
+    );
+  }
   if (isProduction && allowAll && !appPublicUrl?.trim()) {
     throw new Error(
-      'CORS_ORIGINS must list explicit origins in production (e.g. https://app.example.com). Wildcard * is not allowed.',
+      'CORS_ORIGINS must list explicit origins in production (e.g. https://drinkquest.app). Wildcard * is not allowed.',
     );
   }
 
@@ -91,7 +145,12 @@ export function buildCorsOptions(
     };
   }
 
-  const allowed = new Set(mergeCorsOrigins(corsOriginsRaw, appPublicUrl));
+  const allowed = new Set(
+    mergeCorsOrigins(corsOriginsRaw, appPublicUrl, {
+      includeDevOrigins: !isProduction,
+      stripDevelopmentOrigins: isProduction,
+    }),
+  );
 
   return {
     origin: (origin, callback) => {
@@ -100,11 +159,17 @@ export function buildCorsOptions(
         callback(null, true);
         return;
       }
+      // Coincidencia exacta; en production también barrera contra loopback colado.
+      if (isProduction && isDevelopmentOrigin(origin)) {
+        callback(null, false);
+        return;
+      }
       if (allowed.has(origin)) {
         callback(null, true);
         return;
       }
-      callback(new Error(`CORS: origin not allowed: ${origin}`));
+      // Rechazo sin Error → no otorga cabeceras CORS (mitiga SEC-7A-14 parcial).
+      callback(null, false);
     },
     credentials: true,
     methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
