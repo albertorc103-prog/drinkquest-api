@@ -13,6 +13,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { BarAccessService } from '../subscriptions/bar-access.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { filterDesignProposalsForClientView } from './bar-medal-design-proposal-client.util';
 import {
   BarFeature,
@@ -31,6 +32,7 @@ export class BarMedalDesignProposalBarService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly barAccess: BarAccessService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   async listSentProposals(ownerUserId: string, seasonId: string, versionId: string) {
@@ -115,6 +117,9 @@ export class BarMedalDesignProposalBarService {
         if (asset.publicUrl?.trim() !== proposal.imageUrl.trim()) {
           throw new BadRequestException('DESIGN_PROPOSAL_ASSET_INVALID');
         }
+
+        // Copia de URL ya persistida: re-gate bajo lock en la misma TX.
+        await this.storageLifecycle.lockAndAssert(tx, proposal.imageUrl);
 
         const confirmedAt = new Date();
         const updated = await tx.barMissionMedalVersion.updateMany({

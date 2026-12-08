@@ -29,6 +29,7 @@ import {
   validateDesignConfigInput,
 } from './bar-medal-design-config';
 import { mapMedalVisualFields } from './bar-medal-visual.util';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { BarMedalDesignProposalBarService } from './bar-medal-design-proposal-bar.service';
 import {
   UpdateBarMedalDto,
@@ -71,6 +72,7 @@ export class BarMissionMedalService {
     private readonly prisma: PrismaService,
     private readonly barAccess: BarAccessService,
     private readonly designProposalBar: BarMedalDesignProposalBarService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   listDesignProposalsForBar(
@@ -441,6 +443,8 @@ export class BarMissionMedalService {
             source.designConfig == null
               ? buildTemplateId(LEGACY_BAR_MEDAL_DESIGN)
               : (source.templateId ?? BAR_MEDAL_TEMPLATE_V1);
+          // Snapshot de artwork: re-gate bajo lock (no resucita DELETED).
+          await this.storageLifecycle.lockAndAssert(tx, source.artworkUrl);
           const version = await tx.barMissionMedalVersion.create({
             data: {
               seasonId: season.id,

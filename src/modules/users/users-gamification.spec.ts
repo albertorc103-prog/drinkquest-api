@@ -83,7 +83,7 @@ describe('UsersService syncGamification FASE 4.1', () => {
 
   it('TEST 1: xp arbitrario alto en questProgress → ignorado (sin sumar)', async () => {
     const prisma = makePrisma();
-    const service = new UsersService(prisma, accountDeletion);
+    const service = new UsersService(prisma, accountDeletion, {} as any);
     const before = prisma._user.totalXp;
     const res = await service.syncGamification('u1', {
       questProgress: {
@@ -96,7 +96,7 @@ describe('UsersService syncGamification FASE 4.1', () => {
 
   it('TEST 2: xp=1 repetido → no acumula', async () => {
     const prisma = makePrisma();
-    const service = new UsersService(prisma, accountDeletion);
+    const service = new UsersService(prisma, accountDeletion, {} as any);
     const before = prisma._user.totalXp;
     for (let i = 0; i < 20; i++) {
       await service.syncGamification('u1', {
@@ -110,14 +110,14 @@ describe('UsersService syncGamification FASE 4.1', () => {
 
   it('TEST 3: coins arbitrarios → ignorados', async () => {
     const prisma = makePrisma();
-    const service = new UsersService(prisma, accountDeletion);
+    const service = new UsersService(prisma, accountDeletion, {} as any);
     const res = await service.syncGamification('u1', { coins: 999999 });
     expect(res.coins).toBe(10);
   });
 
   it('TEST 4: level/xp cliente no altera totalXp', async () => {
     const prisma = makePrisma({ totalXp: 50, level: 1 });
-    const service = new UsersService(prisma, accountDeletion);
+    const service = new UsersService(prisma, accountDeletion, {} as any);
     const res = await service.syncGamification('u1', {
       questProgress: { x: { progress: 9, completedAt: Date.now(), xpReward: 500 } },
     });
@@ -133,7 +133,7 @@ describe('UsersService syncGamification FASE 4.1', () => {
         .filter((s) => s === 'first-qr')
         .map((slug) => ({ slug, xpReward: 50 }));
     });
-    const service = new UsersService(prisma, accountDeletion);
+    const service = new UsersService(prisma, accountDeletion, {} as any);
     const res = await service.syncGamification('u1', {
       questProgress: {
         'first-qr': { progress: 1, completedAt: Date.now(), periodEpochDay: 20001 },
@@ -151,7 +151,7 @@ describe('UsersService syncGamification FASE 4.1', () => {
 
   it('TEST daily chest: solo día actual + ledger anti-replay', async () => {
     const prisma = makePrisma();
-    const service = new UsersService(prisma, accountDeletion);
+    const service = new UsersService(prisma, accountDeletion, {} as any);
     const today = Math.floor(
       Date.UTC(
         new Date().getUTCFullYear(),
@@ -167,7 +167,7 @@ describe('UsersService syncGamification FASE 4.1', () => {
 
   it('grantRewardOnce con tx no anida $transaction (FASE 6)', async () => {
     const prisma = makePrisma();
-    const service = new UsersService(prisma, accountDeletion);
+    const service = new UsersService(prisma, accountDeletion, {} as any);
     const user = {
       id: 'u1',
       coins: 10,

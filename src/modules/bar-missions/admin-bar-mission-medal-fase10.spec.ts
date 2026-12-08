@@ -145,12 +145,17 @@ describe('AdminBarMissionMedalService FASE 10 enrichments', () => {
       },
     };
 
-    medals = new BarMissionMedalService(prisma as any, {} as any, {} as any);
+    medals = new BarMissionMedalService(prisma as any, {} as any, {} as any, { lockAndAssert: jest.fn(async () => null), runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w(prisma)) } as any);
     admin = new AdminBarMissionMedalService(
       prisma as any,
       medals,
       {} as any,
       { notifyBarOwner: jest.fn(async () => null) } as any,
+      {
+        assertAttachable: jest.fn(async () => undefined),
+        lockAndAssert: jest.fn(async () => null),
+        runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w(prisma)),
+      } as any,
     );
   });
 

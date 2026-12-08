@@ -68,10 +68,20 @@ enum ReportTargetType {
 enum StorageDeletionJobStatus {
   PENDING
   PROCESSING
+  /// Refs aún presentes: reintentar sin marcar COMPLETED (SEC-7A-09 lifecycle).
+  DEFERRED
   COMPLETED
   FAILED
   /// Agotó reintentos; requiere revisión operativa (no se reintenta automáticamente).
   ABANDONED
+}
+
+/// Ciclo de vida canónico por objectKey R2/MinIO (tombstone sin PII). SEC-7A-09.
+enum StorageObjectLifecycleStatus {
+  ACTIVE
+  PENDING_DELETE
+  DELETING
+  DELETED
 }
 
 /// Estado técnico no-PII de una eliminación voluntaria de cuenta (USER o BAR).
@@ -477,6 +487,26 @@ model UploadAsset {
 
   @@index([ownerUserId, createdAt])
   @@map("upload_assets")
+}
+
+/// Autoridad de attach/delete por objectKey. No reutilizable tras DELETED. Sin PII.
+model StorageObjectLifecycle {
+  id              String                       @id @default(uuid()) @db.Uuid
+  objectKey       String                       @unique @map("object_key")
+  status          StorageObjectLifecycleStatus @default(ACTIVE)
+  /// Titular técnico del upload (UUID). Null solo legacy backfill ambiguo.
+  ownerUserId     String?                      @map("owner_user_id") @db.Uuid
+  folder          String
+  pendingDeleteAt DateTime?                    @map("pending_delete_at")
+  deletingAt      DateTime?                    @map("deleting_at")
+  deletedAt       DateTime?                    @map("deleted_at")
+  lastJobId       String?                      @map("last_job_id") @db.Uuid
+  createdAt       DateTime                     @default(now()) @map("created_at")
+  updatedAt       DateTime                     @updatedAt @map("updated_at")
+
+  @@index([status, updatedAt])
+  @@index([ownerUserId, status])
+  @@map("storage_object_lifecycles")
 }
 
 model RefreshToken {

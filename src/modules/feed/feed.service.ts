@@ -13,6 +13,7 @@ import {
   featuredMapBoostForPlan,
   normalizeSubscriptionPlan,
 } from '../subscriptions/subscription-plan.util';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 
 @Injectable()
 export class FeedService {
@@ -20,6 +21,7 @@ export class FeedService {
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
     private readonly friends: FriendsService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   private postInclude(viewerId?: string) {
@@ -174,16 +176,20 @@ export class FeedService {
             ...Object.assign({}, ...tagMetaParts),
           } satisfies Prisma.InputJsonObject)
         : meta;
-    const post = await this.prisma.feedPost.create({
-      data: {
-        authorId,
-        body: body?.trim() || null,
-        imageUrl,
-        type,
-        meta: mergedMeta ?? undefined,
-      },
-      include: this.postInclude(authorId),
-    });
+    const post = await this.storageLifecycle.runWithAttachGate(
+      [imageUrl],
+      async (tx) =>
+        tx.feedPost.create({
+          data: {
+            authorId,
+            body: body?.trim() || null,
+            imageUrl,
+            type,
+            meta: mergedMeta ?? undefined,
+          },
+          include: this.postInclude(authorId),
+        }),
+    );
     if (type === FeedPostType.USER) {
       await this.notifyFeedPostAudience(authorId, post.id, taggedUserIds);
     }

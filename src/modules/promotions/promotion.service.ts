@@ -14,6 +14,7 @@ import {
   PromotionStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { BarAccessService } from '../subscriptions/bar-access.service';
 import {
   activePromotionLimitForPlan,
@@ -41,6 +42,7 @@ export class PromotionService {
     private readonly prisma: PrismaService,
     private readonly barAccess: BarAccessService,
     private readonly analytics: PromotionAnalyticsService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   async listForOwner(ownerUserId: string): Promise<PromotionResponseDto[]> {
@@ -99,7 +101,10 @@ export class PromotionService {
       }),
     );
 
-    const created = await this.prisma.barPromotion.create({ data: insertData });
+    const created = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) => tx.barPromotion.create({ data: insertData }),
+    );
 
     await this.createEvent(created.id, created.barId, PromotionEventType.RESUBMISSION, ownerUserId, {
       source: 'create',
@@ -151,28 +156,32 @@ export class PromotionService {
       /* isCreate */ false,
     );
 
-    const updated = await this.prisma.barPromotion.update({
-      where: { id: promotionId },
-      data: {
-        title: dto.title?.trim(),
-        description: dto.description?.trim(),
-        imageUrl: dto.imageUrl,
-        startsAt: dto.startsAt ? startsAt : undefined,
-        endsAt: dto.endsAt ? endsAt : undefined,
-        placementType,
-        eventTheme: dto.eventTheme,
-        priority,
-        rejectionReason: null,
-        moderatedByAdminId: null,
-        moderatedAt: null,
-        approvalStatus:
-          promo.approvalStatus === PromotionApprovalStatus.REJECTED ||
-          promo.approvalStatus === PromotionApprovalStatus.FLAGGED
-            ? PromotionApprovalStatus.PENDING_REVIEW
-            : undefined,
-        rankingScore: computePromotionRankingScore(priority, placementType, eventTheme),
-      },
-    });
+    const updated = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) =>
+        tx.barPromotion.update({
+          where: { id: promotionId },
+          data: {
+            title: dto.title?.trim(),
+            description: dto.description?.trim(),
+            imageUrl: dto.imageUrl,
+            startsAt: dto.startsAt ? startsAt : undefined,
+            endsAt: dto.endsAt ? endsAt : undefined,
+            placementType,
+            eventTheme: dto.eventTheme,
+            priority,
+            rejectionReason: null,
+            moderatedByAdminId: null,
+            moderatedAt: null,
+            approvalStatus:
+              promo.approvalStatus === PromotionApprovalStatus.REJECTED ||
+              promo.approvalStatus === PromotionApprovalStatus.FLAGGED
+                ? PromotionApprovalStatus.PENDING_REVIEW
+                : undefined,
+            rankingScore: computePromotionRankingScore(priority, placementType, eventTheme),
+          },
+        }),
+    );
     if (
       promo.approvalStatus === PromotionApprovalStatus.REJECTED ||
       promo.approvalStatus === PromotionApprovalStatus.FLAGGED

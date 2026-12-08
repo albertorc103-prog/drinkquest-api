@@ -1,5 +1,9 @@
 import { DrinkRarity, Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import {
+  assertStorageObjectAttachable,
+  lockAndAssertAttachable,
+} from '../uploads/storage-object-lifecycle.service';
 import { specialDrinkXpForRarity } from '../subscriptions/subscription-plan.util';
 
 type SpecialDrinkSource = {
@@ -32,6 +36,12 @@ export async function ensureCocktailsCategoryId(db: Tx): Promise<string> {
  * El Drink queda fuera del catálogo canónico (legacyId null + sourceSpecialDrinkId).
  */
 export async function materializeSpecialDrink(db: Tx, special: SpecialDrinkSource) {
+  // TransactionClient no expone $transaction → lock+assert en la TX abierta.
+  if ('$transaction' in db) {
+    await assertStorageObjectAttachable(db, special.imageUrl);
+  } else {
+    await lockAndAssertAttachable(db as Prisma.TransactionClient, special.imageUrl);
+  }
   const categoryId = await ensureCocktailsCategoryId(db);
   const slug = `special-${special.id}`;
   const rarity = special.rarity ?? DrinkRarity.COMMON;

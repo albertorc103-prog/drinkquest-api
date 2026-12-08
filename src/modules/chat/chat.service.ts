@@ -10,6 +10,7 @@ import { RealtimeHub } from '../../common/realtime/realtime-hub.service';
 import { levelFromTotalXp } from '../../common/utils/level-from-xp.util';
 import { NotificationsService } from '../notifications/notifications.service';
 import { FriendsService } from '../friends/friends.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { ALLOWED_REACTION_EMOJIS } from './chat-reaction-emojis.constant';
 
 /** Duración máxima de notas de voz (ms). */
@@ -48,6 +49,7 @@ export class ChatService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly friends: FriendsService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
     private readonly notifications: NotificationsService,
     private readonly realtime: RealtimeHub,
     private readonly presence: PresenceService,
@@ -142,36 +144,43 @@ export class ChatService {
     }
     const avatarUrl = input.avatarUrl?.trim() || null;
     const coverUrl = input.coverUrl?.trim() || null;
-    const room = await this.prisma.chatRoom.create({
-      data: {
-        type: ChatRoomType.GROUP,
-        name,
-        description,
-        avatarUrl,
-        coverUrl,
-        createdById: creatorId,
-        participants: {
-          create: [{ userId: creatorId }, ...withoutSelf.map((userId) => ({ userId }))],
-        },
-      },
-      include: {
-        participants: {
+    const room = await this.storageLifecycle.runWithAttachGate(
+      [avatarUrl, coverUrl],
+      async (tx) =>
+        tx.chatRoom.create({
+          data: {
+            type: ChatRoomType.GROUP,
+            name,
+            description,
+            avatarUrl,
+            coverUrl,
+            createdById: creatorId,
+            participants: {
+              create: [
+                { userId: creatorId },
+                ...withoutSelf.map((userId) => ({ userId })),
+              ],
+            },
+          },
           include: {
-            user: {
-              select: {
-                id: true,
-                displayName: true,
-                avatarUrl: true,
-                isOnline: true,
-                lastSeenAt: true,
-                level: true,
-                totalXp: true,
+            participants: {
+              include: {
+                user: {
+                  select: {
+                    id: true,
+                    displayName: true,
+                    avatarUrl: true,
+                    isOnline: true,
+                    lastSeenAt: true,
+                    level: true,
+                    totalXp: true,
+                  },
+                },
               },
             },
           },
-        },
-      },
-    });
+        }),
+    );
     return this.mapRoomSummary(room, creatorId, null, 0, false);
   }
 
@@ -232,18 +241,22 @@ export class ChatService {
       }
       resolvedReplyToId = parent.id;
     }
-    const message = await this.prisma.chatMessage.create({
-      data: {
-        roomId,
-        senderId,
-        body: trimmedBody,
-        imageUrl: trimmedImage,
-        audioUrl: trimmedAudio,
-        audioDurationMs: duration,
-        replyToId: resolvedReplyToId,
-      },
-      include: messageDetailInclude,
-    });
+    const message = await this.storageLifecycle.runWithAttachGate(
+      [trimmedImage, trimmedAudio],
+      async (tx) =>
+        tx.chatMessage.create({
+          data: {
+            roomId,
+            senderId,
+            body: trimmedBody,
+            imageUrl: trimmedImage,
+            audioUrl: trimmedAudio,
+            audioDurationMs: duration,
+            replyToId: resolvedReplyToId,
+          },
+          include: messageDetailInclude,
+        }),
+    );
     // Si el peer había ocultado el chat, vuelve a mostrárselo al recibir mensaje.
     await this.prisma.chatParticipant.updateMany({
       where: { roomId, userId: { not: senderId }, hiddenAt: { not: null } },

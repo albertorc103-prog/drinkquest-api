@@ -9,6 +9,7 @@ import {
 import { AccountDeletionStatus, Prisma, StorageDeletionJobStatus } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { StorageService } from './storage.service';
+import { StorageObjectLifecycleService } from './storage-object-lifecycle.service';
 import {
   isAccountDeletionObjectKey,
   isObjectKeyScopedToFormerUser,
@@ -29,6 +30,7 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
+    private readonly lifecycle: StorageObjectLifecycleService,
   ) {}
 
   onModuleInit() {
@@ -62,8 +64,9 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
     ];
     let created = 0;
     for (const objectKey of unique) {
+      let jobId: string | null = null;
       try {
-        await tx.storageDeletionJob.create({
+        const job = await tx.storageDeletionJob.create({
           data: {
             objectKey,
             reason,
@@ -72,13 +75,21 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
             nextAttemptAt: new Date(),
           },
         });
+        jobId = job.id;
         created += 1;
       } catch (err) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          continue;
+          const existing = await tx.storageDeletionJob.findUnique({
+            where: { objectKey_reason: { objectKey, reason } },
+            select: { id: true },
+          });
+          jobId = existing?.id ?? null;
+        } else {
+          throw err;
         }
-        throw err;
       }
+      // Tombstone PENDING_DELETE en la misma TX (fail-closed para writers).
+      await this.lifecycle.markPendingDelete(tx, objectKey, jobId);
     }
     return created;
   }
@@ -118,7 +129,13 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
     const now = new Date();
     const candidates = await this.prisma.storageDeletionJob.findMany({
       where: {
-        status: { in: [StorageDeletionJobStatus.PENDING, StorageDeletionJobStatus.FAILED] },
+        status: {
+          in: [
+            StorageDeletionJobStatus.PENDING,
+            StorageDeletionJobStatus.FAILED,
+            StorageDeletionJobStatus.DEFERRED,
+          ],
+        },
         attempts: { lt: MAX_ATTEMPTS },
         nextAttemptAt: { lte: now },
       },
@@ -139,7 +156,13 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
       const updated = await this.prisma.storageDeletionJob.updateMany({
         where: {
           id: row.id,
-          status: { in: [StorageDeletionJobStatus.PENDING, StorageDeletionJobStatus.FAILED] },
+          status: {
+            in: [
+              StorageDeletionJobStatus.PENDING,
+              StorageDeletionJobStatus.FAILED,
+              StorageDeletionJobStatus.DEFERRED,
+            ],
+          },
           nextAttemptAt: { lte: now },
         },
         data: { status: StorageDeletionJobStatus.PROCESSING },
@@ -262,6 +285,43 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
     });
     if (chat) return 'chat_message';
 
+    const chatRoom = await this.prisma.chatRoom.findFirst({
+      where: {
+        OR: [{ avatarUrl: { contains: key } }, { coverUrl: { contains: key } }],
+      },
+      select: { id: true },
+    });
+    if (chatRoom) return 'chat_room';
+
+    const magazine = await this.prisma.magazineEditorial.findFirst({
+      where: { imageUrl: { contains: key } },
+      select: { id: true },
+    });
+    if (magazine) return 'magazine_editorial';
+
+    const medalVersion = await this.prisma.barMissionMedalVersion.findFirst({
+      where: {
+        OR: [{ artworkUrl: { contains: key } }, { artworkUrl: key }],
+      },
+      select: { id: true },
+    });
+    if (medalVersion) return 'medal_version_artwork';
+
+    const medalProposal = await this.prisma.barMedalDesignProposal.findFirst({
+      where: {
+        OR: [{ imageUrl: { contains: key } }, { imageUrl: key }],
+      },
+      select: { id: true },
+    });
+    if (medalProposal) return 'medal_design_proposal';
+
+    // artworkAssetId → UploadAsset.objectKey (si la fila asset sigue viva ya cubierto arriba)
+    const proposalByAsset = await this.prisma.barMedalDesignProposal.findFirst({
+      where: { artworkAsset: { objectKey: key } },
+      select: { id: true },
+    });
+    if (proposalByAsset) return 'medal_design_proposal_asset';
+
     return null;
   }
 
@@ -299,31 +359,74 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
         return 'abandoned';
       }
 
-      // Rechequeo inmediato pre-DeleteObject (no atómico con R2; ver acta C.4.1).
-      const liveReason = await this.findLiveObjectKeyReference(objectKey);
-      if (liveReason) {
+      // TX corta: advisory lock + re-scan refs + PENDING_DELETE → DELETING.
+      // Nunca R2 dentro de TX. STORAGE_LIFECYCLE_ENFORCE no salta este protocolo.
+      const transition = await this.prisma.$transaction(async (tx) =>
+        this.lifecycle.transitionToDeletingIfUnreferenced(
+          tx,
+          objectKey,
+          jobId,
+          (key) => this.findLiveObjectKeyReference(key),
+        ),
+      );
+
+      if (transition.outcome === 'still_referenced') {
+        await this.lifecycle.markPendingDelete(this.prisma, objectKey, jobId);
+        await this.prisma.storageDeletionJob.update({
+          where: { id: jobId },
+          data: {
+            status: StorageDeletionJobStatus.DEFERRED,
+            lastError: `still_referenced:${transition.reason}`,
+            attempts: nextAttempts,
+            nextAttemptAt: new Date(Date.now() + this.backoffMs(nextAttempts)),
+            completedAt: null,
+          },
+        });
+        if (formerUserId) await this.maybeCompleteAudit(formerUserId);
+        return 'failed';
+      }
+      if (transition.outcome === 'already_deleted') {
         await this.prisma.storageDeletionJob.update({
           where: { id: jobId },
           data: {
             status: StorageDeletionJobStatus.COMPLETED,
             completedAt: new Date(),
-            lastError: `skipped_still_referenced:${liveReason}`,
+            lastError: null,
             attempts: nextAttempts,
           },
         });
         if (formerUserId) await this.maybeCompleteAudit(formerUserId);
         return 'completed';
       }
+      if (transition.outcome === 'not_pending') {
+        // Carrera: re-marcar pending y diferir
+        await this.lifecycle.markPendingDelete(this.prisma, objectKey, jobId);
+        await this.prisma.storageDeletionJob.update({
+          where: { id: jobId },
+          data: {
+            status: StorageDeletionJobStatus.DEFERRED,
+            lastError: 'lifecycle_not_pending_delete',
+            attempts: nextAttempts,
+            nextAttemptAt: new Date(Date.now() + this.backoffMs(nextAttempts)),
+          },
+        });
+        return 'failed';
+      }
 
+      // Fuera de TX — timeout ambiguo deja lifecycle en DELETING (no ACTIVE).
       await this.storage.deleteObject(objectKey);
-      await this.prisma.storageDeletionJob.update({
-        where: { id: jobId },
-        data: {
-          status: StorageDeletionJobStatus.COMPLETED,
-          completedAt: new Date(),
-          lastError: null,
-          attempts: nextAttempts,
-        },
+
+      await this.prisma.$transaction(async (tx) => {
+        await this.lifecycle.markDeleted(tx, objectKey, jobId);
+        await tx.storageDeletionJob.update({
+          where: { id: jobId },
+          data: {
+            status: StorageDeletionJobStatus.COMPLETED,
+            completedAt: new Date(),
+            lastError: null,
+            attempts: nextAttempts,
+          },
+        });
       });
       if (formerUserId) {
         await this.maybeCompleteAudit(formerUserId);
@@ -376,6 +479,7 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
             StorageDeletionJobStatus.PENDING,
             StorageDeletionJobStatus.PROCESSING,
             StorageDeletionJobStatus.FAILED,
+            StorageDeletionJobStatus.DEFERRED,
           ],
         },
       },
@@ -429,7 +533,7 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  /** Reintento admin controlado: ABANDONED/FAILED → PENDING. */
+  /** Reintento admin controlado: ABANDONED/FAILED/DEFERRED → PENDING. */
   async requeueJob(jobId: string): Promise<{ id: string; status: StorageDeletionJobStatus }> {
     const job = await this.prisma.storageDeletionJob.findUnique({ where: { id: jobId } });
     if (!job) {
@@ -437,9 +541,12 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
     }
     if (
       job.status !== StorageDeletionJobStatus.ABANDONED &&
-      job.status !== StorageDeletionJobStatus.FAILED
+      job.status !== StorageDeletionJobStatus.FAILED &&
+      job.status !== StorageDeletionJobStatus.DEFERRED
     ) {
-      throw new BadRequestException('Solo se pueden reintentar trabajos FAILED o ABANDONED');
+      throw new BadRequestException(
+        'Solo se pueden reintentar trabajos FAILED, DEFERRED o ABANDONED',
+      );
     }
     const updated = await this.prisma.storageDeletionJob.update({
       where: { id: jobId },

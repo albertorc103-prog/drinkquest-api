@@ -358,12 +358,18 @@ describe('BarMissionMedalService FASE 3', () => {
       isSubscriptionActive: () => true,
     };
 
-    service = new BarMissionMedalService(prisma, barAccess, {} as any);
+    const lifecycle = {
+      assertAttachable: jest.fn(async () => undefined),
+      lockAndAssert: jest.fn(async () => null),
+      runWithAttachGate: jest.fn(async (_urls: unknown, write: any) => write(prisma)),
+    };
+    service = new BarMissionMedalService(prisma, barAccess, {} as any, lifecycle as any);
     admin = new AdminBarMissionMedalService(
       prisma,
       service,
       {} as any,
       { notifyBarOwner: jest.fn(async () => null) } as any,
+      lifecycle as any,
     );
   });
 

@@ -41,7 +41,7 @@ describe('VenueEventsService expiry', () => {
       isSubscriptionActive: () => true,
     };
 
-    const service = new VenueEventsService(prisma, barAccess);
+    const service = new VenueEventsService(prisma, barAccess, {} as any);
     const result = await service.listForOwner('owner-1');
 
     expect(updateMany).toHaveBeenCalledWith({

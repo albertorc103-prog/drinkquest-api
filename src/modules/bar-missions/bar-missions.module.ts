@@ -2,6 +2,7 @@ import { Module, forwardRef } from '@nestjs/common';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { ReservationsModule } from '../reservations/reservations.module';
 import { SubscriptionsModule } from '../subscriptions/subscriptions.module';
+import { UploadsModule } from '../uploads/uploads.module';
 import { UsersModule } from '../users/users.module';
 import { AdminBarMedalDesignProposalService } from './admin-bar-medal-design-proposal.service';
 import { BarMedalDesignProposalBarService } from './bar-medal-design-proposal-bar.service';
@@ -28,6 +29,7 @@ import { UserBarMissionsController } from './user-bar-missions.controller';
   imports: [
     SubscriptionsModule,
     NotificationsModule,
+    UploadsModule,
     UsersModule,
     forwardRef(() => ReservationsModule),
   ],

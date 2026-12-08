@@ -84,8 +84,27 @@ describe('Upload folder authorization matrix (SEC-7A-11)', () => {
 });
 
 describe('UploadsController ownership + auth-before-storage', () => {
+  function lifecycleMock() {
+    return {
+      ensureActiveOnUpload: jest.fn().mockResolvedValue(undefined),
+      assertAttachable: jest.fn().mockResolvedValue(undefined),
+    };
+  }
+
+  function deletionMock() {
+    return {
+      enqueueKeys: jest.fn().mockResolvedValue(1),
+    };
+  }
+
+  function prismaWithTx(uploadAsset: Record<string, unknown>) {
+    const prisma: any = { uploadAsset };
+    prisma.$transaction = jest.fn(async (fn: any) => fn(prisma));
+    return prisma;
+  }
+
   it('TEST 19: objectKey cliente → rechazado', async () => {
-    const ctrl = new UploadsController({} as any, {} as any);
+    const ctrl = new UploadsController({} as any, {} as any, lifecycleMock() as any, deletionMock() as any);
     await expect(
       ctrl.direct(
         { sub: 'u1', role: Role.USER } as any,
@@ -99,7 +118,7 @@ describe('UploadsController ownership + auth-before-storage', () => {
   it('carpeta desconocida → 400 sin tocar storage', async () => {
     const storage = { uploadObject: jest.fn(), deleteObjectsBestEffort: jest.fn() };
     const prisma = { uploadAsset: { create: jest.fn() } };
-    const ctrl = new UploadsController(storage as any, prisma as any);
+    const ctrl = new UploadsController(storage as any, prisma as any, {} as any, {} as any);
     await expect(
       ctrl.direct(
         { sub: 'u1', role: Role.USER } as any,
@@ -114,7 +133,7 @@ describe('UploadsController ownership + auth-before-storage', () => {
   it('USER a promotions/medals → 403 y cero escrituras storage/uploadAsset', async () => {
     const storage = { uploadObject: jest.fn(), deleteObjectsBestEffort: jest.fn() };
     const prisma = { uploadAsset: { create: jest.fn() } };
-    const ctrl = new UploadsController(storage as any, prisma as any);
+    const ctrl = new UploadsController(storage as any, prisma as any, {} as any, {} as any);
     for (const folder of ['promotions', 'medals'] as const) {
       await expect(
         ctrl.direct(
@@ -136,12 +155,15 @@ describe('UploadsController ownership + auth-before-storage', () => {
       })),
       deleteObjectsBestEffort: jest.fn(),
     };
-    const prisma = {
-      uploadAsset: {
-        create: jest.fn(async (args: any) => ({ id: 'up-1', ...args.data })),
-      },
-    };
-    const ctrl = new UploadsController(storage as any, prisma as any);
+    const prisma = prismaWithTx({
+      create: jest.fn(async (args: any) => ({ id: 'up-1', ...args.data })),
+    });
+    const ctrl = new UploadsController(
+      storage as any,
+      prisma as any,
+      lifecycleMock() as any,
+      deletionMock() as any,
+    );
     const barUser = {
       sub: 'b1',
       role: Role.BAR,
@@ -167,12 +189,15 @@ describe('UploadsController ownership + auth-before-storage', () => {
       })),
       deleteObjectsBestEffort: jest.fn(),
     };
-    const prisma = {
-      uploadAsset: {
-        create: jest.fn(async (args: any) => ({ id: 'up-legit', ...args.data })),
-      },
-    };
-    const ctrl = new UploadsController(storage as any, prisma as any);
+    const prisma = prismaWithTx({
+      create: jest.fn(async (args: any) => ({ id: 'up-legit', ...args.data })),
+    });
+    const ctrl = new UploadsController(
+      storage as any,
+      prisma as any,
+      lifecycleMock() as any,
+      deletionMock() as any,
+    );
     for (const folder of ['avatars', 'feed', 'chat', 'drinks'] as const) {
       storage.uploadObject.mockClear();
       prisma.uploadAsset.create.mockClear();
@@ -191,7 +216,7 @@ describe('UploadsController ownership + auth-before-storage', () => {
   it('vía alternativa objectKey/key manipulada no escribe en storage', async () => {
     const storage = { uploadObject: jest.fn(), deleteObjectsBestEffort: jest.fn() };
     const prisma = { uploadAsset: { create: jest.fn() } };
-    const ctrl = new UploadsController(storage as any, prisma as any);
+    const ctrl = new UploadsController(storage as any, prisma as any, {} as any, {} as any);
     await expect(
       ctrl.direct(
         { sub: 'u1', role: Role.USER } as any,
@@ -204,7 +229,7 @@ describe('UploadsController ownership + auth-before-storage', () => {
     expect(storage.uploadObject).not.toHaveBeenCalled();
   });
 
-  it('si falla uploadAsset.create limpia el objeto con best-effort y no deja asset', async () => {
+  it('si falla uploadAsset.create encola lifecycle/outbox (sin DeleteObject directo)', async () => {
     const storage = {
       uploadObject: jest.fn(async () => ({
         key: 'avatars/u1/orphan.jpg',
@@ -212,14 +237,18 @@ describe('UploadsController ownership + auth-before-storage', () => {
       })),
       deleteObjectsBestEffort: jest.fn(async () => ({ deleted: 1, failed: 0 })),
     };
-    const prisma = {
-      uploadAsset: {
-        create: jest.fn(async () => {
-          throw new Error('db unavailable');
-        }),
-      },
-    };
-    const ctrl = new UploadsController(storage as any, prisma as any);
+    const prisma = prismaWithTx({
+      create: jest.fn(async () => {
+        throw new Error('db unavailable');
+      }),
+    });
+    const deletion = deletionMock();
+    const ctrl = new UploadsController(
+      storage as any,
+      prisma as any,
+      lifecycleMock() as any,
+      deletion as any,
+    );
     await expect(
       ctrl.direct(
         { sub: 'u1', role: Role.USER, permissions: [] } as any,
@@ -228,7 +257,13 @@ describe('UploadsController ownership + auth-before-storage', () => {
       ),
     ).rejects.toThrow(/db unavailable/);
     expect(storage.uploadObject).toHaveBeenCalledTimes(1);
-    expect(storage.deleteObjectsBestEffort).toHaveBeenCalledWith(['avatars/u1/orphan.jpg']);
+    expect(storage.deleteObjectsBestEffort).not.toHaveBeenCalled();
+    expect(deletion.enqueueKeys).toHaveBeenCalledWith(
+      expect.anything(),
+      ['avatars/u1/orphan.jpg'],
+      'u1',
+      'upload_register_failed',
+    );
   });
 
   it('ADMIN/SUPER_ADMIN con permisos efectivos: medals/promotions OK; ADMIN limitado rechazado', async () => {
@@ -239,12 +274,15 @@ describe('UploadsController ownership + auth-before-storage', () => {
       })),
       deleteObjectsBestEffort: jest.fn(),
     };
-    const prisma = {
-      uploadAsset: {
-        create: jest.fn(async (args: any) => ({ id: 'up-admin', ...args.data })),
-      },
-    };
-    const ctrl = new UploadsController(storage as any, prisma as any);
+    const prisma = prismaWithTx({
+      create: jest.fn(async (args: any) => ({ id: 'up-admin', ...args.data })),
+    });
+    const ctrl = new UploadsController(
+      storage as any,
+      prisma as any,
+      lifecycleMock() as any,
+      deletionMock() as any,
+    );
 
     await expect(
       ctrl.direct(
@@ -282,45 +320,71 @@ describe('UploadsController ownership + auth-before-storage', () => {
   });
 
   it('TEST 21: USER A delete upload USER B → FAIL', async () => {
-    const prisma = {
-      uploadAsset: {
-        findUnique: jest.fn(async () => ({
-          id: 'up1',
-          ownerUserId: 'b',
-          objectKey: 'avatars/b/x.jpg',
-        })),
-        delete: jest.fn(),
-      },
-    };
+    const prisma = prismaWithTx({
+      findUnique: jest.fn(async () => ({
+        id: 'up1',
+        ownerUserId: 'b',
+        objectKey: 'avatars/b/x.jpg',
+      })),
+      delete: jest.fn(),
+    });
     const storage = { deleteObjectsBestEffort: jest.fn() };
-    const ctrl = new UploadsController(storage as any, prisma as any);
+    const deletion = deletionMock();
+    const ctrl = new UploadsController(
+      storage as any,
+      prisma as any,
+      lifecycleMock() as any,
+      deletion as any,
+    );
     await expect(ctrl.deleteOwned({ sub: 'a' } as any, 'up1')).rejects.toBeInstanceOf(
       ForbiddenException,
     );
     expect(prisma.uploadAsset.delete).not.toHaveBeenCalled();
+    expect(deletion.enqueueKeys).not.toHaveBeenCalled();
   });
 
-  it('delete propio → PASS', async () => {
-    const prisma = {
-      uploadAsset: {
-        findUnique: jest.fn(async () => ({
-          id: 'up1',
-          ownerUserId: 'a',
-          objectKey: 'avatars/a/x.jpg',
-        })),
-        delete: jest.fn(async () => ({})),
-      },
-    };
-    const storage = { deleteObjectsBestEffort: jest.fn(async () => ({ deleted: 1, failed: 0 })) };
-    const ctrl = new UploadsController(storage as any, prisma as any);
-    await expect(ctrl.deleteOwned({ sub: 'a' } as any, 'up1')).resolves.toEqual({ ok: true });
+  it('delete propio → encola outbox (sin DeleteObject directo)', async () => {
+    const prisma = prismaWithTx({
+      findUnique: jest.fn(async () => ({
+        id: 'up1',
+        ownerUserId: 'a',
+        objectKey: 'avatars/a/x.jpg',
+      })),
+      delete: jest.fn(async () => ({})),
+    });
+    const storage = { deleteObjectsBestEffort: jest.fn() };
+    const deletion = deletionMock();
+    const ctrl = new UploadsController(
+      storage as any,
+      prisma as any,
+      lifecycleMock() as any,
+      deletion as any,
+    );
+    await expect(ctrl.deleteOwned({ sub: 'a' } as any, 'up1')).resolves.toEqual({
+      ok: true,
+      deletion: 'enqueued',
+    });
+    expect(prisma.uploadAsset.delete).toHaveBeenCalled();
+    expect(deletion.enqueueKeys).toHaveBeenCalledWith(
+      prisma,
+      ['avatars/a/x.jpg'],
+      'a',
+      'user_upload_delete',
+    );
+    expect(storage.deleteObjectsBestEffort).not.toHaveBeenCalled();
   });
 
   it('upload inexistente → 404', async () => {
-    const prisma = {
-      uploadAsset: { findUnique: jest.fn(async () => null), delete: jest.fn() },
-    };
-    const ctrl = new UploadsController({} as any, prisma as any);
+    const prisma = prismaWithTx({
+      findUnique: jest.fn(async () => null),
+      delete: jest.fn(),
+    });
+    const ctrl = new UploadsController(
+      {} as any,
+      prisma as any,
+      lifecycleMock() as any,
+      deletionMock() as any,
+    );
     await expect(ctrl.deleteOwned({ sub: 'a' } as any, 'missing')).rejects.toBeInstanceOf(
       NotFoundException,
     );

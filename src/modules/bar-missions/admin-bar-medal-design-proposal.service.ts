@@ -11,6 +11,7 @@ import {
   SubscriptionPlan,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { UPLOAD_SIZE_LIMITS } from '../uploads/upload-mime.util';
 import {
   barCustomMedalEnabledForPlan,
@@ -39,7 +40,10 @@ const OPEN_BATCH_STATUSES: BarMedalDesignProposalBatchStatus[] = [
 
 @Injectable()
 export class AdminBarMedalDesignProposalService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
+  ) {}
 
   async createBatch(versionId: string, adminId: string) {
     const version = await this.loadVersionContext(versionId);
@@ -143,21 +147,25 @@ export class AdminBarMedalDesignProposalService {
 
     const asset = await this.resolveAdminMedalAsset(adminId, artworkAssetId);
 
-    const proposal = await this.prisma.barMedalDesignProposal.upsert({
-      where: {
-        batchId_position: { batchId: batch.id, position },
-      },
-      create: {
-        batchId: batch.id,
-        position,
-        artworkAssetId: asset.id,
-        imageUrl: asset.publicUrl,
-      },
-      update: {
-        artworkAssetId: asset.id,
-        imageUrl: asset.publicUrl,
-      },
-    });
+    const proposal = await this.storageLifecycle.runWithAttachGate(
+      [asset.publicUrl],
+      async (tx) =>
+        tx.barMedalDesignProposal.upsert({
+          where: {
+            batchId_position: { batchId: batch.id, position },
+          },
+          create: {
+            batchId: batch.id,
+            position,
+            artworkAssetId: asset.id,
+            imageUrl: asset.publicUrl,
+          },
+          update: {
+            artworkAssetId: asset.id,
+            imageUrl: asset.publicUrl,
+          },
+        }),
+    );
 
     const refreshed = await this.prisma.barMedalDesignProposalBatch.findUnique({
       where: { id: batch.id },

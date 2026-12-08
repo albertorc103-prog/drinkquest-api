@@ -65,6 +65,7 @@ describe('Design proposal flow — moderación', () => {
       medals as any,
       {} as any,
       { notifyBarOwner: jest.fn(async () => null) } as any,
+      { assertAttachable: jest.fn(async () => undefined), lockAndAssert: jest.fn(async () => null), runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w({})) } as any,
     );
     await expect(admin.approve('v-flow', 'admin-1')).rejects.toMatchObject({
       message: 'DESIGN_PROPOSAL_SELECTION_REQUIRED',
@@ -107,6 +108,7 @@ describe('Design proposal flow — moderación', () => {
       medals as any,
       {} as any,
       { notifyBarOwner: jest.fn(async () => null) } as any,
+      { assertAttachable: jest.fn(async () => undefined), lockAndAssert: jest.fn(async () => null), runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w({})) } as any,
     );
     const result = await admin.approve('v-flow', 'admin-1');
     expect(result.status).toBe(BarMissionMedalVersionStatus.APPROVED);
@@ -131,6 +133,7 @@ describe('Design proposal flow — moderación', () => {
       { mapVersion: jest.fn() } as any,
       {} as any,
       { notifyBarOwner: jest.fn(async () => null) } as any,
+      { assertAttachable: jest.fn(async () => undefined), lockAndAssert: jest.fn(async () => null), runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w({})) } as any,
     );
     await expect(admin.approve('v-flow', 'admin-1')).rejects.toMatchObject({
       message: 'MEDAL_ARTWORK_REQUIRED',

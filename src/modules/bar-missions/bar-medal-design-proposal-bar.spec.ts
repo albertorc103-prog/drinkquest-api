@@ -43,7 +43,12 @@ describe('BarMedalDesignProposalBarService', () => {
   });
 
   function build(prisma: Record<string, unknown>) {
-    return new BarMedalDesignProposalBarService(prisma as any, barAccess as any);
+    return new BarMedalDesignProposalBarService(prisma as any, barAccess as any, {
+      lockAndAssert: jest.fn(async () => null),
+      runWithAttachGate: jest.fn(async (_urls: unknown, write: any) =>
+        write(prisma),
+      ),
+    } as any);
   }
 
   it('lista propuestas SENT para el bar propietario', async () => {

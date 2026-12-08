@@ -11,6 +11,7 @@ import {
   SubscriptionPlan,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { BarAccessService } from '../subscriptions/bar-access.service';
 import {
   normalizeSubscriptionPlan,
@@ -35,6 +36,7 @@ export class SpecialDrinksService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly barAccess: BarAccessService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   async listForOwner(ownerUserId: string) {
@@ -76,19 +78,23 @@ export class SpecialDrinksService {
       );
     }
 
-    const created = await this.prisma.barSpecialDrink.create({
-      data: {
-        barId: bar.id,
-        name: dto.name.trim(),
-        recipe: dto.recipe.trim(),
-        funFact: dto.funFact.trim(),
-        imageUrl: dto.imageUrl.trim(),
-        rarity,
-        isLimitedEdition: true,
-        status: SpecialDrinkStatus.DRAFT,
-        approvalStatus: SpecialDrinkApprovalStatus.PENDING_REVIEW,
-      },
-    });
+    const created = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) =>
+        tx.barSpecialDrink.create({
+          data: {
+            barId: bar.id,
+            name: dto.name.trim(),
+            recipe: dto.recipe.trim(),
+            funFact: dto.funFact.trim(),
+            imageUrl: dto.imageUrl.trim(),
+            rarity,
+            isLimitedEdition: true,
+            status: SpecialDrinkStatus.DRAFT,
+            approvalStatus: SpecialDrinkApprovalStatus.PENDING_REVIEW,
+          },
+        }),
+    );
     return mapSpecialDrink(created);
   }
 
@@ -126,27 +132,31 @@ export class SpecialDrinksService {
       await deactivateSpecialDrinkMenu(this.prisma, drink.id);
     }
 
-    const updated = await this.prisma.barSpecialDrink.update({
-      where: { id: drink.id },
-      data: {
-        name: dto.name?.trim(),
-        recipe: dto.recipe?.trim(),
-        funFact: dto.funFact?.trim(),
-        imageUrl: dto.imageUrl?.trim(),
-        rarity: nextRarity,
-        isLimitedEdition: true,
-        ...(needsReReview
-          ? {
-              approvalStatus: SpecialDrinkApprovalStatus.PENDING_REVIEW,
-              rejectionReason: null,
-              moderatedByAdminId: null,
-              moderatedAt: null,
-              status: SpecialDrinkStatus.DRAFT,
-            }
-          : {}),
-      },
-      include: { materializedDrink: { select: { id: true } } },
-    });
+    const updated = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) =>
+        tx.barSpecialDrink.update({
+          where: { id: drink.id },
+          data: {
+            name: dto.name?.trim(),
+            recipe: dto.recipe?.trim(),
+            funFact: dto.funFact?.trim(),
+            imageUrl: dto.imageUrl?.trim(),
+            rarity: nextRarity,
+            isLimitedEdition: true,
+            ...(needsReReview
+              ? {
+                  approvalStatus: SpecialDrinkApprovalStatus.PENDING_REVIEW,
+                  rejectionReason: null,
+                  moderatedByAdminId: null,
+                  moderatedAt: null,
+                  status: SpecialDrinkStatus.DRAFT,
+                }
+              : {}),
+          },
+          include: { materializedDrink: { select: { id: true } } },
+        }),
+    );
     return mapSpecialDrink(updated);
   }
 

@@ -35,7 +35,7 @@ describe('FeedService block filter FASE 4.1', () => {
       },
       drink: { findMany: jest.fn(async () => []) },
     };
-    const service = new FeedService(prisma, {} as any, {} as any);
+    const service = new FeedService(prisma, {} as any, {} as any, {} as any);
     const page = await service.feed(1, 20, 'viewer');
     expect(page.items.map((i: any) => i.id)).toEqual(['p1']);
     expect(page.total).toBe(1);
@@ -84,7 +84,7 @@ describe('FeedService block filter FASE 4.1', () => {
       },
       drink: { findMany: jest.fn(async () => []) },
     };
-    const service = new FeedService(prisma, {} as any, {} as any);
+    const service = new FeedService(prisma, {} as any, {} as any, {} as any);
     const page = await service.feed(1, 2, 'viewer');
     expect(page.items).toHaveLength(2);
     expect(page.total).toBe(3);

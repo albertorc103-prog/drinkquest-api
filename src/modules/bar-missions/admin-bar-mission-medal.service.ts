@@ -11,6 +11,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { resolveDesignConfigForClient } from './bar-medal-design-config';
 import {
@@ -49,6 +50,7 @@ export class AdminBarMissionMedalService {
     private readonly medals: BarMissionMedalService,
     private readonly designProposals: AdminBarMedalDesignProposalService,
     private readonly notifications: NotificationsService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   createDesignProposalBatch(versionId: string, adminId: string) {
@@ -458,17 +460,21 @@ export class AdminBarMissionMedalService {
       throw new BadRequestException('ARTWORK_REQUIRED');
     }
 
-    const updated = await this.prisma.barMissionMedalVersion.update({
-      where: { id: version.id },
-      data: {
-        visualMode: BarMedalVisualMode.ADMIN_ARTWORK,
-        artworkAssetId,
-        artworkUrl,
-        moderatedByAdminId: adminId,
-        moderatedAt: new Date(),
-      },
-      include: { conditions: { orderBy: { position: 'asc' } } },
-    });
+    const updated = await this.storageLifecycle.runWithAttachGate(
+      [artworkUrl],
+      async (tx) =>
+        tx.barMissionMedalVersion.update({
+          where: { id: version.id },
+          data: {
+            visualMode: BarMedalVisualMode.ADMIN_ARTWORK,
+            artworkAssetId,
+            artworkUrl,
+            moderatedByAdminId: adminId,
+            moderatedAt: new Date(),
+          },
+          include: { conditions: { orderBy: { position: 'asc' } } },
+        }),
+    );
     return this.medals.mapVersion(updated);
   }
 

@@ -158,6 +158,7 @@ describe('bar official medal — una ACTIVE por establecimiento', () => {
       { mapVersion: (v: any) => v } as any,
       {} as any,
       { notifyBarOwner: jest.fn(async () => null) } as any,
+      { assertAttachable: jest.fn(async () => undefined), lockAndAssert: jest.fn(async () => null), runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w({})) } as any,
     );
 
     await expect(admin.activate('ver-b', 'admin-1')).rejects.toBeInstanceOf(

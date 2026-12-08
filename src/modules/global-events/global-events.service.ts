@@ -11,6 +11,7 @@ import {
   SubscriptionPlan,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { evaluateSubscriptionActive } from '../subscriptions/bar-access.rules';
 import {
@@ -45,6 +46,7 @@ export class GlobalEventsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   async listEligibleLegendBars() {
@@ -100,28 +102,31 @@ export class GlobalEventsService {
     this.assertDateRange(dto.startsAt, dto.endsAt);
     await this.assertLegendBarPool(dto.barIds, dto.targetCount);
 
-    const created = await this.prisma.$transaction(async (tx) => {
-      const event = await tx.globalEvent.create({
-        data: {
-          title: dto.title.trim(),
-          description: dto.description.trim(),
-          imageUrl: dto.imageUrl?.trim() || null,
-          goalType: GlobalEventGoalType.VISIT_BARS,
-          targetCount: dto.targetCount,
-          startsAt: new Date(dto.startsAt),
-          endsAt: new Date(dto.endsAt),
-          status: dto.activate ? GlobalEventStatus.ACTIVE : GlobalEventStatus.DRAFT,
-          medalTitle: dto.medalTitle.trim(),
-          medalDescription: dto.medalDescription.trim(),
-          createdByAdminId: adminUserId,
-          bars: {
-            create: dto.barIds.map((barId) => ({ barId })),
+    const created = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) => {
+        const event = await tx.globalEvent.create({
+          data: {
+            title: dto.title.trim(),
+            description: dto.description.trim(),
+            imageUrl: dto.imageUrl?.trim() || null,
+            goalType: GlobalEventGoalType.VISIT_BARS,
+            targetCount: dto.targetCount,
+            startsAt: new Date(dto.startsAt),
+            endsAt: new Date(dto.endsAt),
+            status: dto.activate ? GlobalEventStatus.ACTIVE : GlobalEventStatus.DRAFT,
+            medalTitle: dto.medalTitle.trim(),
+            medalDescription: dto.medalDescription.trim(),
+            createdByAdminId: adminUserId,
+            bars: {
+              create: dto.barIds.map((barId) => ({ barId })),
+            },
           },
-        },
-        include: barInclude,
-      });
-      return event;
-    });
+          include: barInclude,
+        });
+        return event;
+      },
+    );
 
     return mapGlobalEvent(created);
   }
@@ -140,29 +145,32 @@ export class GlobalEventsService {
       await this.assertLegendBarPool(dto.barIds, target);
     }
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      if (dto.barIds) {
-        await tx.globalEventBar.deleteMany({ where: { eventId } });
-        await tx.globalEventBar.createMany({
-          data: dto.barIds.map((barId) => ({ eventId, barId })),
+    const updated = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) => {
+        if (dto.barIds) {
+          await tx.globalEventBar.deleteMany({ where: { eventId } });
+          await tx.globalEventBar.createMany({
+            data: dto.barIds.map((barId) => ({ eventId, barId })),
+          });
+        }
+        return tx.globalEvent.update({
+          where: { id: eventId },
+          data: {
+            title: dto.title?.trim(),
+            description: dto.description?.trim(),
+            imageUrl:
+              dto.imageUrl !== undefined ? dto.imageUrl.trim() || null : undefined,
+            targetCount: dto.targetCount,
+            startsAt: dto.startsAt ? new Date(dto.startsAt) : undefined,
+            endsAt: dto.endsAt ? new Date(dto.endsAt) : undefined,
+            medalTitle: dto.medalTitle?.trim(),
+            medalDescription: dto.medalDescription?.trim(),
+          },
+          include: barInclude,
         });
-      }
-      return tx.globalEvent.update({
-        where: { id: eventId },
-        data: {
-          title: dto.title?.trim(),
-          description: dto.description?.trim(),
-          imageUrl:
-            dto.imageUrl !== undefined ? dto.imageUrl.trim() || null : undefined,
-          targetCount: dto.targetCount,
-          startsAt: dto.startsAt ? new Date(dto.startsAt) : undefined,
-          endsAt: dto.endsAt ? new Date(dto.endsAt) : undefined,
-          medalTitle: dto.medalTitle?.trim(),
-          medalDescription: dto.medalDescription?.trim(),
-        },
-        include: barInclude,
-      });
-    });
+      },
+    );
     return mapGlobalEvent(updated);
   }
 

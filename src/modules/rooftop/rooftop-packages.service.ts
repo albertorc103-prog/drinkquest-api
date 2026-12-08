@@ -10,6 +10,7 @@ import {
   RooftopVerificationStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { BarAccessService } from '../subscriptions/bar-access.service';
 import {
   normalizeSubscriptionPlan,
@@ -23,6 +24,7 @@ export class RooftopPackagesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly barAccess: BarAccessService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   async listForOwner(ownerUserId: string) {
@@ -46,21 +48,25 @@ export class RooftopPackagesService {
     this.assertRooftopApproved(rooftop.rooftopStatus);
     this.assertDateRange(dto.startsAt, dto.endsAt);
 
-    const created = await this.prisma.barRooftopPackage.create({
-      data: {
-        barId: bar.id,
-        title: dto.title.trim(),
-        description: dto.description?.trim() || null,
-        imageUrl: dto.imageUrl.trim(),
-        includesFood: dto.includesFood ?? true,
-        includesDrinks: dto.includesDrinks ?? true,
-        priceLabel: dto.priceLabel?.trim() || null,
-        startsAt: new Date(dto.startsAt),
-        endsAt: new Date(dto.endsAt),
-        status: RooftopPackageStatus.DRAFT,
-        approvalStatus: RooftopPackageApprovalStatus.PENDING_REVIEW,
-      },
-    });
+    const created = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) =>
+        tx.barRooftopPackage.create({
+          data: {
+            barId: bar.id,
+            title: dto.title.trim(),
+            description: dto.description?.trim() || null,
+            imageUrl: dto.imageUrl.trim(),
+            includesFood: dto.includesFood ?? true,
+            includesDrinks: dto.includesDrinks ?? true,
+            priceLabel: dto.priceLabel?.trim() || null,
+            startsAt: new Date(dto.startsAt),
+            endsAt: new Date(dto.endsAt),
+            status: RooftopPackageStatus.DRAFT,
+            approvalStatus: RooftopPackageApprovalStatus.PENDING_REVIEW,
+          },
+        }),
+    );
     return mapRooftopPackage(created);
   }
 
@@ -80,29 +86,34 @@ export class RooftopPackagesService {
       pkg.approvalStatus === RooftopPackageApprovalStatus.REJECTED ||
       pkg.approvalStatus === RooftopPackageApprovalStatus.FLAGGED;
 
-    const updated = await this.prisma.barRooftopPackage.update({
-      where: { id: pkg.id },
-      data: {
-        title: dto.title?.trim(),
-        description: dto.description !== undefined ? dto.description.trim() || null : undefined,
-        imageUrl: dto.imageUrl?.trim(),
-        includesFood: dto.includesFood,
-        includesDrinks: dto.includesDrinks,
-        priceLabel:
-          dto.priceLabel !== undefined ? dto.priceLabel.trim() || null : undefined,
-        startsAt: dto.startsAt ? startsAt : undefined,
-        endsAt: dto.endsAt ? endsAt : undefined,
-        ...(needsReReview
-          ? {
-              approvalStatus: RooftopPackageApprovalStatus.PENDING_REVIEW,
-              rejectionReason: null,
-              moderatedByAdminId: null,
-              moderatedAt: null,
-              status: RooftopPackageStatus.DRAFT,
-            }
-          : {}),
-      },
-    });
+    const updated = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) =>
+        tx.barRooftopPackage.update({
+          where: { id: pkg.id },
+          data: {
+            title: dto.title?.trim(),
+            description:
+              dto.description !== undefined ? dto.description.trim() || null : undefined,
+            imageUrl: dto.imageUrl?.trim(),
+            includesFood: dto.includesFood,
+            includesDrinks: dto.includesDrinks,
+            priceLabel:
+              dto.priceLabel !== undefined ? dto.priceLabel.trim() || null : undefined,
+            startsAt: dto.startsAt ? startsAt : undefined,
+            endsAt: dto.endsAt ? endsAt : undefined,
+            ...(needsReReview
+              ? {
+                  approvalStatus: RooftopPackageApprovalStatus.PENDING_REVIEW,
+                  rejectionReason: null,
+                  moderatedByAdminId: null,
+                  moderatedAt: null,
+                  status: RooftopPackageStatus.DRAFT,
+                }
+              : {}),
+          },
+        }),
+    );
     return mapRooftopPackage(updated);
   }
 

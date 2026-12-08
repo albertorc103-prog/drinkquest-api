@@ -9,6 +9,7 @@ import {
   VenueEventStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { BarAccessService } from '../subscriptions/bar-access.service';
 import {
   normalizeSubscriptionPlan,
@@ -27,6 +28,7 @@ export class VenueEventsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly barAccess: BarAccessService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   async listForOwner(ownerUserId: string) {
@@ -61,18 +63,22 @@ export class VenueEventsService {
     this.assertDateRange(dto.startsAt, dto.endsAt);
     this.assertNotAlreadyExpired(dto.endsAt);
 
-    const created = await this.prisma.barVenueEvent.create({
-      data: {
-        barId: bar.id,
-        title: dto.title.trim(),
-        description: dto.description?.trim() || null,
-        imageUrl: dto.imageUrl?.trim() || null,
-        startsAt: new Date(dto.startsAt),
-        endsAt: new Date(dto.endsAt),
-        status: VenueEventStatus.DRAFT,
-        moderationStatus: VenueEventModerationStatus.VISIBLE,
-      },
-    });
+    const created = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) =>
+        tx.barVenueEvent.create({
+          data: {
+            barId: bar.id,
+            title: dto.title.trim(),
+            description: dto.description?.trim() || null,
+            imageUrl: dto.imageUrl?.trim() || null,
+            startsAt: new Date(dto.startsAt),
+            endsAt: new Date(dto.endsAt),
+            status: VenueEventStatus.DRAFT,
+            moderationStatus: VenueEventModerationStatus.VISIBLE,
+          },
+        }),
+    );
     return mapVenueEvent(created);
   }
 
@@ -90,28 +96,32 @@ export class VenueEventsService {
 
     const wasRemoved = event.moderationStatus === VenueEventModerationStatus.REMOVED;
 
-    const updated = await this.prisma.barVenueEvent.update({
-      where: { id: event.id },
-      data: {
-        title: dto.title?.trim(),
-        description:
-          dto.description !== undefined ? dto.description.trim() || null : undefined,
-        imageUrl:
-          dto.imageUrl !== undefined
-            ? dto.imageUrl === null
-              ? null
-              : dto.imageUrl.trim() || null
-            : undefined,
-        startsAt: dto.startsAt ? startsAt : undefined,
-        endsAt: dto.endsAt ? endsAt : undefined,
-        ...(wasRemoved
-          ? {
-              status: VenueEventStatus.DRAFT,
-              policiesAcceptedAt: null,
-            }
-          : {}),
-      },
-    });
+    const updated = await this.storageLifecycle.runWithAttachGate(
+      [dto.imageUrl],
+      async (tx) =>
+        tx.barVenueEvent.update({
+          where: { id: event.id },
+          data: {
+            title: dto.title?.trim(),
+            description:
+              dto.description !== undefined ? dto.description.trim() || null : undefined,
+            imageUrl:
+              dto.imageUrl !== undefined
+                ? dto.imageUrl === null
+                  ? null
+                  : dto.imageUrl.trim() || null
+                : undefined,
+            startsAt: dto.startsAt ? startsAt : undefined,
+            endsAt: dto.endsAt ? endsAt : undefined,
+            ...(wasRemoved
+              ? {
+                  status: VenueEventStatus.DRAFT,
+                  policiesAcceptedAt: null,
+                }
+              : {}),
+          },
+        }),
+    );
     return mapVenueEvent(updated);
   }
 

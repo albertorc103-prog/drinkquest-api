@@ -40,7 +40,11 @@ describe('AdminBarMedalDesignProposalService', () => {
   };
 
   function build(prisma: Record<string, unknown>) {
-    return new AdminBarMedalDesignProposalService(prisma as any);
+    return new AdminBarMedalDesignProposalService(prisma as any, {
+      assertAttachable: jest.fn(async () => undefined),
+      lockAndAssert: jest.fn(async () => null),
+      runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w(prisma)),
+    } as any);
   }
 
   it('createBatch establece usesDesignProposalFlow y crea DRAFT', async () => {

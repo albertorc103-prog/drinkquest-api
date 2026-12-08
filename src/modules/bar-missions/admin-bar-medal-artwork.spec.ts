@@ -48,6 +48,11 @@ describe('Admin medal artwork (temporal ADMIN_ARTWORK)', () => {
       medalService as any,
       designProposals,
       { notifyBarOwner: jest.fn(async () => null) } as any,
+      {
+        assertAttachable: jest.fn(async () => undefined),
+        lockAndAssert: jest.fn(async () => null),
+        runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w(prisma)),
+      } as any,
     );
   }
 

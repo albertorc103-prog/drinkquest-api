@@ -11,6 +11,7 @@ import {
   AccountDeletionService,
   type DeleteOwnAccountResult,
 } from './account-deletion.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 
 export const GAMIFICATION_SELECT = {
   coins: true,
@@ -50,6 +51,7 @@ export class UsersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly accountDeletion: AccountDeletionService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   async getProfile(userId: string, viewerId?: string) {
@@ -403,7 +405,8 @@ export class UsersService {
       patch.bio = data.bio?.trim() ? data.bio.trim() : null;
     }
     if (data.avatarUrl !== undefined) {
-      patch.avatarUrl = data.avatarUrl?.trim() ? data.avatarUrl.trim() : null;
+      const next = data.avatarUrl?.trim() ? data.avatarUrl.trim() : null;
+      patch.avatarUrl = next;
     }
     if (data.profileVisibility !== undefined) {
       patch.profileVisibility = data.profileVisibility;
@@ -411,12 +414,19 @@ export class UsersService {
     if (Object.keys(patch).length === 0) {
       return this.getOwnProfileWithProgress(userId);
     }
-    await this.prisma.user.update({ where: { id: userId }, data: patch });
+    await this.storageLifecycle.runWithAttachGate(
+      [typeof patch.avatarUrl === 'string' ? patch.avatarUrl : null],
+      async (tx) => {
+        await tx.user.update({ where: { id: userId }, data: patch });
+      },
+    );
     return this.getOwnProfileWithProgress(userId);
   }
 
   async updateAvatar(userId: string, avatarUrl: string) {
-    return this.prisma.user.update({ where: { id: userId }, data: { avatarUrl } });
+    return this.storageLifecycle.runWithAttachGate([avatarUrl], async (tx) =>
+      tx.user.update({ where: { id: userId }, data: { avatarUrl } }),
+    );
   }
 
   async search(query: string, excludeUserId: string, limit = 20) {

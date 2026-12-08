@@ -60,7 +60,7 @@ function buildServices(prisma: PrismaClient) {
     clearRevoked: jest.fn(async () => undefined),
   };
   const storage = { deleteObject: jest.fn(async () => undefined) };
-  const storageDeletion = new StorageDeletionService(prisma as any, storage as any);
+  const storageDeletion = new StorageDeletionService(prisma as any, storage as any, { markPendingDelete: async () => undefined, transitionToDeleting: async () => 'ok', markDeleted: async () => undefined } as any);
   const provider = new SubscriptionProviderCancellationPort({ get: () => undefined } as any);
   const subscriptionCancellation = new SubscriptionCancellationService(prisma as any, provider);
   subscriptionCancellation.onModuleDestroy();

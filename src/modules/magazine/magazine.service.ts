@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { MagazineSection, Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { BarAccessService } from '../subscriptions/bar-access.service';
 import {
   normalizeSubscriptionPlan,
@@ -46,6 +47,7 @@ export class MagazineService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly barAccess: BarAccessService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
   ) {}
 
   private include = {
@@ -100,24 +102,26 @@ export class MagazineService {
     const teaser = input.teaser?.trim();
     if (!title || title.length < 2) throw new BadRequestException('Título requerido');
     if (!teaser || teaser.length < 4) throw new BadRequestException('Teaser requerido');
-    return this.prisma.magazineEditorial.create({
-      data: {
-        section: input.section,
-        title,
-        teaser,
-        category: input.category?.trim() || 'EDITORIAL',
-        imageUrl: input.imageUrl?.trim() || null,
-        statusBadge: input.statusBadge?.trim() || 'EN BARRA',
-        etaLabel: input.etaLabel?.trim() || 'ESTA SEMANA',
-        barId: input.barId || null,
-        drinkId: input.drinkId || null,
-        venueNote: input.venueNote?.trim() || null,
-        sortOrder: input.sortOrder ?? 100,
-        published: input.published ?? true,
-        publishedAt: input.published === false ? null : new Date(),
-      },
-      include: this.include,
-    });
+    return this.storageLifecycle.runWithAttachGate([input.imageUrl], async (tx) =>
+      tx.magazineEditorial.create({
+        data: {
+          section: input.section,
+          title,
+          teaser,
+          category: input.category?.trim() || 'EDITORIAL',
+          imageUrl: input.imageUrl?.trim() || null,
+          statusBadge: input.statusBadge?.trim() || 'EN BARRA',
+          etaLabel: input.etaLabel?.trim() || 'ESTA SEMANA',
+          barId: input.barId || null,
+          drinkId: input.drinkId || null,
+          venueNote: input.venueNote?.trim() || null,
+          sortOrder: input.sortOrder ?? 100,
+          published: input.published ?? true,
+          publishedAt: input.published === false ? null : new Date(),
+        },
+        include: this.include,
+      }),
+    );
   }
 
   async update(id: string, input: Partial<CreateMagazineEditorialInput>) {
@@ -126,31 +130,41 @@ export class MagazineService {
     });
     if (!existing) throw new NotFoundException('Editorial no encontrado');
     if (input.section) this.assertSection(input.section);
-    return this.prisma.magazineEditorial.update({
-      where: { id },
-      data: {
-        ...(input.section ? { section: input.section } : {}),
-        ...(input.title !== undefined ? { title: input.title.trim() } : {}),
-        ...(input.teaser !== undefined ? { teaser: input.teaser.trim() } : {}),
-        ...(input.category !== undefined ? { category: input.category.trim() || 'EDITORIAL' } : {}),
-        ...(input.imageUrl !== undefined ? { imageUrl: input.imageUrl?.trim() || null } : {}),
-        ...(input.statusBadge !== undefined
-          ? { statusBadge: input.statusBadge.trim() || 'EN BARRA' }
-          : {}),
-        ...(input.etaLabel !== undefined ? { etaLabel: input.etaLabel.trim() || 'ESTA SEMANA' } : {}),
-        ...(input.barId !== undefined ? { barId: input.barId || null } : {}),
-        ...(input.drinkId !== undefined ? { drinkId: input.drinkId || null } : {}),
-        ...(input.venueNote !== undefined ? { venueNote: input.venueNote?.trim() || null } : {}),
-        ...(input.sortOrder !== undefined ? { sortOrder: input.sortOrder } : {}),
-        ...(input.published !== undefined
-          ? {
-              published: input.published,
-              publishedAt: input.published ? existing.publishedAt ?? new Date() : null,
-            }
-          : {}),
-      },
-      include: this.include,
-    });
+    return this.storageLifecycle.runWithAttachGate([input.imageUrl], async (tx) =>
+      tx.magazineEditorial.update({
+        where: { id },
+        data: {
+          ...(input.section ? { section: input.section } : {}),
+          ...(input.title !== undefined ? { title: input.title.trim() } : {}),
+          ...(input.teaser !== undefined ? { teaser: input.teaser.trim() } : {}),
+          ...(input.category !== undefined
+            ? { category: input.category.trim() || 'EDITORIAL' }
+            : {}),
+          ...(input.imageUrl !== undefined
+            ? { imageUrl: input.imageUrl?.trim() || null }
+            : {}),
+          ...(input.statusBadge !== undefined
+            ? { statusBadge: input.statusBadge.trim() || 'EN BARRA' }
+            : {}),
+          ...(input.etaLabel !== undefined
+            ? { etaLabel: input.etaLabel.trim() || 'ESTA SEMANA' }
+            : {}),
+          ...(input.barId !== undefined ? { barId: input.barId || null } : {}),
+          ...(input.drinkId !== undefined ? { drinkId: input.drinkId || null } : {}),
+          ...(input.venueNote !== undefined
+            ? { venueNote: input.venueNote?.trim() || null }
+            : {}),
+          ...(input.sortOrder !== undefined ? { sortOrder: input.sortOrder } : {}),
+          ...(input.published !== undefined
+            ? {
+                published: input.published,
+                publishedAt: input.published ? existing.publishedAt ?? new Date() : null,
+              }
+            : {}),
+        },
+        include: this.include,
+      }),
+    );
   }
 
   async remove(id: string) {
@@ -186,24 +200,26 @@ export class MagazineService {
     const category = this.normalizeStrongCategory(dto.category);
     const published = dto.published !== false;
 
-    return this.prisma.magazineEditorial.create({
-      data: {
-        section: MagazineSection.STRONG,
-        title: dto.title.trim(),
-        teaser: dto.teaser.trim(),
-        category,
-        imageUrl: dto.imageUrl?.trim() || null,
-        statusBadge: 'PROMO LEGEND',
-        etaLabel: 'EN BARRA',
-        barId: bar.id,
-        drinkId: dto.drinkId || null,
-        venueNote: dto.venueNote?.trim() || null,
-        sortOrder: 150,
-        published,
-        publishedAt: published ? new Date() : null,
-      },
-      include: this.include,
-    });
+    return this.storageLifecycle.runWithAttachGate([dto.imageUrl], async (tx) =>
+      tx.magazineEditorial.create({
+        data: {
+          section: MagazineSection.STRONG,
+          title: dto.title.trim(),
+          teaser: dto.teaser.trim(),
+          category,
+          imageUrl: dto.imageUrl?.trim() || null,
+          statusBadge: 'PROMO LEGEND',
+          etaLabel: 'EN BARRA',
+          barId: bar.id,
+          drinkId: dto.drinkId || null,
+          venueNote: dto.venueNote?.trim() || null,
+          sortOrder: 150,
+          published,
+          publishedAt: published ? new Date() : null,
+        },
+        include: this.include,
+      }),
+    );
   }
 
   async updateStrongForBar(
@@ -220,27 +236,33 @@ export class MagazineService {
     if (dto.drinkId) await this.assertDrinkExists(dto.drinkId);
 
     const published = dto.published;
-    return this.prisma.magazineEditorial.update({
-      where: { id: existing.id },
-      data: {
-        ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
-        ...(dto.teaser !== undefined ? { teaser: dto.teaser.trim() } : {}),
-        ...(dto.category !== undefined
-          ? { category: this.normalizeStrongCategory(dto.category) }
-          : {}),
-        ...(dto.imageUrl !== undefined ? { imageUrl: dto.imageUrl?.trim() || null } : {}),
-        ...(dto.drinkId !== undefined ? { drinkId: dto.drinkId || null } : {}),
-        ...(dto.venueNote !== undefined ? { venueNote: dto.venueNote?.trim() || null } : {}),
-        ...(published !== undefined
-          ? {
-              published,
-              publishedAt: published ? existing.publishedAt ?? new Date() : null,
-              statusBadge: published ? 'PROMO LEGEND' : 'BORRADOR',
-            }
-          : {}),
-      },
-      include: this.include,
-    });
+    return this.storageLifecycle.runWithAttachGate([dto.imageUrl], async (tx) =>
+      tx.magazineEditorial.update({
+        where: { id: existing.id },
+        data: {
+          ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+          ...(dto.teaser !== undefined ? { teaser: dto.teaser.trim() } : {}),
+          ...(dto.category !== undefined
+            ? { category: this.normalizeStrongCategory(dto.category) }
+            : {}),
+          ...(dto.imageUrl !== undefined
+            ? { imageUrl: dto.imageUrl?.trim() || null }
+            : {}),
+          ...(dto.drinkId !== undefined ? { drinkId: dto.drinkId || null } : {}),
+          ...(dto.venueNote !== undefined
+            ? { venueNote: dto.venueNote?.trim() || null }
+            : {}),
+          ...(published !== undefined
+            ? {
+                published,
+                publishedAt: published ? existing.publishedAt ?? new Date() : null,
+                statusBadge: published ? 'PROMO LEGEND' : 'BORRADOR',
+              }
+            : {}),
+        },
+        include: this.include,
+      }),
+    );
   }
 
   async removeStrongForBar(ownerUserId: string, id: string) {
@@ -274,24 +296,26 @@ export class MagazineService {
     const category = this.normalizeParaDateCategory(dto.category);
     const published = dto.published !== false;
 
-    return this.prisma.magazineEditorial.create({
-      data: {
-        section: MagazineSection.PARA_DATE,
-        title: dto.title.trim(),
-        teaser: dto.teaser.trim(),
-        category,
-        imageUrl: dto.imageUrl?.trim() || null,
-        statusBadge: 'PARA DATE',
-        etaLabel: 'CITA',
-        barId: bar.id,
-        drinkId: dto.drinkId || null,
-        venueNote: dto.venueNote?.trim() || null,
-        sortOrder: 160,
-        published,
-        publishedAt: published ? new Date() : null,
-      },
-      include: this.include,
-    });
+    return this.storageLifecycle.runWithAttachGate([dto.imageUrl], async (tx) =>
+      tx.magazineEditorial.create({
+        data: {
+          section: MagazineSection.PARA_DATE,
+          title: dto.title.trim(),
+          teaser: dto.teaser.trim(),
+          category,
+          imageUrl: dto.imageUrl?.trim() || null,
+          statusBadge: 'PARA DATE',
+          etaLabel: 'CITA',
+          barId: bar.id,
+          drinkId: dto.drinkId || null,
+          venueNote: dto.venueNote?.trim() || null,
+          sortOrder: 160,
+          published,
+          publishedAt: published ? new Date() : null,
+        },
+        include: this.include,
+      }),
+    );
   }
 
   async updateParaDateForBar(
@@ -308,27 +332,33 @@ export class MagazineService {
     if (dto.drinkId) await this.assertDrinkExists(dto.drinkId);
 
     const published = dto.published;
-    return this.prisma.magazineEditorial.update({
-      where: { id: existing.id },
-      data: {
-        ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
-        ...(dto.teaser !== undefined ? { teaser: dto.teaser.trim() } : {}),
-        ...(dto.category !== undefined
-          ? { category: this.normalizeParaDateCategory(dto.category) }
-          : {}),
-        ...(dto.imageUrl !== undefined ? { imageUrl: dto.imageUrl?.trim() || null } : {}),
-        ...(dto.drinkId !== undefined ? { drinkId: dto.drinkId || null } : {}),
-        ...(dto.venueNote !== undefined ? { venueNote: dto.venueNote?.trim() || null } : {}),
-        ...(published !== undefined
-          ? {
-              published,
-              publishedAt: published ? existing.publishedAt ?? new Date() : null,
-              statusBadge: published ? 'PARA DATE' : 'BORRADOR',
-            }
-          : {}),
-      },
-      include: this.include,
-    });
+    return this.storageLifecycle.runWithAttachGate([dto.imageUrl], async (tx) =>
+      tx.magazineEditorial.update({
+        where: { id: existing.id },
+        data: {
+          ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+          ...(dto.teaser !== undefined ? { teaser: dto.teaser.trim() } : {}),
+          ...(dto.category !== undefined
+            ? { category: this.normalizeParaDateCategory(dto.category) }
+            : {}),
+          ...(dto.imageUrl !== undefined
+            ? { imageUrl: dto.imageUrl?.trim() || null }
+            : {}),
+          ...(dto.drinkId !== undefined ? { drinkId: dto.drinkId || null } : {}),
+          ...(dto.venueNote !== undefined
+            ? { venueNote: dto.venueNote?.trim() || null }
+            : {}),
+          ...(published !== undefined
+            ? {
+                published,
+                publishedAt: published ? existing.publishedAt ?? new Date() : null,
+                statusBadge: published ? 'PARA DATE' : 'BORRADOR',
+              }
+            : {}),
+        },
+        include: this.include,
+      }),
+    );
   }
 
   async removeParaDateForBar(ownerUserId: string, id: string) {

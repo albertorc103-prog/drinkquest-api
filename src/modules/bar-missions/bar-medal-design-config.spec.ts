@@ -315,12 +315,17 @@ describe('BarMissionMedalService designConfig integración', () => {
       isSubscriptionActive: () => true,
     };
 
-    service = new BarMissionMedalService(prisma, barAccess, {} as any);
+    service = new BarMissionMedalService(prisma, barAccess, {} as any, { lockAndAssert: jest.fn(async () => null), runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w(prisma)) } as any);
     admin = new AdminBarMissionMedalService(
       prisma,
       service,
       {} as any,
       { notifyBarOwner: jest.fn(async () => null) } as any,
+      {
+        assertAttachable: jest.fn(async () => undefined),
+        lockAndAssert: jest.fn(async () => null),
+        runWithAttachGate: jest.fn(async (_u: unknown, w: any) => w(prisma)),
+      } as any,
     );
   });
 

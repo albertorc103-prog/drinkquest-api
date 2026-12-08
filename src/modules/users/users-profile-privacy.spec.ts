@@ -183,7 +183,7 @@ describe('FASE 6.3.7C.1 — SEC-7A-03 privacidad de perfiles y UserBlock', () =>
     };
 
     const accountDeletion = {} as any;
-    const service = new UsersService(prisma, accountDeletion);
+    const service = new UsersService(prisma, accountDeletion, {} as any);
     return { service, prisma, users };
   }
 

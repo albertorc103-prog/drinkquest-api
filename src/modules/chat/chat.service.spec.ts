@@ -17,10 +17,20 @@ describe('ChatService authorization', () => {
     }),
   };
 
+  const storageLifecycle = {
+    assertAttachable: jest.fn().mockResolvedValue(undefined),
+    lockAndAssert: jest.fn().mockResolvedValue(null),
+    runWithAttachGate: jest.fn(async (_urls: unknown, write: any) => write({})),
+  };
+
   function service(prisma: any) {
+    storageLifecycle.runWithAttachGate = jest.fn(async (_urls: unknown, write: any) =>
+      write(prisma),
+    );
     return new ChatService(
       prisma,
       friends as any,
+      storageLifecycle as any,
       notifications as any,
       realtime as any,
       presence as any,

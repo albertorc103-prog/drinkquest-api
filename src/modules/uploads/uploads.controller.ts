@@ -21,6 +21,8 @@ import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { PrismaService } from '../../database/prisma.service';
 import { StorageService } from './storage.service';
+import { StorageDeletionService } from './storage-deletion.service';
+import { StorageObjectLifecycleService } from './storage-object-lifecycle.service';
 import { detectUploadContent, UPLOAD_SIZE_LIMITS } from './upload-mime.util';
 import {
   assertUploadFolderAuthorized,
@@ -48,6 +50,8 @@ export class UploadsController {
   constructor(
     private readonly storage: StorageService,
     private readonly prisma: PrismaService,
+    private readonly lifecycle: StorageObjectLifecycleService,
+    private readonly storageDeletion: StorageDeletionService,
   ) {}
 
   @Post('direct')
@@ -112,15 +116,22 @@ export class UploadsController {
     );
 
     try {
-      const asset = await this.prisma.uploadAsset.create({
-        data: {
+      const asset = await this.prisma.$transaction(async (tx) => {
+        await this.lifecycle.ensureActiveOnUpload(tx, {
+          objectKey: result.key,
           ownerUserId: user.sub,
           folder,
-          objectKey: result.key,
-          publicUrl: result.publicUrl,
-          mimeType: detected.mime,
-          sizeBytes: file.buffer.length,
-        },
+        });
+        return tx.uploadAsset.create({
+          data: {
+            ownerUserId: user.sub,
+            folder,
+            objectKey: result.key,
+            publicUrl: result.publicUrl,
+            mimeType: detected.mime,
+            sizeBytes: file.buffer.length,
+          },
+        });
       });
 
       this.logger.log(
@@ -136,8 +147,26 @@ export class UploadsController {
       );
       return { id: asset.id, key: result.key, publicUrl: result.publicUrl };
     } catch (err) {
-      // Si falla el registro metadata tras PutObject, intentamos limpiar el objeto huérfano.
-      await this.storage.deleteObjectsBestEffort([result.key]);
+      // Sin DeleteObject directo: encola lifecycle/outbox (PENDING_DELETE → worker).
+      try {
+        await this.prisma.$transaction(async (tx) => {
+          await this.storageDeletion.enqueueKeys(
+            tx,
+            [result.key],
+            user.sub,
+            'upload_register_failed',
+          );
+        });
+      } catch (enqueueErr) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'upload_register_failed_enqueue_error',
+            keySuffix: result.key.slice(-24),
+            error:
+              enqueueErr instanceof Error ? enqueueErr.message : 'unknown',
+          }),
+        );
+      }
       throw err;
     }
   }
@@ -145,7 +174,10 @@ export class UploadsController {
   @Delete(':uploadId')
   @RequireVerifiedEmail()
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  @ApiOperation({ summary: 'Elimina un upload propio (metadata + objeto MinIO).' })
+  @ApiOperation({
+    summary:
+      'Elimina un upload propio vía lifecycle/outbox (sin DeleteObject directo inseguro).',
+  })
   async deleteOwned(
     @CurrentUser() user: JwtPayload,
     @Param('uploadId') uploadId: string,
@@ -157,16 +189,26 @@ export class UploadsController {
     if (asset.ownerUserId !== user.sub) {
       throw new ForbiddenException('No puedes eliminar este archivo.');
     }
-    await this.prisma.uploadAsset.delete({ where: { id: uploadId } });
-    await this.storage.deleteObjectsBestEffort([asset.objectKey]);
+
+    // Protocolo seguro: PENDING_DELETE + outbox; worker hace DeleteObject tras scan.
+    await this.prisma.$transaction(async (tx) => {
+      await tx.uploadAsset.delete({ where: { id: uploadId } });
+      await this.storageDeletion.enqueueKeys(
+        tx,
+        [asset.objectKey],
+        user.sub,
+        'user_upload_delete',
+      );
+    });
+
     this.logger.log(
       JSON.stringify({
-        event: 'upload_deleted',
+        event: 'upload_delete_enqueued',
         uploadId,
         uploadOwnerHash: user.sub.slice(0, 8),
         status: 'ok',
       }),
     );
-    return { ok: true };
+    return { ok: true, deletion: 'enqueued' };
   }
 }

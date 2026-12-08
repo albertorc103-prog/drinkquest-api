@@ -7,11 +7,15 @@ import {
   normalizeSubscriptionPlan,
   rooftopEnabledForPlan,
 } from '../subscriptions/subscription-plan.util';
+import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { normalizeOpeningHours } from './opening-hours.util';
 
 @Injectable()
 export class BarsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storageLifecycle: StorageObjectLifecycleService,
+  ) {}
 
   async getByOwner(ownerUserId: string) {
     const bar = await this.prisma.bar.findFirst({
@@ -44,7 +48,6 @@ export class BarsService {
     for (const field of textFields) {
       if (data[field] !== undefined) updateData[field] = data[field];
     }
-
     if ('latitude' in data) updateData.latitude = this.parseCoordinate(data.latitude, -90, 90);
     if ('longitude' in data) updateData.longitude = this.parseCoordinate(data.longitude, -180, 180);
 
@@ -87,7 +90,13 @@ export class BarsService {
       }
     }
 
-    return this.prisma.bar.update({ where: { id: bar.id }, data: updateData });
+    return this.storageLifecycle.runWithAttachGate(
+      [
+        typeof updateData.logoUrl === 'string' ? updateData.logoUrl : null,
+        typeof updateData.bannerUrl === 'string' ? updateData.bannerUrl : null,
+      ],
+      async (tx) => tx.bar.update({ where: { id: bar.id }, data: updateData }),
+    );
   }
 
   private parseBoolean(value: unknown): boolean {
