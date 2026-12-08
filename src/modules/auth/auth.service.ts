@@ -877,12 +877,15 @@ export class AuthService {
   }
 
   async getMe(jwtUser: JwtPayload): Promise<AuthMeResponseDto> {
+    // Rol/identidad ya vienen de JwtStrategy (PostgreSQL). Claims SaaS del JWT
+    // son caché UX: /auth/me relee estado comercial vigente (SEC-7A-19).
     const profileRow = await this.users.getProfile(jwtUser.sub, jwtUser.sub);
     const claims = enrichJwtAuthClaims(jwtUser.role, {
       permissions: jwtUser.permissions,
       accountType: jwtUser.accountType,
       isAdmin: jwtUser.isAdmin,
     });
+    const liveBar = await this.jwtBarClaims.buildForUser(jwtUser.sub, jwtUser.role);
 
     return {
       id: jwtUser.sub,
@@ -892,7 +895,7 @@ export class AuthService {
       isAdmin: claims.isAdmin,
       accountType: claims.accountType,
       profile: toAuthProfileDto(profileRow),
-      barId: jwtUser.barId,
+      ...(liveBar.barId ? { barId: liveBar.barId } : {}),
     };
   }
 

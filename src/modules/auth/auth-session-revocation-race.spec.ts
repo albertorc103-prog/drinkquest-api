@@ -1,4 +1,4 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Role } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
@@ -677,8 +677,11 @@ describe('FASE 6.3.7B.3 — AuthService revocación distribuida y carreras con r
       algorithms: ['HS256'],
     });
 
+    // SEC-7A-19 D.6.1: JwtStrategy traduce fallos PG a 503 (fail-closed sin logout Android).
     h.db.prisma.user.findFirst.mockRejectedValueOnce(new Error('pg timeout'));
-    await expect(h.jwtStrategy.validate(decoded)).rejects.toThrow('pg timeout');
+    await expect(h.jwtStrategy.validate(decoded)).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
 
     h.db.prisma.refreshToken.findFirst.mockRejectedValueOnce(new Error('pg timeout'));
     await expect(h.authService.refresh(session.refreshToken)).rejects.toThrow('pg timeout');

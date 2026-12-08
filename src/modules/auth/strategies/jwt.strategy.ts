@@ -1,4 +1,8 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  Injectable,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
 import { Role } from '@prisma/client';
@@ -60,54 +64,66 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
         ? payload.fid.trim().toLowerCase()
         : undefined;
 
-    // Logout individual (SEC-7A-19): denylist Redis por familia + autoridad PostgreSQL.
-    if (familyId) {
-      if (await this.accessRevocation.isSessionRevoked(familyId)) {
-        throw new UnauthorizedException('Sesión revocada');
-      }
-      const activeFamily = await this.prisma.refreshToken.findFirst({
-        where: {
-          familyId,
-          userId: canonicalSub,
-          revokedAt: null,
-          expiresAt: { gt: new Date() },
-        },
-        select: { id: true },
-      });
-      if (!activeFamily) {
-        throw new UnauthorizedException('Sesión revocada');
-      }
-    }
+    // Política access legacy sin fid (transición ≤ TTL access):
+    // se acepta validando solo sv + usuario activo. Logout individual NO los
+    // corta (no hay familia); logoutAll / password / rol sí (sv++).
+    // Tokens nuevos siempre llevan fid (issueTokens) → denylist de familia.
 
-    const user = await this.prisma.user.findFirst({
-      where: { id: canonicalSub, deletedAt: null },
-      select: { id: true, email: true, role: true, securityVersion: true },
-    });
-    if (!user || !VALID_ROLES.has(user.role)) {
-      throw new UnauthorizedException('Usuario no encontrado');
+    try {
+      // Logout individual (SEC-7A-19): denylist Redis por familia + autoridad PostgreSQL.
+      if (familyId) {
+        if (await this.accessRevocation.isSessionRevoked(familyId)) {
+          throw new UnauthorizedException('Sesión revocada');
+        }
+        const activeFamily = await this.prisma.refreshToken.findFirst({
+          where: {
+            familyId,
+            userId: canonicalSub,
+            revokedAt: null,
+            expiresAt: { gt: new Date() },
+          },
+          select: { id: true },
+        });
+        if (!activeFamily) {
+          throw new UnauthorizedException('Sesión revocada');
+        }
+      }
+
+      const user = await this.prisma.user.findFirst({
+        where: { id: canonicalSub, deletedAt: null },
+        select: { id: true, email: true, role: true, securityVersion: true },
+      });
+      if (!user || !VALID_ROLES.has(user.role)) {
+        throw new UnauthorizedException('Usuario no encontrado');
+      }
+      if (payload.sv !== user.securityVersion) {
+        throw new UnauthorizedException('Sesión invalidada');
+      }
+      // Rol/permisos desde DB (no confiar en claims de rol del JWT).
+      // Claims SaaS del access (plan/promo/qr/barId) son caché UX del cliente:
+      // no se reinyectan aquí → autorización comercial lee PostgreSQL.
+      const authClaims = enrichJwtAuthClaims(user.role);
+      return {
+        sub: user.id,
+        email: user.email,
+        role: user.role,
+        sv: user.securityVersion,
+        ...(familyId ? { fid: familyId } : {}),
+        ...(typeof payload.jti === 'string' && payload.jti.trim()
+          ? { jti: payload.jti.trim() }
+          : {}),
+        permissions: authClaims.permissions,
+        accountType: authClaims.accountType,
+        isAdmin: authClaims.isAdmin,
+      };
+    } catch (err) {
+      if (err instanceof UnauthorizedException) throw err;
+      if (err instanceof ServiceUnavailableException) throw err;
+      // Infra temporal (p. ej. PostgreSQL): fail-closed sin 401 → Android no trata
+      // como logout/revocación; reintenta (SafeApiCaller mapea 503 → Server retryable).
+      throw new ServiceUnavailableException(
+        'Servicio de autenticación temporalmente indisponible',
+      );
     }
-    if (payload.sv !== user.securityVersion) {
-      throw new UnauthorizedException('Sesión invalidada');
-    }
-    // Rol/permisos desde DB (no confiar en claims de rol del JWT).
-    const authClaims = enrichJwtAuthClaims(user.role);
-    return {
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-      sv: user.securityVersion,
-      ...(familyId ? { fid: familyId } : {}),
-      ...(typeof payload.jti === 'string' && payload.jti.trim()
-        ? { jti: payload.jti.trim() }
-        : {}),
-      permissions: authClaims.permissions,
-      accountType: authClaims.accountType,
-      isAdmin: authClaims.isAdmin,
-      barId: payload.barId,
-      subscriptionStatus: payload.subscriptionStatus,
-      subscriptionPlan: payload.subscriptionPlan,
-      qrEnabled: payload.qrEnabled,
-      promoEnabled: payload.promoEnabled,
-    };
   }
 }
