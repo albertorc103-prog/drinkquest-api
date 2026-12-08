@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { WsException } from '@nestjs/websockets';
 import type { Socket } from 'socket.io';
+import { safeLogJson } from '../common/logging/log-sanitize.util';
 
 /**
  * Filtro específico para `ChatGateway` (`contextType === 'ws'`).
@@ -59,7 +60,7 @@ export class WsGatewayExceptionFilter implements ExceptionFilter {
     }
 
     this.logger.warn(
-      JSON.stringify({
+      safeLogJson({
         event: 'ws_event_rejected',
         pattern,
         code,

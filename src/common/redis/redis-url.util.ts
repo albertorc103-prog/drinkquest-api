@@ -230,7 +230,11 @@ export function attachRedisErrorHandler(
   onError?: (message: string) => void,
 ): void {
   client.on('error', (err: unknown) => {
-    const message = err instanceof Error ? err.message : 'unknown';
+    const raw = err instanceof Error ? err.message : 'unknown';
+    // Evitar volcar URLs con credenciales que a veces aparecen en mensajes ioredis.
+    const message = raw
+      .replace(/\b(?:redis|rediss):\/\/[^\s"']+/gi, '[REDACTED]')
+      .replace(/AUTH\s+\S+/gi, 'AUTH [REDACTED]');
     if (onError) {
       onError(message);
       return;

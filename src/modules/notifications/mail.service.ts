@@ -1,6 +1,10 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as nodemailer from 'nodemailer';
+import {
+  redactSensitiveString,
+  sanitizeErrorForLog,
+} from '../../common/logging/log-sanitize.util';
 
 function cleanSecret(raw: string | undefined | null): string | undefined {
   if (!raw) return undefined;
@@ -49,15 +53,12 @@ export class MailService implements OnModuleInit {
 
       this.logger.log(
         `Mail bootstrap: enabled=true hasBrevoKey=${Boolean(this.brevoApiKey)} ` +
-          `brevoKeyPrefix=${this.brevoApiKey?.slice(0, 12) ?? 'none'} ` +
-          `brevoKeyLen=${this.brevoApiKey?.length ?? 0} ` +
-          `hasSmtpHost=${Boolean(host)} from=${from}`,
+          `hasSmtpHost=${Boolean(host)} hasFrom=${Boolean(from)}`,
       );
 
       if (this.brevoApiKey && !this.brevoApiKey.startsWith('xkeysib-')) {
         this.logger.warn(
-          'BREVO_API_KEY no empieza por xkeysib- (¿pegaste la clave SMTP xsmtpsib- o una clave MCP?). ' +
-            'Usa Claves API (no SMTP, no MCP).',
+          'BREVO_API_KEY no empieza por xkeysib- (posible clave SMTP/MCP). Usa Claves API (no SMTP, no MCP).',
         );
       }
 
@@ -151,11 +152,12 @@ export class MailService implements OnModuleInit {
           if (res.ok) return true;
           const body = await res.text().catch(() => '');
           this.logger.warn(
-            `Brevo API verify failed (${url}): HTTP ${res.status} ${body.slice(0, 300)}`,
+            `Brevo API verify failed: HTTP ${res.status} body=${redactSensitiveString(body.slice(0, 200))}`,
           );
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.logger.warn(`Brevo API verify failed (${url}): ${message}`);
+          this.logger.warn(
+            `Brevo API verify failed: ${sanitizeErrorForLog(err).message}`,
+          );
         }
       }
       return false;
@@ -165,8 +167,7 @@ export class MailService implements OnModuleInit {
       await this.transporter.verify();
       return true;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`SMTP verify failed: ${message}`);
+      this.logger.warn(`SMTP verify failed: ${sanitizeErrorForLog(err).message}`);
       return false;
     }
   }
@@ -196,8 +197,9 @@ export class MailService implements OnModuleInit {
   /** No bloquea la petición HTTP; errores solo en logs. */
   dispatchEmailVerification(to: string, token: string): void {
     void this.sendEmailVerification(to, token).catch((err) => {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`Async verification email failed (${to}): ${message}`);
+      this.logger.warn(
+        `Async verification email failed: ${sanitizeErrorForLog(err).message}`,
+      );
     });
   }
 
@@ -251,10 +253,11 @@ export class MailService implements OnModuleInit {
         subject,
         text,
       });
-      this.logger.log(`SMTP sent to ${to} (${subject}) id=${info.messageId ?? 'n/a'}`);
+      this.logger.log(
+        `SMTP sent subject=${redactSensitiveString(subject)} id=${info.messageId ?? 'n/a'}`,
+      );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`SMTP send failed (${to}, ${subject}): ${message}`);
+      this.logger.warn(`SMTP send failed: ${sanitizeErrorForLog(err).message}`);
       throw err;
     }
   }
@@ -286,17 +289,20 @@ export class MailService implements OnModuleInit {
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       this.logger.warn(
-        `Brevo API send failed (${to}, ${subject}): HTTP ${res.status} ${body}. ` +
-          `Revisa BREVO_API_KEY, IP autorizada en Brevo y que SMTP_FROM=${senderEmail} esté verificado en Remitentes.`,
+        `Brevo API send failed: HTTP ${res.status} ` +
+          `body=${redactSensitiveString(body.slice(0, 200))}. ` +
+          'Revisa BREVO_API_KEY, IP autorizada y remitente verificado en Brevo.',
       );
-      throw new Error(this.formatBrevoErrorForUser(res.status, body, senderEmail));
+      throw new Error(this.formatBrevoErrorForUser(res.status, body));
     }
     const data = (await res.json().catch(() => ({}))) as { messageId?: string };
-    this.logger.log(`Brevo API sent to ${to} (${subject}) id=${data.messageId ?? 'n/a'}`);
+    this.logger.log(
+      `Brevo API sent subject=${redactSensitiveString(subject)} id=${data.messageId ?? 'n/a'}`,
+    );
   }
 
-  /** Mensaje seguro para mostrar en la app (sin JSON ni detalles de Brevo). */
-  private formatBrevoErrorForUser(status: number, body: string, senderEmail: string): string {
+  /** Mensaje seguro para mostrar en la app (sin JSON, emails ni detalles de Brevo). */
+  private formatBrevoErrorForUser(status: number, body: string): string {
     const lower = body.toLowerCase();
     if (lower.includes('unrecognized ip') || lower.includes('ip address')) {
       return (
@@ -312,9 +318,7 @@ export class MailService implements OnModuleInit {
       lower.includes('not verified') ||
       lower.includes('invalid from')
     ) {
-      return (
-        `No se pudo enviar desde ${senderEmail}. Si el problema continúa, contacta soporte.`
-      );
+      return 'No se pudo enviar el correo (remitente). Si el problema continúa, contacta soporte.';
     }
     return 'No se pudo enviar el correo. Intenta de nuevo en unos minutos o revisa spam.';
   }

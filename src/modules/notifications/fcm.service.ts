@@ -1,4 +1,5 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { sanitizeErrorForLog } from '../../common/logging/log-sanitize.util';
 import { PrismaService } from '../../database/prisma.service';
 
 export type FcmSendOptions = {
@@ -70,7 +71,7 @@ export class FcmService implements OnModuleInit {
       this.logger.log('FCM inicializado (firebase-admin)');
     } catch (err) {
       this.logger.error(
-        `No se pudo inicializar FCM: ${err instanceof Error ? err.message : String(err)}`,
+        `No se pudo inicializar FCM: ${sanitizeErrorForLog(err).message}`,
       );
       this.messaging = null;
     }
@@ -151,7 +152,7 @@ export class FcmService implements OnModuleInit {
       return out;
     } catch (err) {
       this.logger.warn(
-        `FCM: no se pudieron cargar tokens vinculados (${err instanceof Error ? err.message : String(err)})`,
+        `FCM: no se pudieron cargar tokens vinculados (${sanitizeErrorForLog(err).message})`,
       );
       return [];
     }
@@ -211,9 +212,7 @@ export class FcmService implements OnModuleInit {
         this.logger.log(`FCM: eliminados ${staleIds.length} tokens inválidos`);
       }
     } catch (err) {
-      this.logger.warn(
-        `FCM send falló: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      this.logger.warn(`FCM send falló: ${sanitizeErrorForLog(err).message}`);
     }
   }
 }

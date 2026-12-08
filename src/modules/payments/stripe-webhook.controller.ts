@@ -10,6 +10,7 @@ import {
 import { ApiExcludeController } from '@nestjs/swagger';
 import { Request } from 'express';
 import Stripe from 'stripe';
+import { sanitizeErrorForLog } from '../../common/logging/log-sanitize.util';
 import {
   StripeOwnershipError,
   claimedBarIdFromCheckoutSession,
@@ -46,7 +47,7 @@ export class StripeWebhookController {
     try {
       event = client.webhooks.constructEvent(rawBody, signature, secret);
     } catch (err) {
-      this.logger.warn(`Firma webhook inválida: ${(err as Error).message}`);
+      this.logger.warn(`Firma webhook inválida: ${sanitizeErrorForLog(err).message}`);
       return { received: false };
     }
 

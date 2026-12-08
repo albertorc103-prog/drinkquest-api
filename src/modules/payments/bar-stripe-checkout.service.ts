@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type Stripe from 'stripe';
+import { sanitizeErrorForLog } from '../../common/logging/log-sanitize.util';
 import { PrismaService } from '../../database/prisma.service';
 import { BarAccessStateService } from '../subscriptions/bar-access-state.service';
 import { normalizeSubscriptionPlan } from '../subscriptions/subscription-plan.util';
@@ -141,7 +142,7 @@ export class BarStripeCheckoutService {
           JSON.stringify({
             event: 'stripe_sync_session_unreadable',
             barId: bar.id,
-            error: (err as Error).message,
+            error: sanitizeErrorForLog(err).message,
           }),
         );
       }

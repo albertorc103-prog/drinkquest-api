@@ -16,6 +16,7 @@ import {
   sessionAuditFingerprint,
   userAccountAdvisoryLockKey,
 } from '../../common/auth/session-security.util';
+import { sanitizeErrorForLog } from '../../common/logging/log-sanitize.util';
 import { RealtimeHub } from '../../common/realtime/realtime-hub.service';
 import { PrismaService } from '../../database/prisma.service';
 import {
@@ -150,7 +151,7 @@ export class AuthService {
       this.logger.warn(
         JSON.stringify({
           event: 'auth_login_failed',
-          emailHash: sha256(normalized).slice(0, 12),
+          // Sin email ni emailHash: el hash no es anonimización irreversible.
         }),
       );
       throw new UnauthorizedException('Credenciales incorrectas');
@@ -523,7 +524,7 @@ export class AuthService {
 
     if (!this.mail.isConfigured()) {
       this.logger.warn(
-        `Forgot-password: token creado para ${user.email} pero SMTP no está configurado (MAIL_ENABLED/SMTP_*). El correo no se enviará.`,
+        `Forgot-password: token creado userIdHash=${sessionAuditFingerprint(user.id)} pero correo no configurado; no se enviará.`,
       );
       return generic;
     }
@@ -531,8 +532,9 @@ export class AuthService {
     try {
       await this.mail.sendPasswordReset(user.email, token);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`Forgot-password OK but email failed: ${message}`);
+      this.logger.warn(
+        `Forgot-password OK but email failed: ${sanitizeErrorForLog(err).message}`,
+      );
     }
     return generic;
   }
@@ -691,12 +693,11 @@ export class AuthService {
     try {
       await this.mail.sendEmailVerification(user.email, token);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
       this.logger.warn(
         JSON.stringify({
           event: 'resend_verification_failed',
           userIdHash: sessionAuditFingerprint(userId),
-          error: message,
+          error: sanitizeErrorForLog(err).message,
         }),
       );
       throw new BadRequestException(
@@ -714,14 +715,15 @@ export class AuthService {
       const token = await this.createVerificationToken(userId);
       if (!this.mail.isConfigured()) {
         this.logger.warn(
-          `Verification token created for ${email} but mail is not configured; user can resend later.`,
+          `Verification token created userIdHash=${sessionAuditFingerprint(userId)} but mail is not configured; user can resend later.`,
         );
         return;
       }
       this.mail.dispatchEmailVerification(email, token);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`Register OK but verification token failed: ${message}`);
+      this.logger.warn(
+        `Register OK but verification token failed: ${sanitizeErrorForLog(err).message}`,
+      );
     }
   }
 

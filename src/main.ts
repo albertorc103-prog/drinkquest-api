@@ -9,7 +9,11 @@ import helmet from 'helmet';
 import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { AppModule } from './app.module';
 import { ConfigurableIoAdapter } from './common/adapters/configurable-io.adapter';
+import { installConsoleLogSanitizer } from './common/logging/log-sanitize.util';
 import { buildCorsOptions } from './common/utils/cors.util';
+
+// SEC-7A-12: sanitiza console.* antes de Winston (errores de arranque / bootstrap).
+installConsoleLogSanitizer();
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, {

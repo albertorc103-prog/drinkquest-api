@@ -182,7 +182,7 @@ export class StorageService {
       this.logger.warn(
         JSON.stringify({
           event: 'storage_delete_failed',
-          key,
+          folder: key.split('/')[0] ?? 'unknown',
           error: err instanceof Error ? err.message : 'unknown',
         }),
       );
