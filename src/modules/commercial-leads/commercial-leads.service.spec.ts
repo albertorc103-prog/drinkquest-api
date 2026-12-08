@@ -1,4 +1,8 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   CommercialLeadNotifyStatus,
   CommercialLeadPlanInterest,
@@ -196,14 +200,31 @@ describe('CommercialLeadsService (Fase 4.1)', () => {
     expect(prisma.commercialLead.create).not.toHaveBeenCalled();
   });
 
-  it('9. idempotencia por Idempotency-Key → un solo create', async () => {
+  it('9. misma Idempotency-Key + mismo contenido → replay sin create', async () => {
     await service.submitPublic(validDto(), 'client-key-1');
     prisma.commercialLead.create.mockClear();
-    await service.submitPublic(validDto({ establishmentName: 'Otro Bar Distinto' }), 'client-key-1');
+    await expect(service.submitPublic(validDto(), 'client-key-1')).resolves.toEqual({
+      received: true,
+    });
     expect(prisma.commercialLead.create).not.toHaveBeenCalled();
   });
 
-  it('10. concurrencia P2002 → received sin lanzar', async () => {
+  it('9b. misma Idempotency-Key + contenido distinto → 409 genérico (SEC-7A-15)', async () => {
+    await service.submitPublic(validDto(), 'client-key-conflict');
+    prisma.commercialLead.create.mockClear();
+    await expect(
+      service.submitPublic(
+        validDto({ establishmentName: 'Otro Bar Distinto' }),
+        'client-key-conflict',
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.commercialLead.create).not.toHaveBeenCalled();
+  });
+
+  it('10. concurrencia P2002 mismo contenido → received sin correo extra', async () => {
+    await service.submitPublic(validDto(), 'race-key');
+    prisma.commercialLead.create.mockClear();
+    mail.sendOperationalEmail.mockClear();
     prisma.$transaction.mockRejectedValueOnce(
       new Prisma.PrismaClientKnownRequestError('unique', {
         code: 'P2002',
@@ -213,6 +234,7 @@ describe('CommercialLeadsService (Fase 4.1)', () => {
     await expect(service.submitPublic(validDto(), 'race-key')).resolves.toEqual({
       received: true,
     });
+    expect(mail.sendOperationalEmail).not.toHaveBeenCalled();
   });
 
   it('11. persistencia: campos clave guardados', async () => {

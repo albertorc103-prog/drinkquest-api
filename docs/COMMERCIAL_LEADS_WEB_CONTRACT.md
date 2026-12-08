@@ -116,6 +116,7 @@ La respuesta pública **nunca** incluye: id de lead, email, teléfono, estado co
 |------|------|
 | `200` / `201` | Recibido (incluye honeypot silencioso e idempotencia/dedupe) |
 | `400` | Validación: campos, plan, consentimiento, longitudes, Idempotency-Key inválido |
+| `409` | Misma `Idempotency-Key` con contenido normalizado distinto (SEC-7A-15); mensaje genérico sin PII |
 | `429` | Rate limit superado |
 | `500` | Error interno (sin filtrar PII en cuerpo) |
 
@@ -137,11 +138,13 @@ La respuesta pública **nunca** incluye: id de lead, email, teléfono, estado co
 
 ## 8. Idempotencia
 
-1. Si el cliente envía `Idempotency-Key` y ya existe un lead con esa clave → `{ received: true }` sin crear otro.
-2. Si no hay header, el servidor usa hash diario del contenido (email + establecimiento + contacto + teléfono + plan + ciudad).
-3. Además, dedupe diario por `email + establishmentName` (UTC day): un segundo envío el mismo día con distinto contenido no crea un segundo registro.
+1. Si el cliente envía `Idempotency-Key` y ya existe un lead con esa clave **y el mismo fingerprint de contenido normalizado** → `{ received: true }` sin crear otro ni reenviar correo (SEC-7A-15).
+2. Misma clave con contenido normalizado distinto → `409` genérico (`Conflicto de idempotencia.`); no expone la solicitud original ni permite sobrescritura.
+3. Si no hay header, el servidor usa hash diario del contenido (email + establecimiento + contacto + teléfono + plan + ciudad).
+4. Además, dedupe diario por `email + establishmentName` (UTC day): un segundo envío el mismo día con distinta clave no crea un segundo registro.
+5. Fingerprint recomputable desde campos persistidos (compatible con registros legacy; sin columna extra).
 
-Carreras concurrentes (`P2002` / advisory lock) se tratan como éxito idempotente.
+Carreras concurrentes (`P2002` / advisory lock ordenado idem+dedupe) revalidan fingerprint; mismo contenido → `{ received: true }`; distinto → `409`.
 
 ---
 

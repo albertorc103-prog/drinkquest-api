@@ -74,7 +74,7 @@ function createInMemoryRedisCluster() {
 
     const client = {
       options: { db: 0 },
-      set: jest.fn(async (key: string, val: string) => {
+      set: jest.fn(async (key: string, val: string, ..._args: unknown[]) => {
         if (redisDown) throw new Error('redis down');
         kv.set(key, val);
         return 'OK';
@@ -83,11 +83,27 @@ function createInMemoryRedisCluster() {
         if (redisDown) throw new Error('redis down');
         return kv.get(key) ?? null;
       }),
-      del: jest.fn(async (key: string) => {
+      del: jest.fn(async (...keys: string[]) => {
         if (redisDown) throw new Error('redis down');
-        const hadKv = kv.delete(key);
-        const hadSet = sets.delete(key);
-        return hadKv || hadSet ? 1 : 0;
+        let n = 0;
+        for (const key of keys) {
+          const hadKv = kv.delete(key);
+          const hadSet = sets.delete(key);
+          if (hadKv || hadSet) n += 1;
+        }
+        return n;
+      }),
+      exists: jest.fn(async (...keys: string[]) => {
+        if (redisDown) throw new Error('redis down');
+        let n = 0;
+        for (const key of keys) {
+          if (kv.has(key) || sets.has(key)) n += 1;
+        }
+        return n;
+      }),
+      expire: jest.fn(async (_key: string, _seconds: number) => {
+        if (redisDown) throw new Error('redis down');
+        return 1;
       }),
       sadd: jest.fn(async (key: string, ...members: string[]) => {
         if (redisDown) throw new Error('redis down');
@@ -116,6 +132,43 @@ function createInMemoryRedisCluster() {
       scard: jest.fn(async (key: string) => {
         if (redisDown) throw new Error('redis down');
         return sets.get(key)?.size ?? 0;
+      }),
+      smembers: jest.fn(async (key: string) => {
+        if (redisDown) throw new Error('redis down');
+        return [...(sets.get(key) ?? new Set<string>())];
+      }),
+      pipeline: jest.fn(() => {
+        const ops: Array<() => Promise<[Error | null, unknown]>> = [];
+        const pipe = {
+          exists: (key: string) => {
+            ops.push(async () => {
+              try {
+                const n = await client.exists(key);
+                return [null, n] as [Error | null, unknown];
+              } catch (e) {
+                return [e as Error, null];
+              }
+            });
+            return pipe;
+          },
+          scard: (key: string) => {
+            ops.push(async () => {
+              try {
+                const n = await client.scard(key);
+                return [null, n] as [Error | null, unknown];
+              } catch (e) {
+                return [e as Error, null];
+              }
+            });
+            return pipe;
+          },
+          exec: async () => {
+            const out: Array<[Error | null, unknown]> = [];
+            for (const op of ops) out.push(await op());
+            return out;
+          },
+        };
+        return pipe;
       }),
       publish: jest.fn(async (channel: string, message: string) => {
         if (redisDown) throw new Error('redis publish down');
@@ -501,6 +554,52 @@ describe('FASE 6.3.7B.3 — ChatGateway, RealtimeHub y seguridad de sesiones Web
         expect.objectContaining({ online: false }),
       );
       emitSpy.mockRestore();
+    });
+
+    it('SEC-7A-15: presencia Redis con TTL/marcador; multi-dispositivo y disconnect tardío', async () => {
+      const ctx = buildScenario();
+      const tokenA = await signAccessToken({ sub: USER_A, sv: 1 });
+      const a1 = await ctx.replicaA.connectClient({ id: 'sock-a-ttl-1', authToken: tokenA });
+      const a2 = await ctx.replicaA.connectClient({ id: 'sock-a-ttl-2', authToken: tokenA });
+      expect(a1.accepted).toBe(true);
+      expect(a2.accepted).toBe(true);
+
+      const setKey = `online:${USER_A}`;
+      expect(ctx.redisCluster.sets.get(setKey)?.has('sock-a-ttl-1')).toBe(true);
+      expect(ctx.redisCluster.sets.get(setKey)?.has('sock-a-ttl-2')).toBe(true);
+      expect(ctx.redisCluster.kv.get(`online_sock:${USER_A}:sock-a-ttl-1`)).toBe('1');
+      expect(ctx.redisCluster.kv.get(`online_sock:${USER_A}:sock-a-ttl-2`)).toBe('1');
+
+      a1.socket.disconnect();
+      await ctx.replicaA.gateway.handleDisconnect(a1.socket);
+      expect(ctx.redisCluster.sets.get(setKey)?.has('sock-a-ttl-1')).toBe(false);
+      expect(ctx.redisCluster.sets.get(setKey)?.has('sock-a-ttl-2')).toBe(true);
+      expect(ctx.dbUsers.get(USER_A)!.isOnline).toBe(true);
+
+      // Disconnect tardío del socket ya limpiado no tumba la sesión nueva.
+      await ctx.replicaA.gateway.handleDisconnect(a1.socket);
+      expect(ctx.redisCluster.sets.get(setKey)?.has('sock-a-ttl-2')).toBe(true);
+      expect(ctx.dbUsers.get(USER_A)!.isOnline).toBe(true);
+    });
+
+    it('SEC-7A-15: JWT expirado no renueva presencia; limpia timer', async () => {
+      const ctx = buildScenario();
+      const tokenA = await signAccessToken({ sub: USER_A, sv: 1 });
+      const res = await ctx.replicaA.connectClient({ id: 'sock-exp-renew', authToken: tokenA });
+      expect(res.accepted).toBe(true);
+
+      const gateway = ctx.replicaA.gateway as any;
+      const state = gateway.socketStates.get(res.socket);
+      expect(state?.presenceRenewTimer).toBeDefined();
+
+      state.tokenExp = Math.floor(Date.now() / 1000) - 10;
+      const redisSet = gateway.redis.client.set as jest.Mock;
+      redisSet.mockClear();
+
+      await gateway.renewPresenceSafe(res.socket, state);
+
+      expect(state.presenceRenewTimer).toBeUndefined();
+      expect(redisSet).not.toHaveBeenCalled();
     });
   });
 

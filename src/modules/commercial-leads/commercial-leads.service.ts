@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -21,8 +22,10 @@ import {
 } from './commercial-lead.constants';
 import {
   advisoryLockKey,
+  buildCommercialLeadFingerprint,
   buildContentIdempotencyKey,
   buildDedupeKey,
+  fingerprintFromStoredLead,
   mapPlanInterest,
   normalizeEmail,
   normalizePhone,
@@ -31,6 +34,8 @@ import { AdminListCommercialLeadsQueryDto } from './dto/admin-commercial-lead.dt
 import { CreateCommercialLeadDto } from './dto/create-commercial-lead.dto';
 
 export type PublicCommercialLeadResult = { received: true };
+
+const IDEMPOTENCY_CONFLICT_MESSAGE = 'Conflicto de idempotencia.';
 
 @Injectable()
 export class CommercialLeadsService {
@@ -45,6 +50,7 @@ export class CommercialLeadsService {
   /**
    * Alta pública. Nunca crea BAR/suscripción.
    * Respuesta pública uniforme (sin IDs ni PII).
+   * SEC-7A-15: Idempotency-Key ligada a fingerprint de contenido normalizado.
    */
   async submitPublic(
     dto: CreateCommercialLeadDto,
@@ -98,27 +104,53 @@ export class CommercialLeadsService {
             cityState,
           });
 
+    const requestFingerprint = buildCommercialLeadFingerprint({
+      email,
+      establishmentName,
+      contactName,
+      phone,
+      cityState,
+      planInterest,
+      establishmentType,
+      socialLinks,
+      comments,
+    });
+
     const dedupeKey = buildDedupeKey(email, establishmentName);
-    const lockKey = advisoryLockKey(dedupeKey);
+    const idemLock = advisoryLockKey(`idem:${idempotencyKey}`);
+    const dedupeLock = advisoryLockKey(`dedupe:${dedupeKey}`);
+    const lockA = Math.min(idemLock, dedupeLock);
+    const lockB = Math.max(idemLock, dedupeLock);
     const now = new Date();
 
     let createdNew = false;
     let leadId: string | null = null;
+    let branch: 'created' | 'idempotent_replay' | 'deduped' = 'created';
 
     try {
       const lead = await this.prisma.$transaction(
         async (tx) => {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockKey})`;
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockA})`;
+          if (lockB !== lockA) {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockB})`;
+          }
 
           const byIdem = await tx.commercialLead.findUnique({
             where: { idempotencyKey },
           });
-          if (byIdem) return byIdem;
+          if (byIdem) {
+            this.assertIdempotencyFingerprint(byIdem, requestFingerprint, idempotencyKey);
+            branch = 'idempotent_replay';
+            return byIdem;
+          }
 
           const byDedupe = await tx.commercialLead.findUnique({
             where: { dedupeKey },
           });
-          if (byDedupe) return byDedupe;
+          if (byDedupe) {
+            branch = 'deduped';
+            return byDedupe;
+          }
 
           const created = await tx.commercialLead.create({
             data: {
@@ -142,18 +174,29 @@ export class CommercialLeadsService {
             },
           });
           createdNew = true;
+          branch = 'created';
           return created;
         },
         { timeout: 15_000 },
       );
       leadId = lead.id;
     } catch (err) {
+      if (err instanceof ConflictException) throw err;
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-        // Carrera concurrente: tratar como idempotente.
-        return { received: true };
+        return this.resolveUniqueRace(idempotencyKey, dedupeKey, requestFingerprint);
       }
       throw err;
     }
+
+    this.logger.log(
+      JSON.stringify({
+        event: 'commercial_lead_submit',
+        branch,
+        idempotencyKeyHash: this.hashOpaque(idempotencyKey),
+        fingerprintHash: requestFingerprint.slice(0, 12),
+        leadIdHash: leadId ? this.hashId(leadId) : undefined,
+      }),
+    );
 
     if (createdNew && leadId) {
       await this.tryNotifyNewLead(leadId);
@@ -318,7 +361,89 @@ export class CommercialLeadsService {
     }
   }
 
+  /**
+   * Carrera P2002: relee por clave y aplica la misma política de fingerprint.
+   * Sin exponer datos de la solicitud original.
+   */
+  private async resolveUniqueRace(
+    idempotencyKey: string,
+    dedupeKey: string,
+    requestFingerprint: string,
+  ): Promise<PublicCommercialLeadResult> {
+    const byIdem = await this.prisma.commercialLead.findUnique({
+      where: { idempotencyKey },
+    });
+    if (byIdem) {
+      this.assertIdempotencyFingerprint(byIdem, requestFingerprint, idempotencyKey);
+      this.logger.log(
+        JSON.stringify({
+          event: 'commercial_lead_submit',
+          branch: 'idempotent_replay_race',
+          idempotencyKeyHash: this.hashOpaque(idempotencyKey),
+          fingerprintHash: requestFingerprint.slice(0, 12),
+        }),
+      );
+      return { received: true };
+    }
+
+    const byDedupe = await this.prisma.commercialLead.findUnique({
+      where: { dedupeKey },
+    });
+    if (byDedupe) {
+      this.logger.log(
+        JSON.stringify({
+          event: 'commercial_lead_submit',
+          branch: 'deduped_race',
+          idempotencyKeyHash: this.hashOpaque(idempotencyKey),
+        }),
+      );
+      return { received: true };
+    }
+
+    // Carrera irresoluble rara: no duplicar correo; respuesta uniforme.
+    this.logger.warn(
+      JSON.stringify({
+        event: 'commercial_lead_submit',
+        branch: 'unique_race_unresolved',
+        idempotencyKeyHash: this.hashOpaque(idempotencyKey),
+      }),
+    );
+    return { received: true };
+  }
+
+  private assertIdempotencyFingerprint(
+    existing: {
+      email: string;
+      establishmentName: string;
+      contactName: string;
+      phone: string;
+      cityState: string;
+      planInterest: string;
+      establishmentType?: string | null;
+      socialLinks?: string | null;
+      comments?: string | null;
+    },
+    requestFingerprint: string,
+    idempotencyKey: string,
+  ): void {
+    const storedFp = fingerprintFromStoredLead(existing);
+    if (storedFp === requestFingerprint) return;
+
+    this.logger.warn(
+      JSON.stringify({
+        event: 'commercial_lead_idempotency_conflict',
+        idempotencyKeyHash: this.hashOpaque(idempotencyKey),
+        fingerprintHash: requestFingerprint.slice(0, 12),
+      }),
+    );
+    throw new ConflictException(IDEMPOTENCY_CONFLICT_MESSAGE);
+  }
+
   private hashId(id: string): string {
     return createHash('sha256').update(id).digest('hex').slice(0, 12);
+  }
+
+  private hashOpaque(value: string): string {
+    return createHash('sha256').update(value).digest('hex').slice(0, 12);
   }
 }

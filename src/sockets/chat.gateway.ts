@@ -31,6 +31,13 @@ import {
   shouldDisconnectSocketForFamily,
 } from '../common/auth/session-security.util';
 import {
+  clearUserOnline,
+  markSocketOnline,
+  PRESENCE_RENEW_INTERVAL_MS,
+  removeSocketOnline,
+  renewSocketOnline,
+} from '../common/realtime/online-presence.util';
+import {
   leaveAllManagedRooms,
   RecipientValidationResult,
   RealtimeHub,
@@ -74,6 +81,8 @@ export interface SocketSessionState {
   pendingEvents: number;
   eventTail: Promise<void>;
   expiryTimer?: ReturnType<typeof setTimeout>;
+  /** Renueva TTL de presencia Redis; no es revocación de sesión. */
+  presenceRenewTimer?: ReturnType<typeof setInterval>;
 }
 
 interface WsHandshakeError extends Error {
@@ -267,7 +276,8 @@ export class ChatGateway
       await this.users.setOnline(state.userId, true);
 
       try {
-        await this.redis.client.sadd(`online:${state.userId}`, client.id);
+        await markSocketOnline(this.redis.client, state.userId, client.id);
+        this.schedulePresenceRenewTimer(client, state);
       } catch (redisErr) {
         this.logger.warn(
           JSON.stringify({
@@ -603,6 +613,9 @@ export class ChatGateway
       });
     }
 
+    // Renovación oportunista de presencia (TTL); no afecta revocación sv/fid.
+    void this.renewPresenceSafe(client, state);
+
     if (state.pendingEvents >= MAX_PENDING_EVENTS_PER_SOCKET) {
       throw new WsException({
         code: 'RATE_LIMITED',
@@ -760,6 +773,43 @@ export class ChatGateway
     state.expiryTimer = timer;
   }
 
+  private schedulePresenceRenewTimer(client: Socket, state: SocketSessionState): void {
+    this.clearPresenceRenewTimer(state);
+    const timer = setInterval(() => {
+      void this.renewPresenceSafe(client, state);
+    }, PRESENCE_RENEW_INTERVAL_MS);
+    timer.unref?.();
+    state.presenceRenewTimer = timer;
+  }
+
+  private async renewPresenceSafe(
+    client: Socket,
+    state: SocketSessionState,
+  ): Promise<void> {
+    // Solo sesiones autenticadas vigentes: vivo + JWT no expirado.
+    // Familias/sv revocados marcan `state.revoked` → isSocketAlive false.
+    if (
+      !this.isSocketAlive(client, state) ||
+      !client.id ||
+      !Number.isFinite(state.tokenExp) ||
+      state.tokenExp * 1000 <= Date.now()
+    ) {
+      this.clearPresenceRenewTimer(state);
+      return;
+    }
+    try {
+      await renewSocketOnline(this.redis.client, state.userId, client.id);
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'ws_presence_redis_renew_failed',
+          userIdHash: sessionAuditFingerprint(state.userId),
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+    }
+  }
+
   private clearExpiryTimer(state: SocketSessionState | undefined): void {
     if (state?.expiryTimer) {
       clearTimeout(state.expiryTimer);
@@ -767,10 +817,18 @@ export class ChatGateway
     }
   }
 
+  private clearPresenceRenewTimer(state: SocketSessionState | undefined): void {
+    if (state?.presenceRenewTimer) {
+      clearInterval(state.presenceRenewTimer);
+      state.presenceRenewTimer = undefined;
+    }
+  }
+
   private clearClientAuthData(client: Socket | undefined): void {
     if (!client) return;
     const state = this.socketStates.get(client);
     this.clearExpiryTimer(state);
+    this.clearPresenceRenewTimer(state);
     this.socketStates.delete(client);
     leaveAllManagedRooms(client);
     if (client.id) {
@@ -877,7 +935,9 @@ export class ChatGateway
       }
       if (matchingEntries.length === 0 && disconnectedIds.length > 0) {
         try {
-          await this.redis.client.srem(`online:${userId}`, ...disconnectedIds);
+          for (const socketId of disconnectedIds) {
+            await removeSocketOnline(this.redis.client, userId, socketId);
+          }
         } catch (err) {
           this.logger.warn(
             JSON.stringify({
@@ -895,9 +955,10 @@ export class ChatGateway
     // Revocación total (eliminación de cuenta / formato legacy sin versión).
     for (const { state } of matchingEntries) {
       state.presenceCleaned = true;
+      this.clearPresenceRenewTimer(state);
     }
     try {
-      await this.redis.client.del(`online:${userId}`);
+      await clearUserOnline(this.redis.client, userId);
     } catch (err) {
       this.logger.warn(
         JSON.stringify({
@@ -918,13 +979,14 @@ export class ChatGateway
   ): Promise<void> {
     if (state.presenceCleaned) return;
     state.presenceCleaned = true;
+    this.clearPresenceRenewTimer(state);
 
     const userId = state.userId;
     if (!userId) return;
 
     if (client?.id) {
       try {
-        await this.redis.client.srem(`online:${userId}`, client.id);
+        await removeSocketOnline(this.redis.client, userId, client.id);
       } catch (err) {
         this.logger.warn(
           JSON.stringify({
@@ -952,6 +1014,7 @@ export class ChatGateway
       }
     } catch (err) {
       // Fail-closed: sin Redis no afirmamos offline (evita tumbar sesión nueva en otra réplica).
+      // Expiración de presencia ≠ revocación de sesión.
       this.logger.warn(
         JSON.stringify({
           event: 'ws_presence_redis_scard_failed',

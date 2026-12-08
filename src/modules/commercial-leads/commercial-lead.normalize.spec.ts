@@ -1,8 +1,10 @@
 import { BadRequestException } from '@nestjs/common';
 import { CommercialLeadPlanInterest } from '@prisma/client';
 import {
+  buildCommercialLeadFingerprint,
   buildContentIdempotencyKey,
   buildDedupeKey,
+  fingerprintFromStoredLead,
   mapPlanInterest,
   normalizeEmail,
   normalizePhone,
@@ -67,5 +69,50 @@ describe('commercial-lead.normalize', () => {
   it('respeta límite de email', () => {
     const long = `${'a'.repeat(COMMERCIAL_LEAD_LIMITS.email)}@x.co`;
     expect(() => normalizeEmail(long)).toThrow(BadRequestException);
+  });
+
+  it('fingerprint es estable bajo normalización y diverge con contenido distinto', () => {
+    const a = buildCommercialLeadFingerprint({
+      email: 'A@B.CO',
+      establishmentName: ' Bar X ',
+      contactName: 'Ana',
+      phone: '5512345678',
+      cityState: 'CDMX',
+      planInterest: CommercialLeadPlanInterest.EXPLORER,
+      comments: 'Hola',
+    });
+    const b = buildCommercialLeadFingerprint({
+      email: 'a@b.co',
+      establishmentName: 'bar x',
+      contactName: 'ana',
+      phone: '5512345678',
+      cityState: 'cdmx',
+      planInterest: 'explorer',
+      comments: 'hola',
+    });
+    expect(a).toBe(b);
+    expect(a).toHaveLength(64);
+
+    const c = buildCommercialLeadFingerprint({
+      email: 'a@b.co',
+      establishmentName: 'bar x',
+      contactName: 'ana',
+      phone: '5512345678',
+      cityState: 'cdmx',
+      planInterest: 'explorer',
+      comments: 'otro mensaje',
+    });
+    expect(c).not.toBe(a);
+
+    const fromStored = fingerprintFromStoredLead({
+      email: 'a@b.co',
+      establishmentName: 'bar x',
+      contactName: 'ana',
+      phone: '5512345678',
+      cityState: 'cdmx',
+      planInterest: 'EXPLORER',
+      comments: 'Hola',
+    });
+    expect(fromStored).toBe(a);
   });
 });

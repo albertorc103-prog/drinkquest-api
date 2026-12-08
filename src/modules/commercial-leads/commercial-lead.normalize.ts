@@ -83,7 +83,52 @@ export function buildContentIdempotencyKey(parts: {
   return `auto:${createHash('sha256').update(material).digest('hex')}`;
 }
 
-export function advisoryLockKey(dedupeKey: string): number {
-  const hex = createHash('sha256').update(`commercial-lead:${dedupeKey}`).digest('hex').slice(0, 8);
+/**
+ * SEC-7A-15: huella canónica del contenido comercial normalizado.
+ * No incluye PII en claro en logs; solo el hex SHA-256.
+ * Recomputable desde filas legacy (sin columna fingerprint).
+ */
+export function buildCommercialLeadFingerprint(parts: {
+  email: string;
+  establishmentName: string;
+  contactName: string;
+  phone: string;
+  cityState: string;
+  planInterest: string;
+  establishmentType?: string | null;
+  socialLinks?: string | null;
+  comments?: string | null;
+}): string {
+  const material = [
+    parts.email.trim().toLowerCase(),
+    parts.establishmentName.trim().toLowerCase(),
+    parts.contactName.trim().toLowerCase(),
+    parts.phone.trim(),
+    parts.cityState.trim().toLowerCase(),
+    String(parts.planInterest).trim().toLowerCase(),
+    (parts.establishmentType ?? '').trim().toLowerCase(),
+    (parts.socialLinks ?? '').trim().toLowerCase(),
+    (parts.comments ?? '').trim().toLowerCase(),
+  ].join('\u001f');
+  return createHash('sha256').update(material).digest('hex');
+}
+
+/** Fingerprint desde fila persistida (legacy o nueva). */
+export function fingerprintFromStoredLead(lead: {
+  email: string;
+  establishmentName: string;
+  contactName: string;
+  phone: string;
+  cityState: string;
+  planInterest: string;
+  establishmentType?: string | null;
+  socialLinks?: string | null;
+  comments?: string | null;
+}): string {
+  return buildCommercialLeadFingerprint(lead);
+}
+
+export function advisoryLockKey(material: string): number {
+  const hex = createHash('sha256').update(`commercial-lead:${material}`).digest('hex').slice(0, 8);
   return Number.parseInt(hex, 16) | 0;
 }
