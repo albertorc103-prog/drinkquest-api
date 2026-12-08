@@ -8,6 +8,7 @@ import {
   UnregisterDeviceTokenDto,
 } from './dto/device-token.dto';
 import { UpdateNotificationPreferencesDto } from './dto/notification-preferences.dto';
+import { MarkCategoryReadDto } from './dto/mark-category-read.dto';
 import { NotificationsService } from './notifications.service';
 
 @ApiTags('notifications')
@@ -80,9 +81,9 @@ export class NotificationsController {
   @Post('read-category')
   markCategoryRead(
     @CurrentUser() user: JwtPayload,
-    @Body() body: { category?: string },
+    @Body() body: MarkCategoryReadDto,
   ) {
-    const raw = String(body?.category ?? '').toLowerCase();
+    const raw = String(body.category ?? '').toLowerCase();
     const category =
       raw === 'promotions' || raw === 'promos'
         ? 'promotions'

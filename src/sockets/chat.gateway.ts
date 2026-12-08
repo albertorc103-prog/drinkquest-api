@@ -5,6 +5,8 @@ import {
   OnModuleDestroy,
   OnModuleInit,
   UseFilters,
+  UsePipes,
+  ValidationPipe,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -37,6 +39,14 @@ import { RedisService } from '../common/redis/redis.service';
 import { ChatService } from '../modules/chat/chat.service';
 import { FriendsService } from '../modules/friends/friends.service';
 import { UsersService } from '../modules/users/users.service';
+import {
+  JoinRoomDto,
+  ReadMessageWsDto,
+  ReadRoomDto,
+  SendMessageWsDto,
+  ToggleReactionWsDto,
+  TypingDto,
+} from './dto/chat-gateway.dto';
 import { WsGatewayExceptionFilter } from './ws-gateway-exception.filter';
 
 const VALID_ROLES = new Set<string>(Object.values(Role));
@@ -72,6 +82,14 @@ function createWsHandshakeError(code: string, message: string): WsHandshakeError
 
 /** CORS de Socket.IO se configura en ConfigurableIoAdapter (main.ts) desde CORS_ORIGINS. */
 @UseFilters(WsGatewayExceptionFilter)
+@UsePipes(
+  new ValidationPipe({
+    whitelist: true,
+    forbidNonWhitelisted: true,
+    transform: true,
+    transformOptions: { enableImplicitConversion: true },
+  }),
+)
 @WebSocketGateway({ namespace: '/chat' })
 export class ChatGateway
   implements
@@ -286,9 +304,9 @@ export class ChatGateway
   }
 
   @SubscribeMessage('join_room')
-  async joinRoom(@ConnectedSocket() client: Socket, @MessageBody() body: { roomId: string }) {
+  async joinRoom(@ConnectedSocket() client: Socket, @MessageBody() body: JoinRoomDto) {
     return this.executeProtectedEvent(client, 'join_room', async (state) => {
-      const roomId = this.requireNonEmptyString(body?.roomId, 'roomId');
+      const roomId = body.roomId;
       try {
         await this.chat.assertParticipant(roomId, state.userId);
       } catch {
@@ -303,11 +321,10 @@ export class ChatGateway
   @SubscribeMessage('typing')
   async typing(
     @ConnectedSocket() client: Socket,
-    @MessageBody() body: { roomId: string; typing: boolean },
+    @MessageBody() body: TypingDto,
   ) {
     return this.executeProtectedEvent(client, 'typing', async (state) => {
-      const roomId = typeof body?.roomId === 'string' ? body.roomId.trim() : '';
-      if (!roomId) return;
+      const roomId = body.roomId;
       try {
         await this.chat.assertParticipant(roomId, state.userId);
       } catch {
@@ -319,7 +336,7 @@ export class ChatGateway
       client.to(`room:${roomId}`).emit('typing', {
         userId: state.userId,
         roomId,
-        typing: Boolean(body?.typing),
+        typing: body.typing,
       });
     });
   }
@@ -327,18 +344,17 @@ export class ChatGateway
   @SubscribeMessage('send_message')
   async sendMessage(
     @ConnectedSocket() client: Socket,
-    @MessageBody() body: { roomId: string; text?: string; imageUrl?: string; replyToId?: string },
+    @MessageBody() body: SendMessageWsDto,
   ) {
     return this.executeProtectedEvent(client, 'send_message', async (state) => {
-      const roomId = this.requireNonEmptyString(body?.roomId, 'roomId');
       const message = await this.chat.sendMessage(
-        roomId,
+        body.roomId,
         state.userId,
-        body?.text,
-        body?.imageUrl,
+        body.text,
+        body.imageUrl,
         undefined,
         undefined,
-        body?.replyToId,
+        body.replyToId,
       );
       this.assertStillActivePostAwait(client, state);
       return message;
@@ -348,12 +364,10 @@ export class ChatGateway
   @SubscribeMessage('toggle_reaction')
   async toggleReaction(
     @ConnectedSocket() client: Socket,
-    @MessageBody() body: { messageId: string; emoji: string },
+    @MessageBody() body: ToggleReactionWsDto,
   ) {
     return this.executeProtectedEvent(client, 'toggle_reaction', async (state) => {
-      const messageId = this.requireNonEmptyString(body?.messageId, 'messageId');
-      const emoji = this.requireNonEmptyString(body?.emoji, 'emoji');
-      const result = await this.chat.toggleReaction(messageId, state.userId, emoji);
+      const result = await this.chat.toggleReaction(body.messageId, state.userId, body.emoji);
       this.assertStillActivePostAwait(client, state);
       return result;
     });
@@ -362,22 +376,19 @@ export class ChatGateway
   @SubscribeMessage('read_message')
   async readMessage(
     @ConnectedSocket() client: Socket,
-    @MessageBody() body: { messageId: string; roomId: string },
+    @MessageBody() body: ReadMessageWsDto,
   ) {
     return this.executeProtectedEvent(client, 'read_message', async (state) => {
-      const messageId = this.requireNonEmptyString(body?.messageId, 'messageId');
-      const roomId = typeof body?.roomId === 'string' && body.roomId.trim() ? body.roomId.trim() : undefined;
-      await this.chat.markRead(messageId, state.userId, roomId);
+      await this.chat.markRead(body.messageId, state.userId, body.roomId);
       this.assertStillActivePostAwait(client, state);
       return { ok: true };
     });
   }
 
   @SubscribeMessage('read_room')
-  async readRoom(@ConnectedSocket() client: Socket, @MessageBody() body: { roomId: string }) {
+  async readRoom(@ConnectedSocket() client: Socket, @MessageBody() body: ReadRoomDto) {
     return this.executeProtectedEvent(client, 'read_room', async (state) => {
-      const roomId = this.requireNonEmptyString(body?.roomId, 'roomId');
-      const result = await this.chat.markRoomRead(roomId, state.userId);
+      const result = await this.chat.markRoomRead(body.roomId, state.userId);
       this.assertStillActivePostAwait(client, state);
       return result;
     });

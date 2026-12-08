@@ -10,22 +10,11 @@ import { RealtimeHub } from '../../common/realtime/realtime-hub.service';
 import { levelFromTotalXp } from '../../common/utils/level-from-xp.util';
 import { NotificationsService } from '../notifications/notifications.service';
 import { FriendsService } from '../friends/friends.service';
+import { ALLOWED_REACTION_EMOJIS } from './chat-reaction-emojis.constant';
 
 /** Duración máxima de notas de voz (ms). */
 export const CHAT_VOICE_MAX_MS = 30_000;
 const GROUP_MAX_MEMBERS = 40;
-const ALLOWED_REACTION_EMOJIS = new Set([
-  '👍',
-  '❤️',
-  '😂',
-  '😮',
-  '😢',
-  '🔥',
-  '👏',
-  '🍻',
-  '🎉',
-  '💜',
-]);
 
 const messageSenderSelect = {
   id: true,

@@ -17,6 +17,8 @@ import { FeedPostType } from '@prisma/client';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { CreateFeedCommentDto } from './dto/create-feed-comment.dto';
+import { CreateFeedPostDto } from './dto/create-feed-post.dto';
 import { FeedService } from './feed.service';
 
 @ApiTags('feed')
@@ -42,13 +44,7 @@ export class FeedController {
   @ApiBearerAuth()
   create(
     @CurrentUser() user: JwtPayload,
-    @Body()
-    body: {
-      body?: string;
-      imageUrl?: string;
-      taggedBarId?: string;
-      taggedUserIds?: string[];
-    },
+    @Body() body: CreateFeedPostDto,
   ) {
     return this.feed.createPost(
       user.sub,
@@ -120,7 +116,7 @@ export class FeedController {
   comment(
     @CurrentUser() user: JwtPayload,
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
-    @Body() body: { body: string; parentId?: string },
+    @Body() body: CreateFeedCommentDto,
   ) {
     return this.feed.comment(id, user.sub, body.body, body.parentId);
   }

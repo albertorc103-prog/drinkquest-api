@@ -31,7 +31,7 @@ export type CreateMagazineEditorialInput = {
   title: string;
   teaser: string;
   category?: string;
-  imageUrl?: string;
+  imageUrl?: string | null;
   statusBadge?: string;
   etaLabel?: string;
   barId?: string | null;

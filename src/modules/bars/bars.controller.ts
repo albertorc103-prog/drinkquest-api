@@ -12,6 +12,8 @@ import { CreateBarCheckoutDto } from '../payments/dto/create-bar-checkout.dto';
 import { SyncBarSubscriptionDto } from '../payments/dto/sync-bar-subscription.dto';
 import { BarAccessStateService } from '../subscriptions/bar-access-state.service';
 import { isExplorerPlan, normalizeSubscriptionPlan } from '../subscriptions/subscription-plan.util';
+import { SetBarMenuDto } from './dto/set-bar-menu.dto';
+import { UpdateBarProfileDto } from './dto/update-bar-profile.dto';
 import { BarsService } from './bars.service';
 
 @ApiTags('bars')
@@ -67,12 +69,12 @@ export class BarsController {
   }
 
   @Patch('me')
-  update(@CurrentUser() user: JwtPayload, @Body() body: Record<string, unknown>) {
-    return this.bars.updateProfile(user.sub, body);
+  update(@CurrentUser() user: JwtPayload, @Body() body: UpdateBarProfileDto) {
+    return this.bars.updateProfile(user.sub, body as Record<string, unknown>);
   }
 
   @Post('menu')
-  setMenu(@CurrentUser() user: JwtPayload, @Body() body: { drinkId: string; active: boolean; featured?: boolean }) {
+  setMenu(@CurrentUser() user: JwtPayload, @Body() body: SetBarMenuDto) {
     return this.bars.setMenuItem(user.sub, body.drinkId, body.active, body.featured);
   }
 

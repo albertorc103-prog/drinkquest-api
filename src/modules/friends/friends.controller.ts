@@ -13,6 +13,8 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { UsersService } from '../users/users.service';
+import { BlockUserDto } from './dto/block-user.dto';
+import { SendFriendRequestDto } from './dto/send-friend-request.dto';
 import { FriendsService } from './friends.service';
 
 @ApiTags('friends')
@@ -52,7 +54,7 @@ export class FriendsController {
 
   @Post('requests')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
-  send(@CurrentUser() user: JwtPayload, @Body() body: { receiverId: string; message?: string }) {
+  send(@CurrentUser() user: JwtPayload, @Body() body: SendFriendRequestDto) {
     return this.friends.sendRequest(user.sub, body.receiverId, body.message);
   }
 
@@ -73,7 +75,7 @@ export class FriendsController {
 
   @Post('block')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  block(@CurrentUser() user: JwtPayload, @Body() body: { targetId: string }) {
+  block(@CurrentUser() user: JwtPayload, @Body() body: BlockUserDto) {
     return this.friends.block(user.sub, body.targetId);
   }
 

@@ -4,6 +4,11 @@ import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { CreateGroupChatDto } from './dto/create-group-chat.dto';
+import { MarkChatMessageReadDto } from './dto/mark-chat-message-read.dto';
+import { OpenChatRoomDto } from './dto/open-chat-room.dto';
+import { SendChatMessageDto } from './dto/send-chat-message.dto';
+import { ToggleChatReactionDto } from './dto/toggle-chat-reaction.dto';
 import { ChatService } from './chat.service';
 
 @ApiTags('chat')
@@ -24,21 +29,14 @@ export class ChatController {
   }
 
   @Post('rooms')
-  open(@CurrentUser() user: JwtPayload, @Body() body: { friendId: string }) {
+  open(@CurrentUser() user: JwtPayload, @Body() body: OpenChatRoomDto) {
     return this.chat.getOrCreateRoom(user.sub, body.friendId);
   }
 
   @Post('groups')
   createGroup(
     @CurrentUser() user: JwtPayload,
-    @Body()
-    body: {
-      name: string;
-      description?: string;
-      avatarUrl?: string;
-      coverUrl?: string;
-      memberIds: string[];
-    },
+    @Body() body: CreateGroupChatDto,
   ) {
     return this.chat.createGroup(user.sub, body);
   }
@@ -57,14 +55,7 @@ export class ChatController {
   async send(
     @CurrentUser() user: JwtPayload,
     @Param('roomId') roomId: string,
-    @Body()
-    body: {
-      body?: string;
-      imageUrl?: string;
-      audioUrl?: string;
-      audioDurationMs?: number;
-      replyToId?: string;
-    },
+    @Body() body: SendChatMessageDto,
   ) {
     return this.chat.sendMessage(
       roomId,
@@ -81,7 +72,7 @@ export class ChatController {
   toggleReaction(
     @CurrentUser() user: JwtPayload,
     @Param('messageId') messageId: string,
-    @Body() body: { emoji: string },
+    @Body() body: ToggleChatReactionDto,
   ) {
     return this.chat.toggleReaction(messageId, user.sub, body.emoji);
   }
@@ -100,7 +91,7 @@ export class ChatController {
   read(
     @CurrentUser() user: JwtPayload,
     @Param('messageId') messageId: string,
-    @Body() body: { roomId?: string },
+    @Body() body: MarkChatMessageReadDto,
   ) {
     return this.chat.markRead(messageId, user.sub, body.roomId);
   }

@@ -22,6 +22,7 @@ import { HealthService } from '../../common/health/health.service';
 import { AdminService } from './admin.service';
 import { AdminBarsMenuService } from './admin-bars-menu.service';
 import { AdminSetBarMenuDto } from './dto/admin-set-bar-menu.dto';
+import { ResolveReportDto } from './dto/resolve-report.dto';
 import { SetUserRoleDto } from './dto/set-user-role.dto';
 
 @ApiTags('admin')
@@ -108,7 +109,7 @@ export class AdminController {
   resolve(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
-    @Body() body: { status: ReportStatus; adminNotes?: string },
+    @Body() body: ResolveReportDto,
   ) {
     return this.admin.resolveReport(id, body.status, body.adminNotes, user.sub);
   }
