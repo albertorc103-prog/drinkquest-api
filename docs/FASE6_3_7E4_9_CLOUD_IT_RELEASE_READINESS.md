@@ -70,7 +70,7 @@ _(Completar tras `git commit` — ver §3.1)_
 | Rama | Commit | SHA |
 |------|--------|-----|
 | `feature/backend-security-hardening` | Protecciones workers productivas | `75d73e35b9b434ad873b70832caeba9ba7476911` |
-| `integration/cloud-it` | Tooling + actas Cloud IT | *(este commit; ver `git log -1` en la rama)* |
+| `integration/cloud-it` | Tooling + actas Cloud IT | `64744673b2896f8eae2b5f01b8d64eeaafd2b196` |
 
 Base previa: `ce78b797970aedd85980c1366f9e29a11d094631`
 
