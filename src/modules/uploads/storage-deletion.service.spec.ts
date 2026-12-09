@@ -1,5 +1,112 @@
 import { StorageDeletionJobStatus } from '@prisma/client';
-import { StorageDeletionService } from './storage-deletion.service';
+import {
+  parseStorageDeletionWorkerDisableFlag,
+  StorageDeletionService,
+} from './storage-deletion.service';
+
+describe('parseStorageDeletionWorkerDisableFlag', () => {
+  it('default / unset → enabled', () => {
+    expect(parseStorageDeletionWorkerDisableFlag(undefined)).toBe('enabled');
+    expect(parseStorageDeletionWorkerDisableFlag('')).toBe('enabled');
+    expect(parseStorageDeletionWorkerDisableFlag('0')).toBe('enabled');
+    expect(parseStorageDeletionWorkerDisableFlag('false')).toBe('enabled');
+  });
+
+  it('1 / true → disabled', () => {
+    expect(parseStorageDeletionWorkerDisableFlag('1')).toBe('disabled');
+    expect(parseStorageDeletionWorkerDisableFlag('true')).toBe('disabled');
+    expect(parseStorageDeletionWorkerDisableFlag('YES')).toBe('disabled');
+  });
+
+  it('valor inválido → throw', () => {
+    expect(() => parseStorageDeletionWorkerDisableFlag('maybe')).toThrow(
+      /invalid value/,
+    );
+    expect(() => parseStorageDeletionWorkerDisableFlag('2')).toThrow(/invalid value/);
+  });
+});
+
+describe('StorageDeletionService worker disable (Cloud IT)', () => {
+  const ENV = 'DRINKQUEST_IT_DISABLE_STORAGE_DELETION_WORKER';
+  let prev: string | undefined;
+
+  beforeEach(() => {
+    prev = process.env[ENV];
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    if (prev === undefined) delete process.env[ENV];
+    else process.env[ENV] = prev;
+  });
+
+  it('comportamiento predeterminado: arranca poller (timers)', () => {
+    delete process.env[ENV];
+    const prisma = buildPrisma({});
+    const service = new StorageDeletionService(
+      prisma as any,
+      { deleteObject: jest.fn() } as any,
+      buildLifecycle() as any,
+    );
+    const spy = jest
+      .spyOn(service, 'processPendingBatch')
+      .mockResolvedValue({ processed: 0, failed: 0, abandoned: 0 });
+
+    service.onModuleInit();
+    expect(service.isAutomaticWorkerEnabled()).toBe(true);
+    jest.advanceTimersByTime(3_000);
+    expect(spy).toHaveBeenCalled();
+    service.onModuleDestroy();
+    expect((service as any).timer).toBeNull();
+    spy.mockRestore();
+  });
+
+  it('worker explícitamente deshabilitado: sin timers ni procesamiento automático', () => {
+    process.env[ENV] = '1';
+    const prisma = buildPrisma({});
+    const service = new StorageDeletionService(
+      prisma as any,
+      { deleteObject: jest.fn() } as any,
+      buildLifecycle() as any,
+    );
+    const spy = jest
+      .spyOn(service, 'processPendingBatch')
+      .mockResolvedValue({ processed: 0, failed: 0, abandoned: 0 });
+
+    service.onModuleInit();
+    expect(service.isAutomaticWorkerEnabled()).toBe(false);
+    expect((service as any).timer).toBeNull();
+    expect((service as any).bootstrapTimer).toBeNull();
+    jest.advanceTimersByTime(60_000);
+    expect(spy).not.toHaveBeenCalled();
+    service.onModuleDestroy();
+    spy.mockRestore();
+  });
+
+  it('configuración inválida: fail-closed en onModuleInit', () => {
+    process.env[ENV] = 'banana';
+    const service = new StorageDeletionService(
+      buildPrisma({}) as any,
+      { deleteObject: jest.fn() } as any,
+      buildLifecycle() as any,
+    );
+    expect(() => service.onModuleInit()).toThrow(/invalid value/);
+    expect(service.isAutomaticWorkerEnabled()).toBe(false);
+  });
+
+  it('ENV=0 conserva comportamiento habitual', () => {
+    process.env[ENV] = '0';
+    const service = new StorageDeletionService(
+      buildPrisma({}) as any,
+      { deleteObject: jest.fn() } as any,
+      buildLifecycle() as any,
+    );
+    service.onModuleInit();
+    expect(service.isAutomaticWorkerEnabled()).toBe(true);
+    service.onModuleDestroy();
+  });
+});
 
 function buildLifecycle() {
   return {

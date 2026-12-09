@@ -21,11 +21,33 @@ const BATCH_SIZE = 25;
 /** Jobs PROCESSING huérfanos (crash mid-flight) se reencolan tras este margen. */
 const STALE_PROCESSING_MS = 5 * 60_000;
 
+const WORKER_DISABLE_ENV = 'DRINKQUEST_IT_DISABLE_STORAGE_DELETION_WORKER';
+
+/**
+ * Parsea el flag IT de deshabilitación del poller.
+ * unset/0/false → worker habilitado (default productivo).
+ * 1/true → worker deshabilitado.
+ * Cualquier otro valor → inválido (fail-closed en onModuleInit).
+ */
+export function parseStorageDeletionWorkerDisableFlag(
+  raw: string | undefined,
+): 'enabled' | 'disabled' {
+  if (raw == null) return 'enabled';
+  const v = String(raw).trim().toLowerCase();
+  if (v === '') return 'enabled';
+  if (v === '0' || v === 'false' || v === 'no' || v === 'off') return 'enabled';
+  if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return 'disabled';
+  throw new Error(`${WORKER_DISABLE_ENV} invalid value`);
+}
+
 @Injectable()
 export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(StorageDeletionService.name);
   private timer: NodeJS.Timeout | null = null;
+  private bootstrapTimer: NodeJS.Timeout | null = null;
   private running = false;
+  /** true cuando el poller automático está apagado (Cloud IT). */
+  private workerDisabled = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -33,16 +55,35 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
     private readonly lifecycle: StorageObjectLifecycleService,
   ) {}
 
+  /** Expuesto para pruebas: ¿poller automático activo? */
+  isAutomaticWorkerEnabled(): boolean {
+    return !this.workerDisabled && this.timer != null;
+  }
+
   onModuleInit() {
+    const mode = parseStorageDeletionWorkerDisableFlag(
+      process.env[WORKER_DISABLE_ENV],
+    );
+    if (mode === 'disabled') {
+      this.workerDisabled = true;
+      this.logger.warn(
+        `${WORKER_DISABLE_ENV}=1 — poller de storage deletion deshabilitado (PRESERVE jobs PENDING)`,
+      );
+      return;
+    }
+
+    this.workerDisabled = false;
     this.timer = setInterval(() => {
       void this.processPendingBatch();
     }, POLL_INTERVAL_MS);
-    setTimeout(() => void this.processPendingBatch(), 3_000);
+    this.bootstrapTimer = setTimeout(() => void this.processPendingBatch(), 3_000);
   }
 
   onModuleDestroy() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.bootstrapTimer) clearTimeout(this.bootstrapTimer);
+    this.bootstrapTimer = null;
   }
 
   /**

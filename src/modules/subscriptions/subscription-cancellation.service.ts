@@ -19,27 +19,66 @@ const MAX_ATTEMPTS = 8;
 const BATCH_SIZE = 20;
 const STALE_PROCESSING_MS = 5 * 60_000;
 
+const WORKER_DISABLE_ENV = 'DRINKQUEST_IT_DISABLE_SUBSCRIPTION_CANCELLATION_WORKER';
+
+/**
+ * Parsea el flag IT de deshabilitación del poller de cancelación.
+ * unset/0/false → habilitado (default productivo).
+ * 1/true → deshabilitado.
+ * Otro valor → inválido (fail-closed en onModuleInit).
+ */
+export function parseSubscriptionCancellationWorkerDisableFlag(
+  raw: string | undefined,
+): 'enabled' | 'disabled' {
+  if (raw == null) return 'enabled';
+  const v = String(raw).trim().toLowerCase();
+  if (v === '') return 'enabled';
+  if (v === '0' || v === 'false' || v === 'no' || v === 'off') return 'enabled';
+  if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return 'disabled';
+  throw new Error(`${WORKER_DISABLE_ENV} invalid value`);
+}
+
 @Injectable()
 export class SubscriptionCancellationService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(SubscriptionCancellationService.name);
   private timer: NodeJS.Timeout | null = null;
+  private bootstrapTimer: NodeJS.Timeout | null = null;
   private running = false;
+  private workerDisabled = false;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly provider: SubscriptionProviderCancellationPort,
   ) {}
 
+  isAutomaticWorkerEnabled(): boolean {
+    return !this.workerDisabled && this.timer != null;
+  }
+
   onModuleInit() {
+    const mode = parseSubscriptionCancellationWorkerDisableFlag(
+      process.env[WORKER_DISABLE_ENV],
+    );
+    if (mode === 'disabled') {
+      this.workerDisabled = true;
+      this.logger.warn(
+        `${WORKER_DISABLE_ENV}=1 — poller de subscription cancellation deshabilitado`,
+      );
+      return;
+    }
+
+    this.workerDisabled = false;
     this.timer = setInterval(() => {
       void this.processPendingBatch();
     }, POLL_INTERVAL_MS);
-    setTimeout(() => void this.processPendingBatch(), 4_000);
+    this.bootstrapTimer = setTimeout(() => void this.processPendingBatch(), 4_000);
   }
 
   onModuleDestroy() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.bootstrapTimer) clearTimeout(this.bootstrapTimer);
+    this.bootstrapTimer = null;
   }
 
   /**
