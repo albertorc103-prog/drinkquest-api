@@ -228,11 +228,12 @@ El claim `dq:e4it:harness:claimed:<sha256>` vive en Redis IT. En **Redis Free si
 | Campo | Valor |
 |-------|--------|
 | Rama publicada | `integration/cloud-it` únicamente |
-| `origin/main` | Intacta (`01f49e0…`) |
-| `origin/feature/backend-security-hardening` | Intacta (`75d73e3…`) |
+| Commit | `f5f3540362d242747e6bdb6bcfbe680694ce4006` |
+| Mensaje | `fix(it): harden Redis R8 pub/sub sync and anti-restart claim` |
+| `origin/integration/cloud-it` | `f5f3540362d242747e6bdb6bcfbe680694ce4006` |
+| `origin/main` | Intacta `01f49e0bd0ef35ecd242eb2f29e924e0ce65ba38` |
+| `origin/feature/backend-security-hardening` | Intacta `75d73e35b9b434ad873b70832caeba9ba7476911` |
 | Force push | No |
-
-*(SHA del commit E.4.13 se registra tras `git push` en la misma sección actualizada en ops; ver tip remoto post-push.)*
 
 ### 9.4 Reejecución R1–R8 (config exacta)
 
