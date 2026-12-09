@@ -1,7 +1,8 @@
 ﻿#!/usr/bin/env node
 /**
- * Worker independiente R8 (E.4.3b).
+ * Worker independiente R8 (E.4.3b / E.4.12).
  * Guard de identidad + ensureRedisReady antes de cualquier comando.
+ * E.4.12: registrar `message` ANTES de SUBSCRIBE; emitir evento subscribed.
  */
 import {
   assertRedisItIdentity,
@@ -78,8 +79,7 @@ redis.on('error', (e) => {
     await redis.ping();
     info(`ready mode=${mode} pid=${process.pid} run_id=${runId}`);
     if (mode === 'subscribe') {
-      await redis.subscribe(channel);
-      info(`subscribed channel=${channel}`);
+      // E.4.12: handler ANTES de subscribe — evita perder el primer PUBLISH.
       redis.on('message', async (ch, msg) => {
         if (ch !== channel) return;
         let payload = null;
@@ -94,13 +94,22 @@ redis.on('error', (e) => {
         clearTimeout(timer);
         await done(0);
       });
+      await redis.subscribe(channel);
+      // Señal explícita al padre (JSON) — no depender de sleep fijo.
+      console.log(JSON.stringify({
+        event: 'subscribed',
+        pid: process.pid,
+        channel,
+        runId,
+      }));
+      info(`subscribed channel=${channel}`);
       return;
     }
 
     if (mode === 'publish') {
       const msg = JSON.stringify({ runId, senderPid: process.pid, at: Date.now() });
-      await redis.publish(channel, msg);
-      info(`published channel=${channel}`);
+      const receivers = await redis.publish(channel, msg);
+      info(`published channel=${channel} receivers=${receivers}`);
       clearTimeout(timer);
       await done(0);
       return;

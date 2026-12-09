@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runner Linux / Render Free (E.4.7) — R1–R8 Redis IT private.
+# Runner Linux / Render Free (E.4.7 / E.4.12) — R1–R8 Redis IT private.
 # Requiere env ya inyectado por Render. No imprime secretos.
+# E.4.12: RUN_ID completo (no truncar a 8 caracteres).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,10 +32,11 @@ if [[ -z "${DRINKQUEST_REDIS_IT_URL}" ]]; then
   exit 1
 fi
 
-RUN_ID="$(printf '%s' "$DRINKQUEST_IT_REDIS_HARNESS_RUN_ID" | cut -c1-8)"
+# E.4.12: identificador completo — el harness hashea SHA-256 internamente.
+RUN_ID="${DRINKQUEST_IT_REDIS_HARNESS_RUN_ID}"
 TIMEOUT_MS="${DRINKQUEST_IT_REDIS_HARNESS_TIMEOUT_MS:-120000}"
 
-echo "[e4.7-cloud-run] redis_mode=private host_pin=${HOST_PIN} run_id=${RUN_ID}"
+echo "[e4.7-cloud-run] redis_mode=private host_pin=${HOST_PIN} run_id_len=${#RUN_ID}"
 
 exec node tools/fase6-3-7e4-3-redis-it-harness.mjs \
   --live \

@@ -27,6 +27,12 @@ import {
   R4_DEFAULTS,
   runOfflineR4Suite,
 } from './fase6-3-7e4-3-redis-it-lua.mjs';
+import {
+  claimHarnessRun,
+  hashHarnessRunId,
+  isHarnessClaimKey,
+  runOfflineHarnessMarkerSuite,
+} from './fase6-3-7e4-7-harness-run-marker.mjs';
 
 const WORKER_PATH = fileURLToPath(new URL('./fase6-3-7e4-3-redis-worker.mjs', import.meta.url));
 
@@ -44,7 +50,11 @@ const INCREMENT_LUA = loadProductiveIncrementLua();
 const CONSUME_LUA = loadProductiveConsumeLua();
 
 function info(msg) { console.log(`[e4.3-redis-harness] ${msg}`); }
-function fail(msg, code = 1) { console.error(`[e4.3-redis-harness] FAIL: ${msg}`); process.exit(code); }
+function fail(msg, code = 1) {
+  console.error(`[e4.3-redis-harness] FAIL: ${msg}`);
+  process.exit(code);
+}
+/** Exit 2 = pruebas FAIL tras claim (no reintentar). Exit 1 = fallo pre-claim / tooling. */
 const argv = process.argv.slice(2);
 const args = new Set(argv);
 const getArg = (name, def = '') => {
@@ -268,6 +278,11 @@ async function runOffline() {
   if (R4_DEFAULTS.ttlMs < 60_000) throw new Error('r4_ttl_too_short_for_remote');
   info('offline_r5_r8_static_review=PASS');
 
+  // 12) Anti-reinicio / claim NX (E.4.12)
+  const markerLines = await runOfflineHarnessMarkerSuite();
+  for (const line of markerLines) info(`offline_marker_${line}`);
+  info('offline_harness_marker_suite=PASS');
+
   const mem = new Map();
   const m1 = memoryConsume(mem, 'k', 1000, 2);
   const m2 = memoryConsume(mem, 'k', 1000, 2);
@@ -285,7 +300,10 @@ async function runLive() {
   if (!Number.isFinite(timeoutMs) || timeoutMs < 5000 || timeoutMs > 180000) {
     throw new Error('timeout_ms_invalid');
   }
-  const runId = getArg('--run-id', randomUUID().slice(0, 8));
+  // E.4.12: RUN_ID completo (o UUID completo) — nunca truncar a 8 chars.
+  const runId = getArg('--run-id', randomUUID()).trim();
+  if (!runId || runId.length < 8) throw new Error('run_id_too_short');
+  const runHash = hashHarnessRunId(runId);
   const auth = String(process.env[AUTH_ENV] || '').toLowerCase();
   if (!['1', 'true', 'yes'].includes(auth)) throw new Error(`${AUTH_ENV}_required`);
 
@@ -298,6 +316,7 @@ async function runLive() {
   const password = extractPassword(identity.raw);
   info(`redis_mode=${identity.mode} host=${identity.host} port=${identity.port} service_fp=${identity.serviceIdFp} db=${identity.effectiveDb} tls=${identity.tlsRequired}`);
   info(`run_id=${runId}`);
+  info(`run_hash=${runHash}`);
   info(`lua_increment_fp=${luaFingerprint(INCREMENT_LUA)} lua_consume_fp=${luaFingerprint(CONSUME_LUA)}`);
   info(`harness_pid=${process.pid}`);
 
@@ -305,21 +324,24 @@ async function runLive() {
   const cA = createSecureRedisClient(identity, password);
   const cB = createSecureRedisClient(identity, password);
   const cleanupKeys = new Set();
+  let claimKey = null;
+  let claimed = false;
   let killed = false;
 
   const cleanup = async () => {
     if (cleanupKeys.size > 0 && cA.status === 'ready') {
-      const arr = [...cleanupKeys];
+      const arr = [...cleanupKeys].filter((k) => !isHarnessClaimKey(k) && k !== claimKey);
       for (let i = 0; i < arr.length; i += 200) {
         const chunk = arr.slice(i, i + 200);
         try { await cA.del(...chunk); } catch (e) {
           info(`cleanup_del_error=${classifyRedisInitError(e).category}`);
         }
       }
-      info(`cleanup_keys_deleted=${cleanupKeys.size}`);
+      info(`cleanup_keys_deleted=${arr.length}`);
     } else if (cleanupKeys.size > 0) {
       info(`cleanup_skipped_not_ready keys_tracked=${cleanupKeys.size}`);
     }
+    if (claimKey) info(`harness_claim_preserved key_fp=${runHash.slice(0, 12)}`);
     try { await cB.quit(); } catch { try { cB.disconnect(false); } catch {} }
     try { await cA.quit(); } catch { try { cA.disconnect(false); } catch {} }
   };
@@ -327,7 +349,7 @@ async function runLive() {
   const wall = setTimeout(async () => {
     killed = true;
     try { cA.disconnect(false); cB.disconnect(false); } catch {}
-    fail('wall_timeout_live', 3);
+    fail('wall_timeout_live', claimed ? 2 : 3);
   }, timeoutMs);
   wall.unref?.();
 
@@ -353,6 +375,22 @@ async function runLive() {
       throw new Error('offline_queue_must_remain_false');
     }
     info('R1_connect_tls_auth=PASS');
+
+    // E.4.12: claim atómico ANTES de R2–R8. No se borra en cleanup.
+    // Si ya existe (reinicio Render / doble auth), salir 0 sin reejecutar pruebas.
+    const claim = await claimHarnessRun(cA, runId, {
+      payload: `pid=${process.pid};at=${new Date().toISOString()}`,
+    });
+    claimKey = claim.key;
+    if (!claim.claimed) {
+      info(`harness_skip_already_claimed run_hash_fp=${runHash.slice(0, 12)}`);
+      await cleanup();
+      clearTimeout(wall);
+      info('RUN_REDIS_R1_R8=SKIP_CLAIMED');
+      return;
+    }
+    claimed = true;
+    info(`harness_claim_ok key_fp=${runHash.slice(0, 12)}`);
 
     const tracker = `${runId}:tracker`;
     const throttler = 'auth';
@@ -494,6 +532,8 @@ async function runLive() {
     if (PRESENCE_RENEW_MS <= 0) throw new Error('r7_renew_constant_fail');
     info('R7_presence_ttl=PASS');
 
+    // R8: pub/sub dos procesos — sync real (no sleep fijo).
+    // Causa E.4.12: sleep 500ms + handler post-subscribe → timeout (r8_sub_exit_3).
     const channel = `${PREFIX}${runId}:auth:force_disconnect`;
     const envBase = {
       ...process.env,
@@ -508,25 +548,59 @@ async function runLive() {
       '--expected-host', expectedHost,
       '--expected-service-id', expectedServiceId,
       '--redis-mode', mode,
-      '--timeout-ms', '12000',
+      '--timeout-ms', '20000',
     ], {
       cwd: process.cwd(),
       env: envBase,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     info(`R8_worker_spawn harness_pid=${process.pid} worker_pid=${sub.pid}`);
+    if (!sub.pid || sub.pid === process.pid) {
+      throw new Error('r8_worker_pid_not_independent');
+    }
     let recv = null;
+    let subscribed = false;
+    let subConfirmSettled = false;
+    let subscribedResolve;
+    let subscribedReject;
+    const subscribedReady = new Promise((resolve, reject) => {
+      subscribedResolve = resolve;
+      subscribedReject = reject;
+      setTimeout(() => {
+        if (!subConfirmSettled) {
+          subConfirmSettled = true;
+          reject(new Error('r8_subscribe_confirm_timeout'));
+        }
+      }, 15000);
+    });
     const subDone = new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('r8_sub_timeout')), 15000);
-      sub.stdout.on('data', (buf) => {
-        const txt = String(buf);
-        for (const line of txt.split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          console.log(line);
-          if (line.includes('"event":"received"')) {
-            try { recv = JSON.parse(line); } catch {}
+      const t = setTimeout(() => reject(new Error('r8_sub_timeout')), 25000);
+      const onLine = (line) => {
+        if (!line.trim()) return;
+        console.log(line);
+        if (line.includes('"event":"subscribed"')) {
+          try {
+            const ev = JSON.parse(line);
+            if (ev.channel && ev.channel !== channel) {
+              if (!subConfirmSettled) {
+                subConfirmSettled = true;
+                subscribedReject?.(new Error('r8_subscribed_channel_mismatch'));
+              }
+              return;
+            }
+          } catch { /* línea de log no JSON puro */ }
+          subscribed = true;
+          if (!subConfirmSettled) {
+            subConfirmSettled = true;
+            subscribedResolve?.(true);
           }
         }
+        if (line.includes('"event":"received"')) {
+          try { recv = JSON.parse(line); } catch { /* ignore */ }
+        }
+      };
+      sub.stdout.on('data', (buf) => {
+        for (const line of String(buf).split(/\r?\n/)) onLine(line);
       });
       sub.stderr.on('data', (buf) => {
         const txt = String(buf).trim();
@@ -539,29 +613,47 @@ async function runLive() {
       });
     });
 
-    await new Promise((r) => setTimeout(r, 500));
+    await subscribedReady;
+    if (!subscribed) throw new Error('r8_subscribe_not_confirmed');
+    info('R8_subscribe_confirmed=PASS');
+
     const pubPayload = JSON.stringify({ reason: 'test', runId, pid: process.pid });
-    await cA.publish(channel, pubPayload);
+    const receivers = Number(await cA.publish(channel, pubPayload));
+    info(`R8_publish channel=${channel} receivers=${receivers}`);
+    if (!Number.isFinite(receivers) || receivers < 1) {
+      throw new Error(`r8_publish_zero_receivers:${receivers}`);
+    }
     await subDone;
-    if (!recv || !recv.pid || !recv.payload || recv.payload.runId !== runId) {
+    if (!recv || !recv.pid || recv.pid === process.pid) {
+      throw new Error('r8_pubsub_pid_fail');
+    }
+    if (!recv.payload || recv.payload.runId !== runId) {
       throw new Error('r8_pubsub_payload_fail');
     }
+    info(`R8_message_captured worker_pid=${recv.pid} receivers=${receivers}`);
 
+    // Denylist real a nivel Redis: clave revoked_sid + TTL (no simula Auth Nest).
     const denyKey = `auth:revoked_sid:${runId}`;
     cleanupKeys.add(denyKey);
     await cA.set(denyKey, '1', 'EX', 1200);
     const denyTtl = Number(await cA.ttl(denyKey));
     if (denyTtl <= 0) throw new Error('r8_denylist_ttl_fail');
+    const denyGet = await cA.get(denyKey);
+    if (denyGet !== '1') throw new Error('r8_denylist_value_fail');
     info('R8_denylist_pubsub_two_processes=PASS');
 
     await cleanup();
     clearTimeout(wall);
     if (killed) throw new Error('killed_before_finish');
     info('RUN_REDIS_R1_R8=PASS');
+    return 0;
   } catch (e) {
     clearTimeout(wall);
     try { await cleanup(); } catch {}
-    throw e;
+    const err = e instanceof Error ? e : new Error(String(e));
+    // Tras claim: exit 2 → no reintentar en reinicio; pre-claim: exit 1.
+    err.exitCode = claimed ? 2 : 1;
+    throw err;
   }
 }
 
@@ -582,11 +674,14 @@ async function runLive() {
       process.exit(0);
     }
     if (args.has('--live')) {
-      await runLive();
-      process.exit(0);
+      const result = await runLive();
+      process.exit(typeof result === 'number' ? result : 0);
     }
     fail('Use --offline | --identity-preview | --live');
   } catch (e) {
-    fail(e instanceof Error ? e.message : String(e));
+    const msg = e instanceof Error ? e.message : String(e);
+    // Si el error expone claim vía mensaje interno, preferir 2; runLive relanza con code.
+    const code = typeof e?.exitCode === 'number' ? e.exitCode : 1;
+    fail(msg, code);
   }
 })();

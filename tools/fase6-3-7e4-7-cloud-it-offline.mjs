@@ -173,13 +173,19 @@ const pgHost = 'dpg-dc70vra9lscs73br5j0g-a';
     })) throw new Error('harness_should_be_on');
     info('harness_auth_gate=PASS');
 
-    // Marker single-flight (simula reinicio)
+    // Marker single-flight E.4.12: hash completo (no prefijo 8)
+    const { hashHarnessRunId, runOfflineHarnessMarkerSuite } = await import(
+      './fase6-3-7e4-7-harness-run-marker.mjs'
+    );
     const token = 'offline-run-token-001';
-    const marker = path.join(os.tmpdir(), `dq-it-redis-harness-done-${token}`);
+    const runHash = hashHarnessRunId(token);
+    if (runHash.length !== 64) throw new Error('run_hash_len');
+    const marker = path.join(os.tmpdir(), `dq-it-redis-harness-done-${runHash}`);
     try { fs.unlinkSync(marker); } catch { /* ignore */ }
     fs.writeFileSync(marker, 'ok\n');
     if (!fs.existsSync(marker)) throw new Error('marker_missing');
     fs.unlinkSync(marker);
+    for (const line of await runOfflineHarnessMarkerSuite()) info(`marker_${line}`);
     info('restart_marker_model=PASS');
 
     // 6) Start script exists + Linux runner
