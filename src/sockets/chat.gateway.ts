@@ -60,9 +60,14 @@ import {
   normalizeRequestOriginHeader,
 } from '../common/utils/cors.util';
 import { consumeWsEventRateLimitDistributed } from './ws-event-rate-limit.redis';
+import {
+  groupSocketsForStaleSweep,
+  shouldEvictForSecurityVersion,
+} from './stale-session-sweep.util';
 import { WsGatewayExceptionFilter } from './ws-gateway-exception.filter';
 
 const VALID_ROLES = new Set<string>(Object.values(Role));
+const STALE_SESSION_SWEEP_MS = 10_000;
 const BEARER_HEADER_REGEX = /^Bearer\s+(\S+)$/i;
 const MAX_PENDING_EVENTS_PER_SOCKET = 32;
 const MAX_NODE_TIMEOUT_MS = 2_147_483_647;
@@ -121,6 +126,9 @@ export class ChatGateway
   private readonly attachedServers = new WeakSet<object>();
   private readonly socketStates = new WeakMap<Socket, SocketSessionState>();
   private readonly activeStatesBySocketId = new Map<string, { socket: Socket; state: SocketSessionState }>();
+  private staleSessionSweepTimer?: ReturnType<typeof setInterval>;
+  private staleSessionSweepInFlight: Promise<number> | null = null;
+  private staleSessionSweepStopped = false;
 
   constructor(
     private readonly jwt: JwtService,
@@ -148,9 +156,18 @@ export class ChatGateway
     this.accessRevocation.setDisconnectHandler(async (userId, options) => {
       await this.handleDistributedDisconnect(userId, options);
     });
+    if (process.env.NODE_ENV !== 'test') {
+      this.startStaleSessionSweep();
+    }
   }
 
   onModuleDestroy() {
+    this.staleSessionSweepStopped = true;
+    if (this.staleSessionSweepTimer) {
+      clearInterval(this.staleSessionSweepTimer);
+      this.staleSessionSweepTimer = undefined;
+    }
+    this.staleSessionSweepInFlight = null;
     for (const { state } of this.activeStatesBySocketId.values()) {
       this.clearExpiryTimer(state);
     }
@@ -963,6 +980,7 @@ export class ChatGateway
         this.activeStatesBySocketId.delete(socket.id);
         await this.cleanupSocketPresenceIdempotent(socket, state);
       }
+      await this.sweepStaleSessions();
       if (matchingEntries.length === 0 && disconnectedIds.length > 0) {
         try {
           for (const socketId of disconnectedIds) {
@@ -1001,6 +1019,93 @@ export class ChatGateway
     if (matchingEntries.length > 0 || disconnectedIds.length > 0) {
       await this.markUserOfflineSafe(userId);
     }
+  }
+
+  private startStaleSessionSweep(): void {
+    if (this.staleSessionSweepTimer) return;
+    this.staleSessionSweepTimer = setInterval(() => {
+      void this.sweepStaleSessions();
+    }, STALE_SESSION_SWEEP_MS);
+    this.staleSessionSweepTimer.unref?.();
+  }
+
+  /**
+   * Cierra sockets cuya sesión ya no es vigente aunque se haya perdido Pub/Sub.
+   * Conserva sesiones cuya securityVersion y familia siguen válidas.
+   */
+  async sweepStaleSessions(): Promise<number> {
+    if (this.staleSessionSweepStopped) return 0;
+    if (this.staleSessionSweepInFlight) return this.staleSessionSweepInFlight;
+    this.staleSessionSweepInFlight = this.runStaleSessionSweep().finally(() => {
+      this.staleSessionSweepInFlight = null;
+    });
+    return this.staleSessionSweepInFlight;
+  }
+
+  private async runStaleSessionSweep(): Promise<number> {
+    let evicted = 0;
+    const refs = [...this.activeStatesBySocketId.entries()].map(([socketId, entry]) => ({
+      socketId,
+      userId: entry.state.userId,
+      familyId: entry.state.familyId,
+      securityVersion: entry.state.securityVersion,
+      revoked: entry.state.revoked,
+    }));
+    const groups = groupSocketsForStaleSweep(refs);
+    const revokedFamilies = new Set<string>();
+
+    for (const familyId of groups.familyIds) {
+      if (this.staleSessionSweepStopped) return evicted;
+      try {
+        if (await this.accessRevocation.isSessionRevoked(familyId)) {
+          revokedFamilies.add(familyId);
+        }
+      } catch (err) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'ws_stale_session_sweep_family_failed',
+            familyIdHash: sessionAuditFingerprint(familyId),
+            error: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+      }
+    }
+
+    for (const familyId of revokedFamilies) {
+      for (const ref of groups.byFamily.get(familyId) ?? []) {
+        const live = this.activeStatesBySocketId.get(ref.socketId);
+        if (!live) continue;
+        await this.evictRevokedSocket(live.socket, 'sweep_session_family_revoked');
+        evicted += 1;
+      }
+    }
+
+    for (const userId of groups.userIds) {
+      if (this.staleSessionSweepStopped) return evicted;
+      let currentVersion: number | null;
+      try {
+        const dbUser = await this.users.findAuthSecurity(userId);
+        currentVersion = dbUser ? dbUser.securityVersion : null;
+      } catch (err) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'ws_stale_session_sweep_failed',
+            userIdHash: sessionAuditFingerprint(userId),
+            error: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+        continue;
+      }
+      for (const ref of groups.byUser.get(userId) ?? []) {
+        const live = this.activeStatesBySocketId.get(ref.socketId);
+        if (!live || live.state.revoked) continue;
+        if (shouldEvictForSecurityVersion(live.state.securityVersion, currentVersion)) {
+          await this.evictRevokedSocket(live.socket, 'sweep_security_version_mismatch');
+          evicted += 1;
+        }
+      }
+    }
+    return evicted;
   }
 
   private async cleanupSocketPresenceIdempotent(

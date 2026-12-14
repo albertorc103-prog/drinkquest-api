@@ -303,6 +303,29 @@ export class RealtimeHub {
     return disconnectedIds;
   }
 
+  /**
+   * Expulsa sockets locales cuya `securityVersion` ya no coincide con la versión vigente.
+   * Conserva sesiones cuya versión sigue siendo la actual.
+   */
+  disconnectStaleSecurityVersions(userId: string, currentSecurityVersion: number): string[] {
+    const canonical = canonicalSessionUserId(userId);
+    if (!canonical || !Number.isInteger(currentSecurityVersion) || currentSecurityVersion < 0) {
+      return [];
+    }
+    const disconnectedIds: string[] = [];
+    for (const [socketId, entry] of [...this.trackedSockets.entries()]) {
+      if (entry.userId !== canonical) continue;
+      if (entry.securityVersion === currentSecurityVersion) continue;
+      this.evictEntry(socketId, entry, 'stale_security_version');
+      disconnectedIds.push(socketId);
+    }
+    return disconnectedIds;
+  }
+
+  listTrackedUserIds(): string[] {
+    return [...new Set([...this.trackedSockets.values()].map((entry) => entry.userId))];
+  }
+
   private collectLiveUserEntries(canonicalUserId: string): TrackedSocketMeta[] {
     const nowMs = Date.now();
     const valid: TrackedSocketMeta[] = [];

@@ -111,6 +111,30 @@ function runHarnessOnce() {
   return { ok: false, status, runHash, testsFailed: false };
 }
 
+function maybeRunResidualAudit() {
+  const authorized = String(process.env.DRINKQUEST_IT_RESIDUAL_AUDIT_AUTHORIZED || '') === '1';
+  if (!authorized) {
+    info('residual_audit_not_authorized_skip');
+    return;
+  }
+  if (String(process.env.DRINKQUEST_IT_INSTANCE_ID || '') !== 'it-01') {
+    info('residual_audit_skip instance_not_it-01');
+    return;
+  }
+  if (String(process.env.DRINKQUEST_IT_RUN_REDIS_HARNESS || '') === '1') {
+    info('residual_audit_skip harness_must_stay_off');
+    return;
+  }
+  info('residual_audit_startup_begin');
+  const audit = path.join(__dirname, 'fase6-3-7e4-residual-readonly-audit.mjs');
+  const result = spawnSync(process.execPath, [audit, '--live'], {
+    cwd: ROOT,
+    env: process.env,
+    stdio: 'inherit',
+  });
+  info(`residual_audit_startup_exit=${result.status ?? 1}`);
+}
+
 function startApi() {
   const mainJs = path.join(ROOT, 'dist', 'main.js');
   if (!fs.existsSync(mainJs)) {
@@ -162,6 +186,7 @@ function startApi() {
       info('harness_not_authorized_skip');
     }
 
+    maybeRunResidualAudit();
     startApi();
   } catch (e) {
     fail(e instanceof Error ? e.message : String(e));
