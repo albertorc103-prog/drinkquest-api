@@ -11,7 +11,7 @@ Set-Location 'C:\Users\Beto\Documents\vesper\backend'
 $ItBucket = 'drinkquest-integration-test'
 $ShaExpectedProcessor = 'processAuthorizedJobIds'
 # SHA autorizado exacto. Se fija tras la publicación en integration/cloud-it.
-$AuthorizedSha = ''
+$AuthorizedSha = '432c0f969aa57a4d76460b9d670ed4ab5a2a2368'
 
 function Write-Safe([string]$Message) { Write-Host $Message }
 
