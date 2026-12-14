@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location 'C:\Users\Beto\Documents\vesper\backend'
 
 # SHA autorizado exacto. Se fija tras la publicación en integration/cloud-it.
-$AuthorizedSha = 'eaca7e0896379997253c884729825cf13c6fe44a'
+$AuthorizedSha = '5fd345f7a9ca824104ff528b72a5535d0086dea9'
 $ItProject = 'drinkquest-integration-fcm'
 $ProdProject = 'drinkquest-d400a'
 $ItServiceIds = @('srv-dccos7brjlhs739od40g', 'srv-dcg06dks728c73eou7ug')

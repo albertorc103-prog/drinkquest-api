@@ -178,7 +178,23 @@ Validación previa a la publicación:
 - Prisma generate: PASS.
 - Offline E.8: `OFFLINE_E8_FCM_AUTOMATE=PASS`.
 
-## 7. GO / NO_GO
+## 7. Publicación
+
+- Commit funcional publicado: `5fd345f7a9ca824104ff528b72a5535d0086dea9`
+- SHA autorizado para el despliegue posterior: `5fd345f7a9ca824104ff528b72a5535d0086dea9`
+- Rama publicada: `integration/cloud-it`
+- `main` y `origin/main` permanecen en `01f49e0bd0ef35ecd242eb2f29e924e0ce65ba38`
+- El script local queda fijado a ese SHA autorizado exacto
+- Render no se modificó y no hubo deploy
+
+Comando exacto para la ejecución posterior desde PowerShell autenticado:
+
+```text
+Set-Location C:\Users\Beto\Documents\vesper\backend
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e8-fcm-automate.ps1 -Mode execute
+```
+
+## 8. GO / NO_GO
 
 | Acción | Veredicto |
 |--------|-----------|
@@ -191,12 +207,13 @@ Validación previa a la publicación:
 | Modificar Render en esta fase | NO_GO |
 | Envío real de notificaciones en esta fase | NO_GO |
 | Usar Firebase productivo o notificar usuarios reales | NO_GO |
-| Producción, `main`, commit, push, merge y deploy | Sin cambios |
+| Publicación backend en `integration/cloud-it` | GO |
+| Producción, `main`, merge y deploy | Sin cambios |
 
 **Veredicto de cierre E.7: GO.**  
 **Veredicto de preparación E.8 y Android QA: GO.**  
 **Veredicto de modificación de Render y envío real FCM en esta fase: NO_GO.**
 
-## 8. Restricciones respetadas
+## 9. Restricciones respetadas
 
-Sin cambios en producción ni en `main`. Sin sobrescritura de `google-services.json` productivo. Sin credenciales Admin SDK en Android. Sin Firebase productivo. Sin backend local. Sin notificaciones reales. Sin modificación de Render. Sin actualización de dependencias. Sin secretos impresos ni guardados en Git. Sin commit, push, merge ni deploy.
+Sin cambios en producción ni en `main`. Sin sobrescritura de `google-services.json` productivo. Sin credenciales Admin SDK en Android. Sin Firebase productivo. Sin backend local. Sin notificaciones reales. Sin modificación de Render. Sin actualización de dependencias. Sin secretos impresos ni guardados en Git. Commit y push limitados a `integration/cloud-it`. Sin merge ni deploy. Android QA permanece sin publicar.
