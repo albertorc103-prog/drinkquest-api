@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import {
   BadRequestException,
   Injectable,
@@ -14,6 +15,17 @@ import {
   isAccountDeletionObjectKey,
   isObjectKeyScopedToFormerUser,
 } from './utils/storage-key.util';
+import {
+  E7_FIXTURE_ATTEST_REASON,
+  assertJobSelectableForE7,
+  e7FixtureMarkerKey,
+  isE7FixtureIdentity,
+  isE7FixtureMarkerJob,
+  isE7Uuid,
+  isHistoricalStorageJob,
+  normalizeAuthorizedJobIds,
+  normalizeFixtureOwnerIds,
+} from './storage-e7-job-select.util';
 
 const POLL_INTERVAL_MS = 15_000;
 const MAX_ATTEMPTS = 8;
@@ -133,6 +145,376 @@ export class StorageDeletionService implements OnModuleInit, OnModuleDestroy {
       await this.lifecycle.markPendingDelete(tx, objectKey, jobId);
     }
     return created;
+  }
+
+  private badRequestFrom(err: unknown, fallback: string): Promise<never> | never {
+    throw new BadRequestException(err instanceof Error ? err.message : fallback);
+  }
+
+  private async assertRealE7FixtureOwners(fixtureOwnerIds: string[]): Promise<Set<string>> {
+    let owners: string[];
+    try {
+      owners = normalizeFixtureOwnerIds(fixtureOwnerIds);
+    } catch (err) {
+      this.badRequestFrom(err, 'fixture_owner_rejected');
+    }
+    const verified = new Set<string>();
+    for (const owner of owners!) {
+      const marker = await this.prisma.storageDeletionJob.findUnique({
+        where: {
+          objectKey_reason: {
+            objectKey: e7FixtureMarkerKey(owner),
+            reason: E7_FIXTURE_ATTEST_REASON,
+          },
+        },
+        select: { formerUserId: true, reason: true, objectKey: true },
+      });
+      if (!marker || String(marker.formerUserId || '').toLowerCase() !== owner) {
+        throw new BadRequestException('fixture_owner_rejected');
+      }
+      const user = await this.prisma.user.findUnique({
+        where: { id: owner },
+        select: { email: true, displayName: true, role: true },
+      });
+      if (user && !isE7FixtureIdentity(user)) {
+        throw new BadRequestException('fixture_owner_rejected');
+      }
+      verified.add(owner);
+    }
+    return verified;
+  }
+
+  async attestE7FixtureOwners(fixtureOwnerIds: string[]): Promise<{ attested: string[] }> {
+    let owners: string[];
+    try {
+      owners = normalizeFixtureOwnerIds(fixtureOwnerIds);
+    } catch (err) {
+      this.badRequestFrom(err, 'fixture_owner_rejected');
+    }
+    const attested: string[] = [];
+    for (const owner of owners!) {
+      const user = await this.prisma.user.findUnique({
+        where: { id: owner },
+        select: { email: true, displayName: true, role: true },
+      });
+      if (!user || !isE7FixtureIdentity(user)) {
+        throw new BadRequestException('fixture_owner_rejected');
+      }
+      await this.prisma.storageDeletionJob.upsert({
+        where: {
+          objectKey_reason: {
+            objectKey: e7FixtureMarkerKey(owner),
+            reason: E7_FIXTURE_ATTEST_REASON,
+          },
+        },
+        create: {
+          objectKey: e7FixtureMarkerKey(owner),
+          reason: E7_FIXTURE_ATTEST_REASON,
+          formerUserId: owner,
+          status: StorageDeletionJobStatus.COMPLETED,
+          completedAt: new Date(),
+          nextAttemptAt: new Date(),
+        },
+        update: { formerUserId: owner, status: StorageDeletionJobStatus.COMPLETED },
+      });
+      attested.push(owner);
+    }
+    return { attested };
+  }
+
+  async verifyE7FixtureEmail(userId: string): Promise<{ verified: true }> {
+    const id = String(userId || '').trim().toLowerCase();
+    if (!isE7Uuid(id)) throw new BadRequestException('fixture_owner_id_invalid');
+    const user = await this.prisma.user.findUnique({
+      where: { id },
+      select: { id: true, email: true, displayName: true, role: true },
+    });
+    if (!user || !isE7FixtureIdentity(user)) {
+      throw new BadRequestException('fixture_owner_rejected');
+    }
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { emailVerified: true, emailVerifiedAt: new Date() },
+    });
+    return { verified: true };
+  }
+
+  async deleteE7FixtureMarkers(fixtureOwnerIds: string[]): Promise<{ deleted: number }> {
+    const owners = await this.assertRealE7FixtureOwners(fixtureOwnerIds);
+    const result = await this.prisma.storageDeletionJob.deleteMany({
+      where: {
+        reason: E7_FIXTURE_ATTEST_REASON,
+        formerUserId: { in: [...owners] },
+        objectKey: { in: [...owners].map((owner) => e7FixtureMarkerKey(owner)) },
+      },
+    });
+    return { deleted: result.count };
+  }
+
+  /**
+   * Procesa solo IDs E.7 autorizados. No reclama jobs históricos ni ajenos.
+   * No reencola PROCESSING obsoleto de forma global.
+   */
+  async processAuthorizedJobIds(
+    jobIds: string[],
+    fixtureOwnerIds: string[],
+  ): Promise<{ processed: number; failed: number; abandoned: number; selected: string[] }> {
+    if (String(process.env.DRINKQUEST_IT_DISABLE_STORAGE_DELETION_WORKER || '') !== '1') {
+      throw new BadRequestException('e7_process_requires_worker_disabled');
+    }
+    let ids: string[];
+    try {
+      ids = normalizeAuthorizedJobIds(jobIds);
+    } catch (err) {
+      this.badRequestFrom(err, 'authorized_job_rejected');
+    }
+    const owners = await this.assertRealE7FixtureOwners(fixtureOwnerIds);
+
+    const jobs = await this.prisma.storageDeletionJob.findMany({
+      where: { id: { in: ids! } },
+      select: {
+        id: true,
+        objectKey: true,
+        formerUserId: true,
+        status: true,
+        attempts: true,
+        reason: true,
+      },
+    });
+    if (jobs.length !== ids!.length) throw new BadRequestException('authorized_job_missing');
+
+    for (const job of jobs) {
+      if (isE7FixtureMarkerJob(job)) throw new BadRequestException('fixture_marker_rejected');
+      try {
+        assertJobSelectableForE7(job, owners);
+      } catch (err) {
+        throw new BadRequestException(err instanceof Error ? err.message : 'authorized_job_rejected');
+      }
+    }
+
+    let processed = 0;
+    let failed = 0;
+    let abandoned = 0;
+    const selected: string[] = [];
+    for (const job of jobs) {
+      const claimed = await this.prisma.storageDeletionJob.updateMany({
+        where: {
+          id: job.id,
+          objectKey: job.objectKey,
+          formerUserId: job.formerUserId,
+          status: {
+            in: [
+              StorageDeletionJobStatus.PENDING,
+              StorageDeletionJobStatus.FAILED,
+              StorageDeletionJobStatus.DEFERRED,
+            ],
+          },
+        },
+        data: { status: StorageDeletionJobStatus.PROCESSING },
+      });
+      if (claimed.count !== 1) continue;
+      const fresh = await this.prisma.storageDeletionJob.findUnique({
+        where: { id: job.id },
+        select: {
+          id: true,
+          objectKey: true,
+          formerUserId: true,
+          status: true,
+          attempts: true,
+          reason: true,
+        },
+      });
+      const identityHolds =
+        fresh &&
+        fresh.objectKey === job.objectKey &&
+        String(fresh.formerUserId || '') === String(job.formerUserId || '') &&
+        !isE7FixtureMarkerJob(fresh) &&
+        !isHistoricalStorageJob(fresh.objectKey) &&
+        owners.has(String(fresh.formerUserId || '').toLowerCase());
+      if (!identityHolds) {
+        await this.prisma.storageDeletionJob.updateMany({
+          where: {
+            id: job.id,
+            status: StorageDeletionJobStatus.PROCESSING,
+            objectKey: job.objectKey,
+            formerUserId: job.formerUserId,
+          },
+          data: { status: job.status },
+        });
+        continue;
+      }
+      selected.push(job.id);
+      const outcome = await this.processClaimed(job.id, job.objectKey, job.formerUserId, job.attempts);
+      if (outcome === 'completed') processed += 1;
+      else if (outcome === 'abandoned') abandoned += 1;
+      else failed += 1;
+    }
+    return { processed, failed, abandoned, selected };
+  }
+
+  async findAuthorizedJobIdsForE7(
+    objectKeys: string[],
+    fixtureOwnerIds: string[],
+  ): Promise<string[]> {
+    const owners = await this.assertRealE7FixtureOwners(fixtureOwnerIds);
+    const keys = (objectKeys || []).map((k) => String(k || '').replace(/^\//, '').trim()).filter(Boolean);
+    if (keys.length === 0) return [];
+    if (keys.some((k) => isHistoricalStorageJob(k))) {
+      throw new BadRequestException('historical_job_rejected');
+    }
+    const jobs = await this.prisma.storageDeletionJob.findMany({
+      where: {
+        objectKey: { in: keys },
+        formerUserId: { in: [...owners] },
+      },
+      select: { id: true, objectKey: true, formerUserId: true, reason: true },
+    });
+    return jobs
+      .filter((job) => !isHistoricalStorageJob(job.objectKey) && !isE7FixtureMarkerJob(job))
+      .filter((job) => owners.has(String(job.formerUserId || '').toLowerCase()))
+      .map((job) => job.id);
+  }
+
+  async readAuthorizedJobStateForE7(
+    objectKey: string,
+    fixtureOwnerIds: string[],
+  ): Promise<{ jobStatus: string | null; lifecycleStatus: string | null; lastError: string | null }> {
+    const key = String(objectKey || '').replace(/^\//, '').trim();
+    if (!key || isHistoricalStorageJob(key)) throw new BadRequestException('historical_job_rejected');
+    const owners = await this.assertRealE7FixtureOwners(fixtureOwnerIds);
+    const segment = key.split('/').filter(Boolean)[1] || '';
+    if (!segment || !owners.has(segment.toLowerCase())) {
+      throw new BadRequestException('foreign_job_rejected');
+    }
+    const job = await this.prisma.storageDeletionJob.findFirst({
+      where: {
+        objectKey: key,
+        formerUserId: { in: [...owners] },
+        reason: { not: E7_FIXTURE_ATTEST_REASON },
+      },
+      select: { status: true, lastError: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    const life = await this.prisma.storageObjectLifecycle.findUnique({
+      where: { objectKey: key },
+      select: { status: true, ownerUserId: true },
+    });
+    if (life?.ownerUserId && !owners.has(String(life.ownerUserId).toLowerCase())) {
+      throw new BadRequestException('foreign_job_rejected');
+    }
+    return {
+      jobStatus: job?.status ?? null,
+      lifecycleStatus: life?.status ?? null,
+      lastError: job?.lastError ?? null,
+    };
+  }
+
+  async snapshotJobPreservationForE7(fixtureOwnerIds: string[]): Promise<{
+    historicalCount: number;
+    historicalPendingCount: number;
+    historicalFingerprint: string;
+    foreignCount: number;
+    foreignFingerprint: string;
+  }> {
+    const owners = new Set(
+      (fixtureOwnerIds || []).map((id) => String(id || '').trim().toLowerCase()).filter(Boolean),
+    );
+    const jobs = await this.prisma.storageDeletionJob.findMany({
+      select: { id: true, status: true, objectKey: true, formerUserId: true },
+    });
+    const fingerprint = (rows: Array<{ id: string; status: string }>) =>
+      createHash('sha256')
+        .update(rows.map((row) => `${row.id}:${row.status}`).sort().join('|'))
+        .digest('hex');
+    const historical = jobs.filter((job) => isHistoricalStorageJob(job.objectKey));
+    const foreign = jobs.filter(
+      (job) =>
+        !isHistoricalStorageJob(job.objectKey) &&
+        !owners.has(String(job.formerUserId || '').toLowerCase()),
+    );
+    return {
+      historicalCount: historical.length,
+      historicalPendingCount: historical.filter((job) => job.status === StorageDeletionJobStatus.PENDING)
+        .length,
+      historicalFingerprint: fingerprint(historical),
+      foreignCount: foreign.length,
+      foreignFingerprint: fingerprint(foreign),
+    };
+  }
+
+  async findAuthorizedJobIdsForFixtureOwnersForE7(fixtureOwnerIds: string[]): Promise<string[]> {
+    const owners = await this.assertRealE7FixtureOwners(fixtureOwnerIds);
+    const jobs = await this.prisma.storageDeletionJob.findMany({
+      where: {
+        formerUserId: { in: [...owners] },
+        reason: { not: E7_FIXTURE_ATTEST_REASON },
+        status: {
+          in: [
+            StorageDeletionJobStatus.PENDING,
+            StorageDeletionJobStatus.FAILED,
+            StorageDeletionJobStatus.DEFERRED,
+          ],
+        },
+      },
+      select: { id: true, objectKey: true, formerUserId: true, reason: true },
+      take: 25,
+    });
+    return jobs
+      .filter((job) => !isHistoricalStorageJob(job.objectKey) && !isE7FixtureMarkerJob(job))
+      .filter((job) => {
+        const owner = String(job.formerUserId || '').toLowerCase();
+        const segment = job.objectKey.replace(/^\//, '').split('/').filter(Boolean)[1] || '';
+        return owners.has(owner) && (!segment || segment.toLowerCase() === owner);
+      })
+      .map((job) => job.id);
+  }
+
+  async requeueAuthorizedJobId(jobId: string, fixtureOwnerIds: string[]): Promise<string> {
+    let ids: string[];
+    try {
+      ids = normalizeAuthorizedJobIds([jobId]);
+    } catch (err) {
+      this.badRequestFrom(err, 'authorized_job_rejected');
+    }
+    const owners = await this.assertRealE7FixtureOwners(fixtureOwnerIds);
+    const job = await this.prisma.storageDeletionJob.findUnique({
+      where: { id: ids![0] },
+      select: {
+        id: true,
+        objectKey: true,
+        formerUserId: true,
+        status: true,
+        attempts: true,
+        reason: true,
+      },
+    });
+    if (!job) throw new BadRequestException('authorized_job_missing');
+    if (isE7FixtureMarkerJob(job)) throw new BadRequestException('fixture_marker_rejected');
+    if (isHistoricalStorageJob(job.objectKey)) throw new BadRequestException('historical_job_rejected');
+    const owner = String(job.formerUserId || '').toLowerCase();
+    if (!owner || !owners.has(owner)) throw new BadRequestException('foreign_job_rejected');
+    const segment = job.objectKey.replace(/^\//, '').split('/').filter(Boolean)[1] || '';
+    if (segment && segment.toLowerCase() !== owner) {
+      throw new BadRequestException('job_owner_scope_mismatch');
+    }
+    if (!['FAILED', 'DEFERRED', 'ABANDONED'].includes(job.status)) {
+      throw new BadRequestException('authorized_job_status_rejected');
+    }
+    const updated = await this.prisma.storageDeletionJob.updateMany({
+      where: {
+        id: job.id,
+        objectKey: job.objectKey,
+        formerUserId: job.formerUserId,
+        status: job.status,
+      },
+      data: {
+        status: StorageDeletionJobStatus.PENDING,
+        nextAttemptAt: new Date(),
+        attempts: Math.min(job.attempts ?? 0, 7),
+      },
+    });
+    if (updated.count !== 1) throw new BadRequestException('authorized_job_status_rejected');
+    return job.id;
   }
 
   async processPendingBatch(): Promise<{ processed: number; failed: number; abandoned: number }> {
