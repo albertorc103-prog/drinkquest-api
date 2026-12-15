@@ -3,6 +3,8 @@
 **Fecha de preparación:** 2026-12-15  
 **Backend:** `C:\Users\Beto\Documents\vesper\backend`  
 **Rama:** `integration/cloud-it`  
+**SHA código probe (IT-01):** `9fe85e3d4889c23cf1f062013b7ca7dcc23557b6`  
+**SHA autorizado IT-02 (sin deploy):** `5fd345f7a9ca824104ff528b72a5535d0086dea9`  
 **Estado E.8:** **NO CERRADO** — pendiente evidencia real de E8-P1…E8-P6 + E8-CLEAN
 
 ## 0. Recepción

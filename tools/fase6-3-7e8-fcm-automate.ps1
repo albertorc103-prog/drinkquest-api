@@ -11,12 +11,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location 'C:\Users\Beto\Documents\vesper\backend'
 
-# SHA autorizados. Tras publish E.8.9.1, IT-01 usa el tip con probe; IT-02 permanece en el SHA live previo.
-# Se actualizan en el commit de pin post-push (AuthorizedShaIt01 = tip publicado).
-$AuthorizedSha = '5fd345f7a9ca824104ff528b72a5535d0086dea9'
-$AuthorizedShaIt01 = '5fd345f7a9ca824104ff528b72a5535d0086dea9'
+# SHA autorizados E.8.9.1: IT-01 tip con probe; IT-02 permanece en el live previo (sin deploy).
+$AuthorizedSha = '9fe85e3d4889c23cf1f062013b7ca7dcc23557b6'
+$AuthorizedShaIt01 = '9fe85e3d4889c23cf1f062013b7ca7dcc23557b6'
 $AuthorizedShaIt02 = '5fd345f7a9ca824104ff528b72a5535d0086dea9'
-$PrivacyProbeRequiresPublish = $true
+$PrivacyProbeRequiresPublish = $false
 $ItProject = 'drinkquest-integration-fcm'
 $ProdProject = 'drinkquest-d400a'
 $ItServiceIds = @('srv-dccos7brjlhs739od40g', 'srv-dcg06dks728c73eou7ug')
