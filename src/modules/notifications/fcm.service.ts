@@ -1,6 +1,17 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { sanitizeErrorForLog } from '../../common/logging/log-sanitize.util';
 import { PrismaService } from '../../database/prisma.service';
+
+export type FcmSelectionReport = {
+  enabled: boolean;
+  selectedCount: number;
+  tokenFingerprints: string[];
+  familyFingerprints: string[];
+  sendInvoked: boolean;
+  successCount: number;
+  failureCount: number;
+};
 
 export type FcmSendOptions = {
   /** Sin payload `notification`: la app construye el aviso (texto completo, agrupación). */
@@ -81,6 +92,50 @@ export class FcmService implements OnModuleInit {
     return this.messaging != null;
   }
 
+  /**
+   * Informe de selección real (familia activa) sin exponer el token completo.
+   * Usado por el probe IT E.8 para distinguir exclusión de envío omitido por script.
+   */
+  async inspectActiveBoundTokens(userId: string): Promise<Omit<FcmSelectionReport, 'sendInvoked' | 'successCount' | 'failureCount'>> {
+    const bound = await this.loadActiveBoundTokens([userId]);
+    return {
+      enabled: this.enabled,
+      selectedCount: bound.length,
+      tokenFingerprints: bound.map((row) => this.fingerprint(row.token)),
+      familyFingerprints: bound.map((row) => this.fingerprint(row.familyId).slice(0, 8)),
+    };
+  }
+
+  /**
+   * Invoca la misma ruta de selección/envío que sendToUser y reporta el resultado.
+   * selectedCount=0 + sendInvoked=false es exclusión real de FcmService.
+   */
+  async sendToUserReported(
+    userId: string,
+    title: string,
+    body?: string,
+    data?: Record<string, string>,
+    options?: FcmSendOptions,
+  ): Promise<FcmSelectionReport> {
+    const bound = await this.loadActiveBoundTokens([userId]);
+    const base = {
+      enabled: this.enabled,
+      selectedCount: bound.length,
+      tokenFingerprints: bound.map((row) => this.fingerprint(row.token)),
+      familyFingerprints: bound.map((row) => this.fingerprint(row.familyId).slice(0, 8)),
+    };
+    if (!this.messaging || bound.length === 0) {
+      return { ...base, sendInvoked: false, successCount: 0, failureCount: 0 };
+    }
+    const result = await this.sendToTokens(bound, title, body, data, options);
+    return {
+      ...base,
+      sendInvoked: true,
+      successCount: result.successCount,
+      failureCount: result.failureCount,
+    };
+  }
+
   async sendToUser(
     userId: string,
     title: string,
@@ -92,6 +147,10 @@ export class FcmService implements OnModuleInit {
     const bound = await this.loadActiveBoundTokens([userId]);
     if (bound.length === 0) return;
     await this.sendToTokens(bound, title, body, data, options);
+  }
+
+  private fingerprint(value: string): string {
+    return createHash('sha256').update(String(value)).digest('hex').slice(0, 12);
   }
 
   async sendToUsers(
@@ -164,8 +223,10 @@ export class FcmService implements OnModuleInit {
     body?: string,
     data?: Record<string, string>,
     options?: FcmSendOptions,
-  ): Promise<void> {
-    if (!this.messaging || rows.length === 0) return;
+  ): Promise<{ successCount: number; failureCount: number }> {
+    if (!this.messaging || rows.length === 0) {
+      return { successCount: 0, failureCount: 0 };
+    }
     const tokens = rows.map((r) => r.token);
     const payloadData: Record<string, string> = {
       ...(data ?? {}),
@@ -193,9 +254,15 @@ export class FcmService implements OnModuleInit {
             : {}),
         },
       });
+      let successCount = 0;
+      let failureCount = 0;
       const staleIds: string[] = [];
       result.responses.forEach((res, idx) => {
-        if (res.success) return;
+        if (res.success) {
+          successCount += 1;
+          return;
+        }
+        failureCount += 1;
         const code = res.error?.code ?? '';
         if (
           code.includes('registration-token-not-registered') ||
@@ -211,8 +278,10 @@ export class FcmService implements OnModuleInit {
         });
         this.logger.log(`FCM: eliminados ${staleIds.length} tokens inválidos`);
       }
+      return { successCount, failureCount };
     } catch (err) {
       this.logger.warn(`FCM send falló: ${sanitizeErrorForLog(err).message}`);
+      return { successCount: 0, failureCount: rows.length };
     }
   }
 }

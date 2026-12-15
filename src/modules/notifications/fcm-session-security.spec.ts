@@ -402,6 +402,37 @@ describe('FASE 6.3.7C.3 / C.3.2 — SEC-7A-09 FCM session binding', () => {
     expect(h.deviceTokens).toHaveLength(0);
   });
 
+  it('E8-LOA: sesión revocada no registra FCM y un login nuevo sí puede hacerlo', async () => {
+    const { service, rows, refresh } = makeNotificationsHarness([
+      { userId: USER_A, familyId: FAM_1 },
+      { userId: USER_A, familyId: FAM_2 },
+    ]);
+    const token = 'fcm-loa-token-aaaaaaaaaaaaaa';
+    await service.registerDeviceToken(USER_A, token, 'android', FAM_1);
+    expect(rows).toHaveLength(1);
+    const previousId = rows[0].id;
+
+    for (const row of refresh) row.revokedAt = new Date();
+    rows.splice(0, rows.length);
+
+    await expect(
+      service.registerDeviceToken(USER_A, token, 'android', FAM_1),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(rows).toHaveLength(0);
+
+    refresh.push({
+      id: randomUUID(),
+      userId: USER_A,
+      familyId: FAM_2,
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + 86_400_000),
+    });
+    const created = await service.registerDeviceToken(USER_A, token, 'android', FAM_2);
+    expect(rows).toHaveLength(1);
+    expect(created.familyId).toBe(FAM_2);
+    expect(created.id).not.toBe(previousId);
+  });
+
   it('changePassword y resetPassword purgan FCM', async () => {
     const h1 = makeAuthHarness({ password: 'OldPass12!' });
     await h1.ensurePassword();
@@ -486,6 +517,60 @@ describe('FASE 6.3.7C.3 / C.3.2 — SEC-7A-09 FCM session binding', () => {
     expect(send).toHaveBeenCalledWith(
       expect.objectContaining({ tokens: ['tok-active-1111111111111111'] }),
     );
+  });
+
+  it('sendToUserReported usa la misma selección activa que sendToUser', async () => {
+    const refreshRows = [
+      {
+        userId: USER_A,
+        familyId: FAM_1,
+        revokedAt: null as Date | null,
+        expiresAt: new Date(Date.now() + 86_400_000),
+      },
+      {
+        userId: USER_A,
+        familyId: FAM_DEAD,
+        revokedAt: new Date(),
+        expiresAt: new Date(Date.now() + 86_400_000),
+      },
+    ];
+    const prisma: any = {
+      deviceToken: {
+        findMany: jest.fn(async () => [
+          { id: '1', userId: USER_A, token: 'tok-active-1111111111111111', familyId: FAM_1 },
+          { id: '2', userId: USER_A, token: 'tok-legacy-2222222222222222', familyId: null },
+          { id: '3', userId: USER_A, token: 'tok-revoked-3333333333333333', familyId: FAM_DEAD },
+        ]),
+      },
+      refreshToken: {
+        findMany: jest.fn(async ({ where }: any) =>
+          refreshRows.filter((t) => {
+            if (where.userId?.in && !where.userId.in.includes(t.userId)) return false;
+            if (where.familyId?.in && !where.familyId.in.includes(t.familyId)) return false;
+            if (where.revokedAt === null && t.revokedAt) return false;
+            return true;
+          }),
+        ),
+      },
+    };
+    const fcm = new FcmService(prisma);
+    const send = jest.fn(async ({ tokens }: { tokens: string[] }) => ({
+      responses: tokens.map(() => ({ success: true })),
+    }));
+    (fcm as any).messaging = { sendEachForMulticast: send };
+
+    const delivered = await fcm.sendToUserReported(USER_A, 't', 'b');
+    expect(delivered.selectedCount).toBe(1);
+    expect(delivered.sendInvoked).toBe(true);
+    expect(delivered.successCount).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    refreshRows[0].revokedAt = new Date();
+    send.mockClear();
+    const excluded = await fcm.sendToUserReported(USER_A, 't', 'revoked');
+    expect(excluded.selectedCount).toBe(0);
+    expect(excluded.sendInvoked).toBe(false);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('fallo PostgreSQL en carga de tokens no habilita envío privado', async () => {
