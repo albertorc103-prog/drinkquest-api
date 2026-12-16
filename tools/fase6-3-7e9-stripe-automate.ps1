@@ -1,9 +1,17 @@
 ﻿#Requires -Version 5.1
-# Automatización E.9 Stripe Test Mode (Sandbox DrinkQuest) — solo IT.
+# Automatización E.9 / E.9.6 Stripe Test Mode (Sandbox DrinkQuest) — solo IT.
 # Offline por defecto. No imprime secretos. No muta históricos.
-# Execute / credentials-check requieren autorización explícita posterior.
+# Execute / credentials-check / backup-execute requieren autorización explícita posterior.
 param(
-  [ValidateSet('offline', 'credentials-check', 'execute', 'restore-resume')]
+  [ValidateSet(
+    'offline',
+    'credentials-check',
+    'backup-prepare',
+    'backup-execute',
+    'migrate-precheck',
+    'execute',
+    'restore-resume'
+  )]
   [string]$Mode = 'offline'
 )
 
@@ -28,6 +36,9 @@ $ProdWebhookUrl = 'https://drinkquest-api.onrender.com/api/v1/webhooks/stripe'
 $AuthorizedStripeAccountId = 'acct_1Tpypj3bZf7cqrTs'
 $AuthorizedStripeAccountFp = 'd2cc505bf840'
 $AuthorizedE9WebhookEndpointId = 'we_1UnKJO3bZf7cqrTsyCD5SQdC'
+$PinnedPgHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
+$PinnedPgDb = 'drinkquest_integration_test'
+$PinnedPgUser = 'drinkquest_test'
 
 function Write-Safe([string]$Message) { Write-Host $Message }
 
@@ -38,6 +49,10 @@ function Clear-TemporaryAuth {
     'DRINKQUEST_IT_STRIPE_E9_MUTATE_AUTHORIZED',
     'DRINKQUEST_IT_STRIPE_E9_CREDENTIALS_CHECK',
     'DRINKQUEST_IT_STRIPE_E9_RESTORE',
+    'DRINKQUEST_IT_STRIPE_E9_CLEANUP',
+    'DRINKQUEST_IT_BACKUP_AUTHORIZED',
+    'DRINKQUEST_IT_WRITE_AUTHORIZED',
+    'DRINKQUEST_IT_MIGRATE_PRECHECK',
     'DQ_IT_STRIPE_SECRET_KEY',
     'DQ_IT_STRIPE_WEBHOOK_SECRET'
   )) {
@@ -70,19 +85,29 @@ function Assert-OfflineGuards {
   if ($LASTEXITCODE -ne 0) { throw 'offline_prep_failed' }
   node .\tools\fase6-3-7e9-stripe-credentials.mjs offline
   if ($LASTEXITCODE -ne 0) { throw 'offline_credentials_failed' }
+  node .\tools\fase6-3-7e9-stripe-manifest.mjs
+  if ($LASTEXITCODE -ne 0) { throw 'offline_manifest_failed' }
+  node .\tools\fase6-3-7e9-stripe-test-clocks.mjs
+  if ($LASTEXITCODE -ne 0) { throw 'offline_test_clocks_failed' }
   node .\tools\fase6-3-7e9-stripe-live-runner.mjs offline
   if ($LASTEXITCODE -ne 0) { throw 'offline_live_runner_failed' }
+  node .\tools\fase6-3-7e9-6-migrate-precheck.mjs offline
+  if ($LASTEXITCODE -ne 0) { throw 'offline_migrate_precheck_failed' }
 
   $scriptText = Get-Content -Raw '.\tools\fase6-3-7e9-stripe-automate.ps1'
   if ($scriptText -notmatch "Mode -eq 'credentials-check'") { throw 'credentials_check_mode_missing' }
   if ($scriptText -notmatch "Mode -eq 'execute'") { throw 'execute_mode_missing' }
   if ($scriptText -notmatch "Mode -eq 'restore-resume'") { throw 'restore_resume_mode_missing' }
+  if ($scriptText -notmatch "Mode -eq 'backup-prepare'") { throw 'backup_prepare_mode_missing' }
+  if ($scriptText -notmatch "Mode -eq 'backup-execute'") { throw 'backup_execute_mode_missing' }
+  if ($scriptText -notmatch "Mode -eq 'migrate-precheck'") { throw 'migrate_precheck_mode_missing' }
   if ($scriptText -notmatch 'historical_legend_subs|HISTORICAL') { throw 'historical_preserve_guard_missing' }
   if ($scriptText -notmatch 'sk_live_' -or $scriptText -notmatch 'rk_live_') { throw 'live_key_block_missing' }
   if ($scriptText -notmatch 'rk_test_') { throw 'restricted_test_key_support_missing' }
   if ($scriptText -notmatch 'prod_sandbox_webhook|PROD_WEBHOOK') { throw 'prod_webhook_guard_missing' }
   if ($scriptText -notmatch 'acct_1Tpypj3bZf7cqrTs') { throw 'account_id_pin_missing_in_script' }
   if ($scriptText -notmatch 'we_1UnKJO3bZf7cqrTsyCD5SQdC') { throw 'webhook_id_pin_missing_in_script' }
+  if ($scriptText -notmatch 'TEST_CLOCKS') { throw 'test_clocks_marker_missing' }
   if ($scriptText -match 'git add \.') { throw 'git_add_dot_forbidden' }
 
   Write-Safe "AUTHORIZED_SHA_IT01=$AuthorizedShaIt01"
@@ -90,6 +115,9 @@ function Assert-OfflineGuards {
   Write-Safe "AUTHORIZED_STRIPE_ACCOUNT_ID=$AuthorizedStripeAccountId"
   Write-Safe "AUTHORIZED_STRIPE_ACCOUNT_FP=$AuthorizedStripeAccountFp"
   Write-Safe "AUTHORIZED_E9_WEBHOOK_ENDPOINT_ID=$AuthorizedE9WebhookEndpointId"
+  Write-Safe "PINNED_PG_HOST=$PinnedPgHost"
+  Write-Safe "PINNED_PG_DB=$PinnedPgDb"
+  Write-Safe "PINNED_PG_USER=$PinnedPgUser"
   Write-Safe 'STRIPE_MODE=test_sandbox_only'
   Write-Safe 'STRIPE_KEY_ALLOW=sk_test_,rk_test_'
   Write-Safe 'STRIPE_KEY_DENY=sk_live_,rk_live_,pk_test_,pk_live_'
@@ -99,7 +127,11 @@ function Assert-OfflineGuards {
   Write-Safe 'HISTORICAL_LEGEND_SUBS_PRESERVED=1'
   Write-Safe 'E9_WEBHOOK_STARTS_DISABLED=1'
   Write-Safe 'E9_WEBHOOK_EVENTS_REQUIRED_COUNT=8'
-  Write-Safe 'TEST_CLOCKS_IN_RUNNER=0'
+  Write-Safe 'TEST_CLOCKS_IN_RUNNER=1'
+  Write-Safe 'TEST_CLOCKS_PERMISSION=Test_Clocks_Read_Write'
+  Write-Safe 'APP_CLOCK_IT=DRINKQUEST_IT_CLOCK_OFFSET_MS'
+  Write-Safe 'SERVER_WALL_CLOCK_UNTOUCHED=1'
+  Write-Safe 'MANIFEST_CLEANUP=1'
   Write-Safe 'PROD_WEBHOOK_MUST_BE_DISABLED_BEFORE_EVENTS=1'
   Write-Safe 'NO_EVENT_REPLAY_TO_PRODUCTION=1'
   Write-Safe 'COMMERCIAL_POLICIES_IMPLEMENTED_OFFLINE=1'
@@ -107,6 +139,7 @@ function Assert-OfflineGuards {
   Write-Safe 'EXECUTE_BLOCKED=1'
   Write-Safe 'RENDER_MUTATION_DEFAULT=0'
   Write-Safe 'STRIPE_MUTATION_DEFAULT=0'
+  Write-Safe 'DEPLOY_NOT_PERFORMED=1'
   Write-Safe 'OFFLINE_E9_STRIPE_AUTOMATE=PASS'
 }
 
@@ -125,11 +158,15 @@ function Write-CommercialDecisions {
 
 function Write-MatrixPrepared {
   Write-Safe 'E9_MATRIX_GROUPS=A,T,B,C,D,E,F,G,H,I'
+  Write-Safe 'E9_MATRIX_GROUPED=G-A,G-T-CLOCK,G-T-APP,G-T-INTERACTIVE,G-C,G-D,G-E,G-G,G-H,G-I'
   Write-Safe 'E9_MATRIX_TRIAL=E9-T01..E9-T15'
   Write-Safe 'E9_MATRIX_CORE=E9-A01..A06,C01..C04,D01..D03,E01..E03,F01..F04,G01..G03,H01..H03,I01,CLEAN'
   Write-Safe 'E9_WEBHOOK_EVENT_GAP=none'
-  Write-Safe 'E9_CHECKOUT_INTERACTIVE=T1,T2,T4,T11,T12,T13'
+  Write-Safe 'E9_CHECKOUT_INTERACTIVE=G-T-INTERACTIVE(T04-T08,B06);C04_SCA_may_be_manual'
+  Write-Safe 'E9_SUBSCRIPTION_CLOCK=G-T-CLOCK,G-C,G-D,G-E'
+  Write-Safe 'E9_APP_CLOCK_GRACE=G-T-APP'
   Write-Safe 'E9_CLOSURE_STEPS=pending_events_review,disable_e9_webhook,restore_prior_webhook_disabled_or_as_authorized,no_replay_to_prod'
+  Write-Safe 'E9_DEPLOYS_PLANNED=2 (IT-01 publish + IT-01 restore env); IT-02=0'
 }
 
 if ($Mode -eq 'offline') {
@@ -137,6 +174,57 @@ if ($Mode -eq 'offline') {
   Write-CommercialDecisions
   Write-MatrixPrepared
   Write-Safe 'E9_AUTOMATE_OFFLINE=DONE'
+  exit 0
+}
+
+if ($Mode -eq 'backup-prepare') {
+  Write-Safe 'E9_MODE=backup-prepare'
+  Write-Safe "PINNED_PG_HOST=$PinnedPgHost"
+  Write-Safe "PINNED_PG_DB=$PinnedPgDb"
+  Write-Safe "PINNED_PG_USER=$PinnedPgUser"
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e9-6-backup-it.ps1 -OfflineSimulation
+  if ($LASTEXITCODE -ne 0) { throw 'backup_prepare_failed' }
+  Write-Safe 'E9_AUTOMATE_BACKUP_PREPARE=DONE'
+  exit 0
+}
+
+if ($Mode -eq 'backup-execute') {
+  Write-Safe 'E9_MODE=backup-execute'
+  Write-Safe 'E9_SCOPE=IT_POSTGRES_ONLY'
+  Write-Safe "PINNED_PG_HOST=$PinnedPgHost"
+  Write-Safe "PINNED_PG_DB=$PinnedPgDb"
+  Write-Safe "PINNED_PG_USER=$PinnedPgUser"
+  Write-Safe 'HINT=copy_external_IT_URL_to_clipboard_then_run'
+  if ([string]$env:DRINKQUEST_IT_BACKUP_AUTHORIZED -ne '1') {
+    Clear-TemporaryAuth
+    throw 'backup_execute_not_authorized'
+  }
+  if ([string]$env:DRINKQUEST_IT_WRITE_AUTHORIZED -eq '1') {
+    Clear-TemporaryAuth
+    throw 'backup_must_not_enable_write'
+  }
+  try {
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e9-6-backup-it.ps1 -ExecuteBackup
+    if ($LASTEXITCODE -ne 0) { throw 'backup_execute_failed' }
+    Write-Safe 'E9_AUTOMATE_BACKUP_EXECUTE=DONE'
+  } finally {
+    Remove-Item Env:DRINKQUEST_IT_BACKUP_AUTHORIZED -ErrorAction SilentlyContinue
+    Remove-Item Env:DRINKQUEST_TEST_DATABASE_URL -ErrorAction SilentlyContinue
+  }
+  exit 0
+}
+
+if ($Mode -eq 'migrate-precheck') {
+  Write-Safe 'E9_MODE=migrate-precheck'
+  Write-Safe 'E9_MIGRATE_APPLY=0'
+  node .\tools\fase6-3-7e9-6-migrate-precheck.mjs offline
+  if ($LASTEXITCODE -ne 0) { throw 'migrate_precheck_offline_failed' }
+  if ([string]$env:DRINKQUEST_IT_MIGRATE_PRECHECK -eq '1') {
+    node .\tools\fase6-3-7e9-6-migrate-precheck.mjs remote-hint
+    if ($LASTEXITCODE -ne 0) { throw 'migrate_precheck_remote_hint_failed' }
+  }
+  Write-Safe 'E9_AUTOMATE_MIGRATE_PRECHECK=DONE'
+  Write-Safe 'E9_MIGRATE_APPLY_REQUIRES=backup_manifest_ok+DRINKQUEST_IT_WRITE_AUTHORIZED=1+owner_GO'
   exit 0
 }
 
@@ -172,6 +260,7 @@ if ($Mode -eq 'credentials-check') {
     node .\tools\fase6-3-7e9-stripe-credentials.mjs check
     if ($LASTEXITCODE -ne 0) { throw 'credentials_check_failed' }
     Write-Safe 'E9_AUTOMATE_CREDENTIALS_CHECK=DONE'
+    Write-Safe 'E9_PERMISSION_REQUIRED_NEXT=Test_Clocks_Read_Write'
   } finally {
     Remove-Item Env:STRIPE_SECRET_KEY -ErrorAction SilentlyContinue
     Remove-Item Env:STRIPE_WEBHOOK_SECRET -ErrorAction SilentlyContinue
@@ -185,6 +274,7 @@ if ($Mode -eq 'execute') {
   Write-Safe 'E9_SCOPE=IT_SANDBOX_ONLY'
   Write-Safe 'HISTORICAL_LEGEND_SUBS_PRESERVED=1'
   Write-Safe 'HISTORICAL_CUSTOMERS_PRESERVED=1'
+  Write-Safe 'TEST_CLOCKS_IN_RUNNER=1'
   Write-CommercialDecisions
   if (
     [string]$env:DRINKQUEST_IT_STRIPE_E9_AUTHORIZED -ne '1' -or
@@ -195,19 +285,26 @@ if ($Mode -eq 'execute') {
     Clear-TemporaryAuth
     throw 'execute_not_authorized_in_this_window'
   }
-  # Preflight documentado: webhook E9 enable, prod webhook disabled, Render env, matrix.
-  # La corrida live permanece bloqueada hasta GO de implementación completa del runner.
-  Write-Safe 'E9_PRECHECK=prepared'
+  $secretPresent = -not [string]::IsNullOrWhiteSpace($env:DQ_IT_STRIPE_SECRET_KEY)
+  if (-not $secretPresent) { throw 'DQ_IT_STRIPE_SECRET_KEY ausente for execute' }
+  $key = [string]$env:DQ_IT_STRIPE_SECRET_KEY
+  if ($key -like 'sk_live_*' -or $key -like 'rk_live_*') { throw 'stripe_live_key_blocked' }
+  Write-Safe 'E9_PRECHECK=live_runner_gates'
   Write-Safe 'E9_REQUIRE_PROD_WEBHOOK_DISABLED=1'
   Write-Safe 'E9_REQUIRE_E9_WEBHOOK_ENABLED_DURING_RUN_ONLY=1'
   Write-Safe 'E9_REQUIRE_NO_OTHER_ACTIVE_DQ_DESTINATIONS=1'
-  Write-Safe 'E9_DEPLOY_MIN=1'
-  Write-Safe 'E9_DEPLOY_SCOPE=IT_env_stripe_test_optional'
+  Write-Safe 'E9_DEPLOY_MIN=2'
+  Write-Safe 'E9_DEPLOY_SCOPE=IT01_only'
   try {
+    $env:STRIPE_SECRET_KEY = $env:DQ_IT_STRIPE_SECRET_KEY
+    if ([string]::IsNullOrWhiteSpace($env:DRINKQUEST_IT_STRIPE_E9_CLEANUP)) {
+      $env:DRINKQUEST_IT_STRIPE_E9_CLEANUP = '1'
+    }
     node .\tools\fase6-3-7e9-stripe-live-runner.mjs live
     if ($LASTEXITCODE -ne 0) { throw 'e9_live_runner_blocked_or_failed' }
     Write-Safe 'E9_AUTOMATE_EXECUTE=DONE'
   } finally {
+    Remove-Item Env:STRIPE_SECRET_KEY -ErrorAction SilentlyContinue
     Clear-TemporaryAuth
   }
   exit 0
@@ -222,10 +319,22 @@ if ($Mode -eq 'restore-resume') {
     throw 'restore_not_authorized_in_this_window'
   }
   Write-Safe 'E9_RESTORE_STEPS=1_list_pending_webhook_events,2_disable_e9_webhook,3_confirm_prod_webhook_not_enabled_for_e9_replay,4_clear_temp_env,5_health_it01_it02'
-  Write-Safe 'E9_RESTORE_AUTOMATION=prepared_manual_dashboard_assist'
   Write-Safe 'E9_NO_EVENT_REPLAY_TO_PRODUCTION=1'
-  Clear-TemporaryAuth
-  Write-Safe 'E9_AUTOMATE_RESTORE_RESUME=PREPARED'
+  try {
+    if (-not [string]::IsNullOrWhiteSpace($env:DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID)) {
+      if (-not [string]::IsNullOrWhiteSpace($env:DQ_IT_STRIPE_SECRET_KEY)) {
+        $env:STRIPE_SECRET_KEY = $env:DQ_IT_STRIPE_SECRET_KEY
+      }
+      node .\tools\fase6-3-7e9-stripe-live-runner.mjs restore-resume
+      if ($LASTEXITCODE -ne 0) { throw 'restore_resume_runner_failed' }
+    } else {
+      Write-Safe 'E9_RESTORE_AUTOMATION=manual_dashboard_assist_without_run_id'
+    }
+    Write-Safe 'E9_AUTOMATE_RESTORE_RESUME=DONE'
+  } finally {
+    Remove-Item Env:STRIPE_SECRET_KEY -ErrorAction SilentlyContinue
+    Clear-TemporaryAuth
+  }
   exit 0
 }
 

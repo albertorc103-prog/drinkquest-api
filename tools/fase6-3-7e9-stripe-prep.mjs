@@ -228,11 +228,96 @@ export const E9_PERMISSIONS_MATRIX = Object.freeze([
   {
     resource: 'Test Clocks',
     ops: ['Read', 'Write'],
-    required: false,
-    note: 'NO autorizado E.9.5; runner no implementa Test Clocks',
+    required: 'execute',
+    note: 'E.9.6: fixtures trial/renovación/downgrade/cancel; Dashboard → Test helpers → Test clocks',
   },
   { resource: 'Refunds', ops: ['Write'], required: false, note: 'DEC-08 prohibido' },
   { resource: 'Products/Prices', ops: ['Write'], required: false, note: 'históricos protegidos' },
+]);
+
+/** Permiso Stripe exacto a conceder en rk_test_ (Dashboard Restricted key). */
+export const E9_TEST_CLOCKS_PERMISSION = Object.freeze({
+  resource: 'Test Clocks',
+  ops: ['Read', 'Write'],
+  dashboardPath: 'Developers → API keys → Restricted key → Test helpers → Test clocks',
+  redundantForbidden: ['Refunds Write', 'Products Write', 'Prices Write', 'Webhook Endpoints Write'],
+});
+
+/**
+ * Casos consolidados A–I / T1–T15 para ejecución agrupada.
+ * clock=stripe → Test Clock; clock=app → DRINKQUEST_IT_CLOCK_*; interactive=Checkout UI.
+ */
+export const E9_GROUPED_SCENARIOS = Object.freeze([
+  {
+    id: 'G-A',
+    covers: ['E9-A01', 'E9-A02', 'E9-A03', 'E9-A04', 'E9-A05', 'E9-A06'],
+    mode: 'read',
+    clock: 'none',
+    note: 'identidad, precios, webhook disabled, aislamiento',
+  },
+  {
+    id: 'G-T-CLOCK',
+    covers: ['E9-T01', 'E9-T02', 'E9-T03', 'E9-T09', 'E9-T10', 'E9-T11', 'E9-T12', 'E9-T13', 'E9-B01'],
+    mode: 'subscription_api',
+    clock: 'stripe',
+    note: 'trial 30d + primer cobro ok/fail + recover vía Test Clock (no Checkout)',
+  },
+  {
+    id: 'G-T-APP',
+    covers: ['E9-T14', 'E9-T15', 'E9-F01', 'E9-F02', 'E9-F03', 'E9-F04'],
+    mode: 'subscription_api',
+    clock: 'app',
+    note: 'gracia 7d sticky con reloj DrinkQuest IT (offset)',
+  },
+  {
+    id: 'G-T-INTERACTIVE',
+    covers: ['E9-T04', 'E9-T05', 'E9-T06', 'E9-T07', 'E9-T08', 'E9-B06'],
+    mode: 'interactive',
+    clock: 'none',
+    note: 'Checkout real / concurrencia / admin exception — intervención manual',
+  },
+  {
+    id: 'G-C',
+    covers: ['E9-C01', 'E9-C02', 'E9-C03', 'E9-C04'],
+    mode: 'subscription_api',
+    clock: 'stripe',
+    note: 'upgrade; C04 SCA puede ser interactive',
+  },
+  {
+    id: 'G-D',
+    covers: ['E9-D01', 'E9-D02', 'E9-D03'],
+    mode: 'subscription_api',
+    clock: 'stripe',
+    note: 'downgrade schedule + period end',
+  },
+  {
+    id: 'G-E',
+    covers: ['E9-E01', 'E9-E02', 'E9-E03'],
+    mode: 'subscription_api',
+    clock: 'stripe',
+    note: 'cancel period end + bar delete cancel',
+  },
+  {
+    id: 'G-G',
+    covers: ['E9-G01', 'E9-G02', 'E9-G03'],
+    mode: 'app_api',
+    clock: 'none',
+    note: 'idempotencia / ownership vía IT-01',
+  },
+  {
+    id: 'G-H',
+    covers: ['E9-H01', 'E9-H02', 'E9-H03'],
+    mode: 'webhook',
+    clock: 'none',
+    note: 'firma + dedup (fixtures previos)',
+  },
+  {
+    id: 'G-I',
+    covers: ['E9-I01', 'E9-CLEAN'],
+    mode: 'cleanup',
+    clock: 'none',
+    note: 'cleanup manifiesto + Test Clocks del run',
+  },
 ]);
 
 function info(msg) {
@@ -443,9 +528,11 @@ export function runOffline() {
   if (E9_PERMISSIONS_MATRIX.some((r) => r.resource === 'Refunds' && r.required !== false)) {
     throw new Error('refunds_write_must_remain_forbidden');
   }
-  if (E9_PERMISSIONS_MATRIX.some((r) => r.resource === 'Test Clocks' && r.required)) {
-    throw new Error('test_clocks_must_remain_unauthorized');
+  const testClocks = E9_PERMISSIONS_MATRIX.find((r) => r.resource === 'Test Clocks');
+  if (!testClocks || testClocks.required !== 'execute') {
+    throw new Error('test_clocks_must_be_execute_scoped');
   }
+  if (E9_GROUPED_SCENARIOS.length < 8) throw new Error('grouped_scenarios_incomplete');
 
   assertAuthorizedStripeAccountId(AUTHORIZED_STRIPE_ACCOUNT_ID);
   assertAuthorizedE9WebhookEndpointId(AUTHORIZED_E9_WEBHOOK_ENDPOINT_ID);
@@ -482,7 +569,9 @@ export function runOffline() {
   info(`commercial_decisions_approved=${COMMERCIAL_DECISIONS_APPROVED.length}`);
   info(`authorized_sha_it01=${AUTHORIZED_SHA_IT01}`);
   info(`authorized_sha_it02=${AUTHORIZED_SHA_IT02}`);
-  info('test_clocks_implemented_in_runner=0');
+  info('test_clocks_implemented_in_runner=1');
+  info(`test_clocks_permission=${E9_TEST_CLOCKS_PERMISSION.resource}:${E9_TEST_CLOCKS_PERMISSION.ops.join('+')}`);
+  info(`grouped_scenarios=${E9_GROUPED_SCENARIOS.map((s) => s.id).join(',')}`);
   info('historical_resources_protected=1');
   info('prod_webhook_must_stay_disabled_before_events=1');
   info('e9_webhook_starts_disabled=1');

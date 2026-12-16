@@ -1,4 +1,5 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
 import { BarAccessDeniedException } from './exceptions/bar-access-denied.exception';
 import {
@@ -52,15 +53,15 @@ export class BarAccessService {
   }
 
   isSubscriptionActive(ctx: BarAccessContext, now?: Date): boolean {
-    return evaluateSubscriptionActive(ctx.subscription, now).allowed;
+    return evaluateSubscriptionActive(ctx.subscription, now ?? resolveAppNow()).allowed;
   }
 
   canGenerateQr(ctx: BarAccessContext, now?: Date): AccessDecision {
-    return evaluateQrAccess(ctx.subscription, now);
+    return evaluateQrAccess(ctx.subscription, now ?? resolveAppNow());
   }
 
   canUsePromotions(ctx: BarAccessContext, now?: Date): AccessDecision {
-    return evaluatePromotionsAccess(ctx.subscription, now);
+    return evaluatePromotionsAccess(ctx.subscription, now ?? resolveAppNow());
   }
 
   assertCanGenerateQr(ctx: BarAccessContext, now?: Date): void {
@@ -74,7 +75,7 @@ export class BarAccessService {
   /** Atajo: resuelve por dueño y valida QR en un solo paso. */
   async assertOwnerCanGenerateQr(ownerUserId: string): Promise<BarAccessContext> {
     const ctx = await this.resolveByOwnerUserId(ownerUserId);
-    this.assertCanGenerateQr(ctx);
+    this.assertCanGenerateQr(ctx, resolveAppNow());
     return ctx;
   }
 
