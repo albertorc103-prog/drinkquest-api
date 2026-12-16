@@ -1,4 +1,4 @@
-# FASE 6.3.7 E.9.6 — Live execution, Test Clocks, respaldo y recuperación
+﻿# FASE 6.3.7 E.9.6 — Live execution, Test Clocks, respaldo y recuperación
 
 **Estado:** implementación offline + runner live **gated** (no execute desde Cursor; no deploy).  
 **Rama:** `integration/cloud-it`  
@@ -258,6 +258,6 @@ Apply: **una vez**, después de respaldo aprobado + `DRINKQUEST_IT_WRITE_AUTHORI
 | IT-01 autorizado (servidor) | `9fe85e3d4889c23cf1f062013b7ca7dcc23557b6` |
 | IT-02 autorizado (servidor) | `5fd345f7a9ca824104ff528b72a5535d0086dea9` |
 | **SHA código E.9.6** | `f70e3f094489a03e12bdf55a6369d5fa97588afe` |
-| **SHA tip publicado E.9.6** | `9c7f802d02abd1a9bc751dc4c370ffcf3cf8749a` |
+| **SHA tip publicado E.9.6** | `9317f8367ec110da4bf645a28d515099a12c044f` |
 
 **E.9 no cerrada** hasta evidencia live (execute + matrices + cleanup + restore).
