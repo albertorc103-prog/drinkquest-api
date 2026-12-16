@@ -110,7 +110,7 @@ Credentials-check live (cuando se autorice): exige coincidencia API de account +
 - `docs/FASE6_3_7E9_*.md` (incl. este E.9.5)
 
 ### SHA publicado
-Registrar aquí tras push: `_PENDING_COMMIT_`
+`f302e4d7d5610c21b0098c93367fe08cfd23d98f` — commit local; push a `origin/integration/cloud-it` (deploy IT-01 manual).
 
 ---
 
