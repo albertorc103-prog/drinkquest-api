@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 # Automatización E.9 / E.9.6 Stripe Test Mode (Sandbox DrinkQuest) — solo IT.
 # Offline por defecto. No imprime secretos. No muta históricos.
 # Execute / credentials-check / backup-execute requieren autorización explícita posterior.
@@ -40,7 +40,7 @@ $AuthorizedStripeAccountFp = 'd2cc505bf840'
 $AuthorizedE9WebhookEndpointId = 'we_1UnKJO3bZf7cqrTsyCD5SQdC'
 $PinnedPgHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
 $PinnedPgDb = 'drinkquest_integration_test'
-$PinnedPgUser = 'drinkquest_test'
+$PinnedPgUser = 'drinkquest_test_v2'
 
 function Write-Safe([string]$Message) { Write-Host $Message }
 
@@ -370,12 +370,16 @@ if ($Mode -eq 'restore-resume') {
   Write-Safe 'E9_MODE=restore-resume'
   Write-Safe 'E9_CLOSURE=pending_events_review,disable_e9_webhook,keep_or_restore_prior_webhook_state,no_replay_to_prod'
   Write-Safe 'HISTORICAL_LEGEND_SUBS_PRESERVED=1'
+  Write-Safe 'PG_USER_RESTORE_FORBIDDEN=drinkquest_test'
+  Write-Safe 'PG_USER_KEEP=drinkquest_test_v2'
+  Write-Safe 'PINNED_PG_USER=drinkquest_test_v2'
   if ([string]$env:DRINKQUEST_IT_STRIPE_E9_RESTORE -ne '1') {
     Clear-TemporaryAuth
     throw 'restore_not_authorized_in_this_window'
   }
-  Write-Safe 'E9_RESTORE_STEPS=1_list_pending_webhook_events,2_disable_e9_webhook,3_confirm_prod_webhook_not_enabled_for_e9_replay,4_clear_temp_env,5_health_it01_it02'
+  Write-Safe 'E9_RESTORE_STEPS=1_list_pending_webhook_events,2_disable_e9_webhook,3_confirm_prod_webhook_not_enabled_for_e9_replay,4_clear_temp_stripe_env_keep_pg_v2,5_health_it01_it02'
   Write-Safe 'E9_NO_EVENT_REPLAY_TO_PRODUCTION=1'
+  Write-Safe 'E9_NEVER_RESTORE_COMPROMISED_PG_USER=1'
   try {
     if (-not [string]::IsNullOrWhiteSpace($env:DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID)) {
       if (-not [string]::IsNullOrWhiteSpace($env:DQ_IT_STRIPE_SECRET_KEY)) {

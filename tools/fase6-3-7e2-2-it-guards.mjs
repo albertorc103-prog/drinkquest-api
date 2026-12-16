@@ -14,6 +14,7 @@ import {
   PINNED_IT_USER,
   isAuthorizedIntegrationTarget,
   isBlockedProductionLikeHost,
+  isLegacyCompromisedItUser,
   parseDatabaseUrl,
 } from './db-url-identity.mjs';
 
@@ -158,6 +159,11 @@ export function assertPinnedIt(identity) {
   if (!isAuthorizedIntegrationTarget(identity)) {
     throw new Error(
       `IT no pinneada host=${identity.host} db=${identity.database} (esperado ${PINNED_IT_HOST}/${AUTHORIZED_IT_DATABASE})`,
+    );
+  }
+  if (isLegacyCompromisedItUser(identity.user)) {
+    throw new Error(
+      `pg_user_legacy_compromised_rejected user=${identity.user} use=${PINNED_IT_USER}`,
     );
   }
   if (identity.user !== PINNED_IT_USER) {

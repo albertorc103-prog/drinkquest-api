@@ -1,11 +1,11 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Carga DRINKQUEST_TEST_DATABASE_URL desde el portapapeles sin imprimir secretos.
 
 .DESCRIPTION
   1) En Render → drinkquest-integration-test → Connections → External Database URL
-     (copiar al portapapeles; debe incluir usuario drinkquest_test).
+     (copiar al portapapeles; debe incluir usuario drinkquest_test_v2).
   2) Ejecutar este script (resuelve rutas vía $PSScriptRoot; no depende del cwd).
   3) Opcionalmente -RunPreflight para lanzar la prevalidación READ ONLY.
 
@@ -98,7 +98,7 @@ function Invoke-OfflineSyntheticFlow {
 
   # identity-preview no debe depender de Prisma/.env
   Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
-  $env:DRINKQUEST_TEST_DATABASE_URL = 'postgresql://drinkquest_test:synthetic-not-a-secret@dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com:5432/drinkquest_integration_test?sslmode=require'
+  $env:DRINKQUEST_TEST_DATABASE_URL = 'postgresql://drinkquest_test_v2:synthetic-not-a-secret@dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com:5432/drinkquest_integration_test?sslmode=require'
   try {
     $previewOnly = Invoke-NodeTool -NodeArgs @($PreflightJs, '--identity-preview')
     if ($previewOnly -ne 0) { throw "identity-preview isolation FAIL exit=$previewOnly" }
@@ -118,7 +118,7 @@ function Invoke-OfflineSyntheticFlow {
   }
 
   # Flujo completo PowerShell → env → --identity-preview (URLs sintéticas).
-  $itUrl = 'postgresql://drinkquest_test:synthetic-not-a-secret@dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com:5432/drinkquest_integration_test?sslmode=require'
+  $itUrl = 'postgresql://drinkquest_test_v2:synthetic-not-a-secret@dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com:5432/drinkquest_integration_test?sslmode=require'
   $prodUrl = 'postgresql://reader:synthetic-not-a-secret@dpg-drinkquest-db-a.ohio-postgres.render.com:5432/drinkquest?sslmode=require'
 
   Write-Host '[e2.1-load-it] PS→Node: aceptar IT sintética…' -ForegroundColor Cyan

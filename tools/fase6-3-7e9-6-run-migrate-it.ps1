@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   E.9.6 — Migración controlada IT (perfil E9) + postvalidate 62 aplicadas.
@@ -44,7 +44,7 @@ $GuardsJs = Join-Path $ToolsDir 'fase6-3-7e2-2-it-guards.mjs'
 
 $PinnedHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
 $PinnedDb = 'drinkquest_integration_test'
-$PinnedUser = 'drinkquest_test'
+$PinnedUser = 'drinkquest_test_v2'
 $SyntheticIt =
   "postgresql://${PinnedUser}:synthetic-not-a-secret@${PinnedHost}:5432/${PinnedDb}?sslmode=require"
 

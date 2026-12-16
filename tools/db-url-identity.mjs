@@ -11,8 +11,12 @@ export const PINNED_IT_HOST =
 export const AUTHORIZED_IT_DATABASE =
   process.env.DRINKQUEST_IT_EXPECTED_DATABASE || 'drinkquest_integration_test';
 
+/** Usuario IT vigente tras rotación E.9.6 (credencial anterior comprometida). */
 export const PINNED_IT_USER =
-  process.env.DRINKQUEST_IT_EXPECTED_USER || 'drinkquest_test';
+  process.env.DRINKQUEST_IT_EXPECTED_USER || 'drinkquest_test_v2';
+
+/** Nunca restaurar ni aceptar como pin operativo. */
+export const LEGACY_COMPROMISED_IT_USERS = Object.freeze(['drinkquest_test']);
 
 export const NEW_RELEASE_MIGRATIONS = [
   '20261130120000_user_account_hard_delete',
@@ -51,6 +55,11 @@ export function isBlockedProductionLikeHost(host) {
  * Solo la instancia IT verificada: host + database exactos.
  * No acepta otros hosts Render aunque el nombre de DB coincida.
  */
+export function isLegacyCompromisedItUser(user) {
+  const u = String(user || '').trim().toLowerCase();
+  return LEGACY_COMPROMISED_IT_USERS.some((x) => x.toLowerCase() === u);
+}
+
 export function isAuthorizedIntegrationTarget(identity) {
   if (!identity?.ok) return false;
   const { host, database } = identity;

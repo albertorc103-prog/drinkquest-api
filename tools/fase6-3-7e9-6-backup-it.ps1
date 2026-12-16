@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   E.9.6 — Respaldo PostgreSQL IT reutilizando E.2.2 (pg_dump remoto).
@@ -9,7 +9,7 @@
     pendientes = e93_commercial_policies + e94_trial_eligibility
 
   Propaga DRINKQUEST_IT_PREFLIGHT_PROFILE=E9 y -PreflightProfile E9 al runner hijo.
-  - Valida host/db/user pinned (dpg-dc70… / drinkquest_integration_test / drinkquest_test).
+  - Valida host/db/user pinned (dpg-dc70… / drinkquest_integration_test / drinkquest_test_v2).
   - Rechaza destinos productivos (guards E.2.2).
   - No inicia PostgreSQL local. No restaura. No imprime credenciales.
   - OutDir por defecto: <vesper>\backups\fase6-3-7e9-6-pg-it-<stamp>\
@@ -40,7 +40,7 @@ Set-Location -LiteralPath $RepoRoot
 
 $PinnedHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
 $PinnedDb = 'drinkquest_integration_test'
-$PinnedUser = 'drinkquest_test'
+$PinnedUser = 'drinkquest_test_v2'
 $PreflightProfile = 'E9'
 
 function Write-Info([string]$Msg) { Write-Host "[e9.6-backup] $Msg" }

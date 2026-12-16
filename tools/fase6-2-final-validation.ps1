@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Fase 6.2.3 — validación final desde estado post-migraciones (58 aplicadas).
@@ -72,7 +72,7 @@ function Set-IsolationEnv {
     'SEED_ADMIN_RESET_PASSWORD' = 'false'
     'DRINKQUEST_IT_EXPECTED_HOST' = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
     'DRINKQUEST_IT_EXPECTED_DATABASE' = 'drinkquest_integration_test'
-    'DRINKQUEST_IT_EXPECTED_USER' = 'drinkquest_test'
+    'DRINKQUEST_IT_EXPECTED_USER' = 'drinkquest_test_v2'
   }
   foreach ($k in $pairs.Keys) {
     if (-not $StartedVars.ContainsKey($k)) {

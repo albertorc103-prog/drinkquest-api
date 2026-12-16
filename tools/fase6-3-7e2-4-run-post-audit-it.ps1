@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Runner unificado auditoría estructural post-migrate IT (READ ONLY) — E.2.4.
@@ -40,7 +40,7 @@ $AuditJs = Join-Path $ToolsDir 'fase6-3-7e2-4-post-audit-it.mjs'
 
 $PinnedHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
 $PinnedDb = 'drinkquest_integration_test'
-$PinnedUser = 'drinkquest_test'
+$PinnedUser = 'drinkquest_test_v2'
 $SyntheticIt =
   "postgresql://${PinnedUser}:synthetic-not-a-secret@${PinnedHost}:5432/${PinnedDb}?sslmode=require"
 $SyntheticProd =

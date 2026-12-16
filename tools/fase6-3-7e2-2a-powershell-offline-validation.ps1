@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Validación operativa OFFLINE PowerShell 5.1 de scripts E.2.2 (sin pg_dump / sin red).
@@ -54,7 +54,7 @@ Expect 'prepare exit 0' ($LASTEXITCODE -eq 0)
 
 # 3) ExecuteDump sin BACKUP_AUTHORIZED → rechazo
 Clear-AllAuth
-$env:DRINKQUEST_TEST_DATABASE_URL = 'postgresql://drinkquest_test:synthetic-not-a-secret@dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com:5432/drinkquest_integration_test?sslmode=require'
+$env:DRINKQUEST_TEST_DATABASE_URL = 'postgresql://drinkquest_test_v2:synthetic-not-a-secret@dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com:5432/drinkquest_integration_test?sslmode=require'
 $rejected = $false
 try {
   & powershell -NoProfile -ExecutionPolicy Bypass -File $BackupPs1 -ExecuteDump 2>&1 | Out-Host
@@ -68,7 +68,7 @@ Expect 'ExecuteDump sin BACKUP_AUTHORIZED rechazado' $rejected
 # 4) WRITE_AUTHORIZED no autoriza dump
 Clear-AllAuth
 $env:DRINKQUEST_IT_WRITE_AUTHORIZED = '1'
-$env:DRINKQUEST_TEST_DATABASE_URL = 'postgresql://drinkquest_test:synthetic-not-a-secret@dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com:5432/drinkquest_integration_test?sslmode=require'
+$env:DRINKQUEST_TEST_DATABASE_URL = 'postgresql://drinkquest_test_v2:synthetic-not-a-secret@dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com:5432/drinkquest_integration_test?sslmode=require'
 $rejectedWrite = $false
 try {
   & powershell -NoProfile -ExecutionPolicy Bypass -File $BackupPs1 -ExecuteDump 2>&1 | Out-Host

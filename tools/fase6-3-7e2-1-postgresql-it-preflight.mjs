@@ -8,7 +8,7 @@
  * Identidad pinneada (tools/db-url-identity.mjs):
  *   host     dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com
  *   database drinkquest_integration_test
- *   user     drinkquest_test
+ *   user     drinkquest_test_v2
  *
  * Uso:
  *   node tools/fase6-3-7e2-1-postgresql-it-preflight.mjs --self-test

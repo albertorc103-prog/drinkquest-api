@@ -108,7 +108,7 @@ async function runLive() {
       if (db !== 'drinkquest_integration_test') {
         throw new Error('database no pinneada');
       }
-      if (usr !== 'drinkquest_test') {
+      if (usr !== 'drinkquest_test_v2') {
         throw new Error('user no pinneado');
       }
 

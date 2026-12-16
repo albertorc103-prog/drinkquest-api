@@ -48,9 +48,11 @@ export function assertCloudItEnvironment(env = process.env) {
   // No prod bootstrap repair
   if (truthy(env.RENDER_BOOTSTRAP_REPAIR_SAAS)) fail('bootstrap_repair_saas_blocked');
 
-  // Stripe live markers
+  // Stripe live markers (secret o restricted). IT admite sk_test_ / rk_test_ vía E.9.
   const stripeKey = String(env.STRIPE_SECRET_KEY || env.STRIPE_API_KEY || '');
-  if (stripeKey.startsWith('sk_live_')) fail('stripe_live_key_blocked');
+  if (stripeKey.startsWith('sk_live_') || stripeKey.startsWith('rk_live_')) {
+    fail('stripe_live_key_blocked');
+  }
 
   // JWT must exist (values not logged)
   if (!env.JWT_ACCESS_SECRET || String(env.JWT_ACCESS_SECRET).length < 16) {
@@ -64,11 +66,14 @@ export function assertCloudItEnvironment(env = process.env) {
   // PostgreSQL IT
   const pgHostPin = String(env.DRINKQUEST_IT_PG_HOST_PIN || '').trim().toLowerCase();
   if (!pgHostPin) fail('pg_host_pin_required');
+  const pgUserPin = String(env.DRINKQUEST_IT_PG_USER_PIN || '').trim();
   const pg = assertPostgresItIdentity(env.DATABASE_URL, {
     expectedHost: pgHostPin,
     expectedDb: env.DRINKQUEST_IT_PG_DB_PIN || PINNED_IT_PG_DB,
+    // Opcional: IT-01 E.9.6 fija drinkquest_test_v2; IT-02 SHA antiguo puede omitir el pin.
+    expectedUser: pgUserPin || undefined,
   });
-  report.checks.push(`pg_ok host_fp=${pg.hostFp} db=${pg.db}`);
+  report.checks.push(`pg_ok host_fp=${pg.hostFp} db=${pg.db} user_fp=${pg.userFp}`);
 
   // Redis IT private
   const mode = String(env.DRINKQUEST_IT_REDIS_MODE || 'private').trim().toLowerCase();

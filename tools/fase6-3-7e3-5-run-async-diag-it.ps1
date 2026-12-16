@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Runner unificado diagnóstico asíncrono E.3.5 (mínimo RO + prep detectOpenHandles).
@@ -38,7 +38,7 @@ $MinimalJs = Join-Path $ToolsDir 'fase6-3-7e3-5-minimal-prisma-ro.mjs'
 
 $PinnedHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
 $PinnedDb = 'drinkquest_integration_test'
-$PinnedUser = 'drinkquest_test'
+$PinnedUser = 'drinkquest_test_v2'
 $SyntheticIt =
   "postgresql://${PinnedUser}:synthetic-not-a-secret@${PinnedHost}:5432/${PinnedDb}?sslmode=require"
 $SyntheticProd =

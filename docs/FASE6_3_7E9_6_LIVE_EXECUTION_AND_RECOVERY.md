@@ -110,73 +110,91 @@ $env:DRINKQUEST_IT_BACKUP_AUTHORIZED = '1'
 # Verificar MANIFEST.json + SHA256 + pg_restore --list (E.2.2). No restaurar aún.
 ```
 
-### Continuación live (tras respaldo aprobado — no repetir dump)
+### Rotación PG + despliegue definitivo (post-migrate aprobado)
 
-Respaldo cerrado:
+**Estado DB:** 62 aplicadas / 0 pendientes / 0 fallidas; health IT-01/IT-02 OK.  
+**Usuario PG vigente:** `drinkquest_test_v2` (legacy `drinkquest_test` = comprometido; **nunca restaurar**).  
+**IT-02:** compatible sin cambio de código (runtime no fija usuario); conservar SHA `5fd345f7…` y solo redeploy del mismo SHA para aplicar `DATABASE_URL`.  
+**Acceso externo PG:** bloqueado. El runner Stripe live **no** necesita PG desde PowerShell (solo API Stripe + HTTP IT). Herramientas PG futuras: IP `/32` temporal — **no** reabrir `0.0.0.0/0`.  
+**Respaldo histórico** con credencial anterior: sigue válido (SHA `1fe0ab99…`); no regenerar.
 
-- Dir: `C:\Users\Beto\Documents\vesper\backups\fase6-3-7e9-6-pg-it-20261216-124627\`
-- Dump: `drinkquest_integration_test.pgdump` (261952 B)
-- SHA256: `1fe0ab99ada181e823056b02bc7ee03e48035572115bfae7443cf3dde1652cba`
-- `pg_restore_list_lines=545`
+#### Variables exactas IT-01 (Render Dashboard → Environment → Save, luego deploy)
+
+| Variable | Valor exacto |
+|----------|----------------|
+| `DATABASE_URL` | Internal URL con usuario `drinkquest_test_v2` (ya guardada; no reimprimir) |
+| `DRINKQUEST_IT_PG_USER_PIN` | `drinkquest_test_v2` |
+| `DRINKQUEST_IT_PG_DB_PIN` | `drinkquest_integration_test` |
+| `DRINKQUEST_IT_PG_HOST_PIN` | host interno `dpg-dc70vra9…` (el mismo pin ya usado en IT) |
+| `STRIPE_SECRET_KEY` | reutilizar `$env:DQ_IT_STRIPE_SECRET_KEY` (rk_test_; pegar en Dashboard; no echo) |
+| `STRIPE_WEBHOOK_SECRET` | reutilizar `$env:DQ_IT_STRIPE_WEBHOOK_SECRET` (whsec_ del endpoint E9) |
+| `STRIPE_PRICE_EXPLORER` | `price_1TpzXk3bZf7cqrTscPlvWVTe` |
+| `STRIPE_PRICE_INTERMEDIATE` | `price_1TpzaG3bZf7cqrTs0KmSStHJ` |
+| `STRIPE_PRICE_LEGEND` | `price_1Tpzbi3bZf7cqrTswAMvRjjW` |
+| `BAR_TRIAL_ENABLED` | `true` |
+| `BAR_TRIAL_DAYS` | `30` |
+| `BAR_GRACE_DAYS` | `7` |
+| `STRIPE_CANCEL_ENABLED` | `true` (solo ventana fixtures; retirar en restore) |
+| `DRINKQUEST_IT_DISABLE_STORAGE_DELETION_WORKER` | `1` |
+| `DRINKQUEST_IT_DISABLE_SUBSCRIPTION_CANCELLATION_WORKER` | `1` |
+| `DRINKQUEST_IT_CLOCK_ENABLED` | *ausente* / `0` (solo ventana gracia G-T-APP) |
+| `DRINKQUEST_IT_CLOCK_OFFSET_MS` | *ausente* salvo gracia IT |
+
+IT-02: solo confirmar `DATABASE_URL` con `drinkquest_test_v2` (Save only ya hecho). **No** poner flags Stripe/trial en IT-02.
 
 ```powershell
 Set-Location C:\Users\Beto\Documents\vesper\backend
-$AuthorizedSha = (git rev-parse HEAD).Trim()   # tras pull del tip E.9.6 con perfiles migrate
-# Alternativa fija tras push: $AuthorizedSha = '<SHA tip publicado>'
+git pull
+$AuthorizedSha = (git rev-parse HEAD).Trim()   # tip con rotación PG + E.9.6
 
-# --- A. Revalidar respaldo existente (sin nuevo dump) ---
-.\tools\fase6-3-7e9-stripe-automate.ps1 -Mode revalidate-backup
+# Offline rotación (opcional, sin secretos)
+node .\tools\fase6-3-7e9-6-pg-user-rotation-offline.mjs
 
-# --- B+C. Migrar e93+e94 (perfil E9) + postvalidate 62 / E9_POST ---
-# Copiar External Database URL IT al portapapeles, luego:
-$env:DRINKQUEST_IT_EXPECTED_HEAD = $AuthorizedSha
-$env:DRINKQUEST_IT_WRITE_AUTHORIZED = '1'
-.\tools\fase6-3-7e9-stripe-automate.ps1 -Mode migrate-execute
-# Esperado: MIGRATE_DEPLOY=PASS, POSTVALIDATE_PASS, preflight E9_POST GO (62/0/0)
+# --- A. Stripe env en IT-01 (Dashboard) usando credenciales ya en sesión ---
+# No Write-Host de secretos. Pegar desde $env:DQ_IT_STRIPE_SECRET_KEY / WEBHOOK_SECRET.
+# Prices/trial/workers: tabla arriba.
 
-# --- D. Env temporal Stripe SOLO IT-01 (Render Dashboard; no Cursor) ---
-# STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET = test (rk_test_ / whsec_)
-# BAR_TRIAL_ENABLED=true
-# BAR_TRIAL_DAYS=30
-# STRIPE_CANCEL_ENABLED=true   # solo ventana fixtures; retirar en restore
-# Workers globales OFF; probes temporales OFF
-# DRINKQUEST_IT_CLOCK_* ausente salvo ventana gracia G-T-APP
-# Cancelaciones Stripe solo bajo fixtures dq_e9_* / manifiesto
-
-# --- E. Deploy IT-01 al SHA autorizado ---
-$env:RENDER_API_KEY = '<render>'                 # pegar; no Write-Host
+# --- B. Deploy IT-01 (nuevo SHA + DATABASE_URL v2 + Stripe) ---
+$env:RENDER_API_KEY = $env:RENDER_API_KEY   # ya autenticado; no echo
 $env:DRINKQUEST_IT_DEPLOY_AUTHORIZED = '1'
 $env:DRINKQUEST_IT_EXPECTED_HEAD = $AuthorizedSha
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e9-6-deploy-it01.ps1
-# Health:
 Invoke-WebRequest -UseBasicParsing https://drinkquest-api-integration-test-01.onrender.com/api/v1/health
 
-# --- F. IT-02 sin deploy ---
+# --- C. Efectivizar DATABASE_URL en IT-02 (mismo SHA 5fd345f7…) ---
+$env:DRINKQUEST_IT_DEPLOY_AUTHORIZED = '1'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e9-6-redeploy-it02-env.ps1
 Invoke-WebRequest -UseBasicParsing https://drinkquest-api-integration-test-02.onrender.com/api/v1/health
-# Confirmar en Render que IT-02 sigue en SHA 5fd345f7… (expand-only OK en DB compartida)
 
-# --- G. Webhook E9: activar SOLO tras health + migrate + env OK ---
-# Dashboard Stripe: enable we_1UnKJO3bZf7cqrTsyCD5SQdC
-# Confirmar webhook prod Sandbox DISABLED; sin otras destinos DrinkQuest activos
+# --- D. Verificar SHA + PG nueva (vía health/logs Render; sin External URL) ---
+# IT-01 commit = $AuthorizedSha; IT-02 commit = 5fd345f7a9ca824104ff528b72a5535d0086dea9
+# Logs: sin errores pg_user_legacy / auth fail; DB/Redis OK
 
-# --- H. Execute agrupado ---
-$env:DQ_IT_STRIPE_SECRET_KEY = '<rk_test_…>'     # pegar; no echo
+# --- E. Revocar drinkquest_test SOLO cuando ---
+# 1) B+C live  2) health ambos OK  3) métricas/sesiones PG sin conexiones del user antiguo
+# 4) entonces Delete credential drinkquest_test en Render (no desde Cursor)
+
+# --- F. Webhook E9 manual (tras D) ---
+# Enable we_1UnKJO3bZf7cqrTsyCD5SQdC; prod Sandbox disabled
+
+# --- G. Execute agrupado (Stripe API; no requiere PG externo) ---
+# Reutiliza $env:DQ_IT_STRIPE_SECRET_KEY ya cargada (no reimprimir)
 $env:DRINKQUEST_IT_STRIPE_E9_AUTHORIZED = '1'
 $env:DRINKQUEST_IT_STRIPE_E9_EXECUTE = '1'
 $env:DRINKQUEST_IT_STRIPE_E9_MUTATE_AUTHORIZED = '1'
 $env:DRINKQUEST_IT_STRIPE_E9_CLEANUP = '1'
 .\tools\fase6-3-7e9-stripe-automate.ps1 -Mode execute
-# Checkout / G-T-INTERACTIVE = MANUAL; no declarar Checkout PASS vía API subscription
 
-# --- I. Restore-resume ante interrupción ---
+# --- H. Restore flags Stripe; conservar PG v2 ---
 $env:DRINKQUEST_IT_STRIPE_E9_RESTORE = '1'
-$env:DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID = '<runId_del_manifiesto>'
-# $env:DRINKQUEST_IT_STRIPE_E9_CLEANUP = '1'   # si hay que purgar fixtures del manifiesto
-# + AUTHORIZED/EXECUTE/MUTATE si CLEANUP=1
+$env:DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID = '<runId>'
 .\tools\fase6-3-7e9-stripe-automate.ps1 -Mode restore-resume
+# Dashboard IT-01: quitar/false BAR_TRIAL_ENABLED, STRIPE_CANCEL_ENABLED, STRIPE_* temporales si aplica
+# NUNCA restaurar DATABASE_URL con drinkquest_test
+# Redeploy IT-01 limpio de flags = 2º deploy previsto
 ```
 
-**Deploys previstos:** **2** en IT-01 (publicación E.9 + restore env/flags). IT-02: **0**.
+**Deploys:** IT-01 = 1 (E.9+Stripe+PG v2) + 1 restore flags; IT-02 = 1 redeploy **mismo** SHA solo para env.
 
 ---
 
@@ -187,10 +205,9 @@ $env:DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID = '<runId_del_manifiesto>'
 | Local count | **62** |
 | E.9 pendientes esperadas | `20261216120000_e93_commercial_policies`, `20261216140000_e94_trial_eligibility` |
 | Tipo | Expand-only (ADD COLUMN / CREATE TABLE / CREATE TYPE; sin DROP TABLE/COLUMN) |
-| IT-02 | Código en SHA `5fd345f7…` tolera columnas nuevas; **no** redeploy |
-| Fallidas `_prisma_migrations` | Deben ser 0 antes de apply (consulta owner) |
-
-Apply: **una vez**, después de respaldo aprobado + `DRINKQUEST_IT_WRITE_AUTHORIZED=1` + GO — no en esta entrega.
+| IT-02 | Código SHA `5fd345f7…` compatible con `drinkquest_test_v2` (sin pin de usuario en runtime); redeploy **mismo** SHA solo para env |
+| Migraciones | **Aplicadas** (62/0/0) — no repetir |
+| PG user | Operativo `drinkquest_test_v2`; legacy `drinkquest_test` rechazado por guardas |
 
 ---
 

@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Runner completo Fase 6.2 — integración PostgreSQL temporal (drinkquest_integration_test).
@@ -88,7 +88,7 @@ function Set-IsolationEnv {
     'SEED_ADMIN_RESET_PASSWORD'   = 'false'
     'DRINKQUEST_IT_EXPECTED_HOST' = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
     'DRINKQUEST_IT_EXPECTED_DATABASE' = 'drinkquest_integration_test'
-    'DRINKQUEST_IT_EXPECTED_USER' = 'drinkquest_test'
+    'DRINKQUEST_IT_EXPECTED_USER' = 'drinkquest_test_v2'
   }
   foreach ($k in $pairs.Keys) {
     if (-not $Script:StartedVars.ContainsKey($k)) {

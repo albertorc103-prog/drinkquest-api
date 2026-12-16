@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Prepara / ejecuta respaldo pg_dump de PostgreSQL IT (formato custom -Fc).
@@ -40,7 +40,7 @@ Set-Location -LiteralPath $RepoRoot
 
 $PinnedHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
 $PinnedDb = 'drinkquest_integration_test'
-$PinnedUser = 'drinkquest_test'
+$PinnedUser = 'drinkquest_test_v2'
 $PinnedPort = '5432'
 $BackupAuthEnv = 'DRINKQUEST_IT_BACKUP_AUTHORIZED'
 $WriteAuthEnv = 'DRINKQUEST_IT_WRITE_AUTHORIZED'

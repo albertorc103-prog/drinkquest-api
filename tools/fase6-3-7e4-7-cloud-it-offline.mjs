@@ -95,7 +95,7 @@ const pgHost = 'dpg-dc70vra9lscs73br5j0g-a';
 
     // 3) PG IT
     assertPostgresItIdentity(
-      `postgresql://drinkquest_test:synth@${pgHost}:5432/drinkquest_integration_test`,
+      `postgresql://drinkquest_test_v2:synth@${pgHost}:5432/drinkquest_integration_test`,
       { expectedHost: pgHost },
     );
     expectThrow(
@@ -124,7 +124,7 @@ const pgHost = 'dpg-dc70vra9lscs73br5j0g-a';
       MAIL_ENABLED: 'false',
       JWT_ACCESS_SECRET: 'x'.repeat(32),
       JWT_REFRESH_SECRET: 'y'.repeat(32),
-      DATABASE_URL: `postgresql://drinkquest_test:synth@${pgHost}:5432/drinkquest_integration_test`,
+      DATABASE_URL: `postgresql://drinkquest_test_v2:synth@${pgHost}:5432/drinkquest_integration_test`,
       DRINKQUEST_IT_PG_HOST_PIN: pgHost,
       DRINKQUEST_IT_PG_DB_PIN: 'drinkquest_integration_test',
       DRINKQUEST_IT_REDIS_MODE: 'private',
@@ -140,6 +140,7 @@ const pgHost = 'dpg-dc70vra9lscs73br5j0g-a';
     expectThrow(() => assertCloudItEnvironment({ ...baseEnv, SKIP_DB_SEED: '0' }), 'skip_db_seed');
     expectThrow(() => assertCloudItEnvironment({ ...baseEnv, DRINKQUEST_IT_MIGRATE_ON_BOOT: '1' }), 'migrate');
     expectThrow(() => assertCloudItEnvironment({ ...baseEnv, STRIPE_SECRET_KEY: 'sk_live_xxx' }), 'stripe');
+    expectThrow(() => assertCloudItEnvironment({ ...baseEnv, STRIPE_SECRET_KEY: 'rk_live_xxx' }), 'stripe_live');
     expectThrow(
       () => assertCloudItEnvironment({
         ...baseEnv,

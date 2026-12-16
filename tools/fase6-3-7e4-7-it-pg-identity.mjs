@@ -29,11 +29,14 @@ export function sanitizePgUrl(raw) {
 
 /**
  * @param {string} rawUrl
- * @param {{ expectedHost?: string, expectedDb?: string }} expected
+ * @param {{ expectedHost?: string, expectedDb?: string, expectedUser?: string }} expected
+ * expectedUser es opcional: IT-02 SHA antiguo no fija usuario; con
+ * DRINKQUEST_IT_PG_USER_PIN=drinkquest_test_v2 se valida tras rotación.
  */
 export function assertPostgresItIdentity(rawUrl, expected = {}) {
   const expectedDb = String(expected.expectedDb || PINNED_IT_PG_DB).trim();
   const expectedHost = String(expected.expectedHost || '').trim().toLowerCase();
+  const expectedUser = String(expected.expectedUser || '').trim();
 
   const s = sanitizePgUrl(rawUrl);
   if (!s) throw new Error('pg_url_empty');
@@ -58,6 +61,11 @@ export function assertPostgresItIdentity(rawUrl, expected = {}) {
 
   if (db !== expectedDb) throw new Error('pg_db_mismatch');
   if (expectedHost && host !== expectedHost) throw new Error('pg_host_mismatch');
+  if (expectedUser && user !== expectedUser) throw new Error('pg_user_mismatch');
+  // Credencial anterior comprometida — rechazar si se pinnea usuario o si coincide
+  if (user === 'drinkquest_test') {
+    throw new Error('pg_user_legacy_compromised_rejected');
+  }
 
   // Anti-prod
   if (db === 'drinkquest' || db === 'drinkquest-db' || /prod/i.test(db)) {

@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Runner unificado auditoría residual E.3.3 (READ ONLY) + prep detectOpenHandles.
@@ -37,7 +37,7 @@ $AuditJs = Join-Path $ToolsDir 'fase6-3-7e3-3-residual-audit-it.mjs'
 
 $PinnedHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
 $PinnedDb = 'drinkquest_integration_test'
-$PinnedUser = 'drinkquest_test'
+$PinnedUser = 'drinkquest_test_v2'
 $SyntheticIt =
   "postgresql://${PinnedUser}:synthetic-not-a-secret@${PinnedHost}:5432/${PinnedDb}?sslmode=require"
 $SyntheticProd =

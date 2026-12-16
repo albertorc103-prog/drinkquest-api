@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Runner unificado de respaldo PostgreSQL IT (mismo proceso PowerShell).
@@ -44,7 +44,7 @@ $ValidateJs = Join-Path $ToolsDir 'fase6-3-7e2-2-validate-backup.mjs'
 
 $PinnedHost = 'dpg-dc70vra9lscs73br5j0g-a.ohio-postgres.render.com'
 $PinnedDb = 'drinkquest_integration_test'
-$PinnedUser = 'drinkquest_test'
+$PinnedUser = 'drinkquest_test_v2'
 $SyntheticIt =
   "postgresql://${PinnedUser}:synthetic-not-a-secret@${PinnedHost}:5432/${PinnedDb}?sslmode=require"
 $SyntheticProd =
