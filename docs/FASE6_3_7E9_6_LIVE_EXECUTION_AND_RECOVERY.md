@@ -98,61 +98,85 @@ Set-Location C:\Users\Beto\Documents\vesper\backend
 
 ### A. Precheck + respaldo
 
+Preflight del dump usa perfil **E9** (baseline aplicado **60**; pendientes exactas `e93` + `e94`). El perfil E2 histórico (58 + device/storage) permanece por defecto en E.2.1/E.2.2.
+
 ```powershell
 .\tools\fase6-3-7e9-stripe-automate.ps1 -Mode offline
-.\tools\fase6-3-7e9-stripe-automate.ps1 -Mode backup-prepare
+# Validación puntual de perfiles (sin red): 
+# node .\tools\fase6-3-7e2-1-postgresql-it-preflight.mjs --profile-offline-test
 # Copiar External Database URL IT al portapapeles, luego:
 $env:DRINKQUEST_IT_BACKUP_AUTHORIZED = '1'
 .\tools\fase6-3-7e9-stripe-automate.ps1 -Mode backup-execute
 # Verificar MANIFEST.json + SHA256 + pg_restore --list (E.2.2). No restaurar aún.
 ```
 
-### B. Migraciones + publicación IT-01 (manual; 1 deploy)
+### Continuación live (tras respaldo aprobado — no repetir dump)
+
+Respaldo cerrado:
+
+- Dir: `C:\Users\Beto\Documents\vesper\backups\fase6-3-7e9-6-pg-it-20261216-124627\`
+- Dump: `drinkquest_integration_test.pgdump` (261952 B)
+- SHA256: `1fe0ab99ada181e823056b02bc7ee03e48035572115bfae7443cf3dde1652cba`
+- `pg_restore_list_lines=545`
 
 ```powershell
-.\tools\fase6-3-7e9-stripe-automate.ps1 -Mode migrate-precheck
-# Tras backup aprobado + GO explícito:
-# DRINKQUEST_IT_WRITE_AUTHORIZED=1 + URL IT → migrate deploy UNA vez (script E.2.2 / release IT-01)
-# Deploy IT-01 al SHA E.9.6 (este commit), env:
-#   Stripe Sandbox secrets
-#   BAR_TRIAL_ENABLED=true
-#   BAR_TRIAL_DAYS=30
-#   STRIPE_CANCEL_ENABLED=true  (solo ventana fixtures; quitar en G)
-#   Workers globales OFF; probes temporales OFF
-#   DRINKQUEST_IT_CLOCK_* ausente salvo ventana G-T-APP
-# IT-02: NO desplegar (SHA anterior; expand-only OK)
-# Webhook E9: permanece DISABLED hasta C
-```
+Set-Location C:\Users\Beto\Documents\vesper\backend
+$AuthorizedSha = (git rev-parse HEAD).Trim()   # tras pull del tip E.9.6 con perfiles migrate
+# Alternativa fija tras push: $AuthorizedSha = '<SHA tip publicado>'
 
-**Deploys previstos:** **2** en IT-01 (publicación E.9 + restore env/flags). IT-02: **0**.
+# --- A. Revalidar respaldo existente (sin nuevo dump) ---
+.\tools\fase6-3-7e9-stripe-automate.ps1 -Mode revalidate-backup
 
-### C. Health + activar webhook E9 (Dashboard manual)
+# --- B+C. Migrar e93+e94 (perfil E9) + postvalidate 62 / E9_POST ---
+# Copiar External Database URL IT al portapapeles, luego:
+$env:DRINKQUEST_IT_EXPECTED_HEAD = $AuthorizedSha
+$env:DRINKQUEST_IT_WRITE_AUTHORIZED = '1'
+.\tools\fase6-3-7e9-stripe-automate.ps1 -Mode migrate-execute
+# Esperado: MIGRATE_DEPLOY=PASS, POSTVALIDATE_PASS, preflight E9_POST GO (62/0/0)
 
-Health IT-01 OK → enable endpoint `we_1UnKJO3bZf7cqrTsyCD5SQdC` → confirmar prod Sandbox webhook **disabled**.
+# --- D. Env temporal Stripe SOLO IT-01 (Render Dashboard; no Cursor) ---
+# STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET = test (rk_test_ / whsec_)
+# BAR_TRIAL_ENABLED=true
+# BAR_TRIAL_DAYS=30
+# STRIPE_CANCEL_ENABLED=true   # solo ventana fixtures; retirar en restore
+# Workers globales OFF; probes temporales OFF
+# DRINKQUEST_IT_CLOCK_* ausente salvo ventana gracia G-T-APP
+# Cancelaciones Stripe solo bajo fixtures dq_e9_* / manifiesto
 
-### D. Execute agrupado
+# --- E. Deploy IT-01 al SHA autorizado ---
+$env:RENDER_API_KEY = '<render>'                 # pegar; no Write-Host
+$env:DRINKQUEST_IT_DEPLOY_AUTHORIZED = '1'
+$env:DRINKQUEST_IT_EXPECTED_HEAD = $AuthorizedSha
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e9-6-deploy-it01.ps1
+# Health:
+Invoke-WebRequest -UseBasicParsing https://drinkquest-api-integration-test-01.onrender.com/api/v1/health
 
-```powershell
+# --- F. IT-02 sin deploy ---
+Invoke-WebRequest -UseBasicParsing https://drinkquest-api-integration-test-02.onrender.com/api/v1/health
+# Confirmar en Render que IT-02 sigue en SHA 5fd345f7… (expand-only OK en DB compartida)
+
+# --- G. Webhook E9: activar SOLO tras health + migrate + env OK ---
+# Dashboard Stripe: enable we_1UnKJO3bZf7cqrTsyCD5SQdC
+# Confirmar webhook prod Sandbox DISABLED; sin otras destinos DrinkQuest activos
+
+# --- H. Execute agrupado ---
+$env:DQ_IT_STRIPE_SECRET_KEY = '<rk_test_…>'     # pegar; no echo
 $env:DRINKQUEST_IT_STRIPE_E9_AUTHORIZED = '1'
 $env:DRINKQUEST_IT_STRIPE_E9_EXECUTE = '1'
 $env:DRINKQUEST_IT_STRIPE_E9_MUTATE_AUTHORIZED = '1'
-$env:DRINKQUEST_IT_STRIPE_E9_CLEANUP = '1'   # o 0 para dejar manifiesto
-# $env:DRINKQUEST_IT_STRIPE_E9_GROUPS = 'G-A,G-T-CLOCK,G-T-APP,G-I'  # opcional
+$env:DRINKQUEST_IT_STRIPE_E9_CLEANUP = '1'
 .\tools\fase6-3-7e9-stripe-automate.ps1 -Mode execute
-```
+# Checkout / G-T-INTERACTIVE = MANUAL; no declarar Checkout PASS vía API subscription
 
-Completar `G-T-INTERACTIVE` / Checkout a mano; no mezclar veredicto Checkout con clock API.
-
-### E–J. Cleanup → pending → disable E9 → retirar flags → restore DB → health → webhook histórico
-
-```powershell
+# --- I. Restore-resume ante interrupción ---
 $env:DRINKQUEST_IT_STRIPE_E9_RESTORE = '1'
-$env:DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID = '<runId>'
-# opcional purge fixtures: CLEANUP=1 + AUTHORIZED/EXECUTE/MUTATE
+$env:DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID = '<runId_del_manifiesto>'
+# $env:DRINKQUEST_IT_STRIPE_E9_CLEANUP = '1'   # si hay que purgar fixtures del manifiesto
+# + AUTHORIZED/EXECUTE/MUTATE si CLEANUP=1
 .\tools\fase6-3-7e9-stripe-automate.ps1 -Mode restore-resume
 ```
 
-Restauración PG: proceso E.2.2 / `pg_restore` contra IT **solo** con autorización explícita y tras cleanup Stripe; verificar IT-01 e IT-02 health. Webhook histórico: reactivar **sin** reenviar eventos E9 a prod.
+**Deploys previstos:** **2** en IT-01 (publicación E.9 + restore env/flags). IT-02: **0**.
 
 ---
 

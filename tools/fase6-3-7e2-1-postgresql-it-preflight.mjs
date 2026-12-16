@@ -14,12 +14,20 @@
  *   node tools/fase6-3-7e2-1-postgresql-it-preflight.mjs --self-test
  *   node tools/fase6-3-7e2-1-postgresql-it-preflight.mjs --identity-preview
  *   node tools/fase6-3-7e2-1-postgresql-it-preflight.mjs --offline-synthetic-flow
+ *   node tools/fase6-3-7e2-1-postgresql-it-preflight.mjs --profile-offline-test
  *   node tools/fase6-3-7e2-1-postgresql-it-preflight.mjs
+ *   node tools/fase6-3-7e2-1-postgresql-it-preflight.mjs --profile=E9
+ *
+ * Perfil (fijo; no auto-detecta estado PG):
+ *   E2 (default) — baseline 58 + pending device_token + storage_lifecycle
+ *   E9           — baseline 60 + pending e93 + e94
+ *   Env: DRINKQUEST_IT_PREFLIGHT_PROFILE=E2|E9  o flag --profile=E2|E9
  *
  * --identity-preview: valida URL en env (TLS + pin IT + anti-prod) SIN conectar.
  * --offline-synthetic-flow: acepta IT / rechaza prod con URLs sintéticas (sin red).
  * --checksum-offline-fixtures: pruebas LF/CRLF/trailing-CRLF/BOM/SQL alterado (sin red).
  * --baseline-diff-offline: compara blobs HEAD vs 01f49e0 (sin red).
+ * --profile-offline-test: valida perfiles E2/E9 y rechazo de estados inesperados (sin red).
  *
  * PrismaClient se importa de forma diferida (evita que @prisma/client recargue .env
  * y reponga DATABASE_URL antes de identity-preview / guards).
@@ -47,14 +55,103 @@ const STATEMENT_TIMEOUT_MS = 15_000;
 
 const URL_ENV = 'DRINKQUEST_TEST_DATABASE_URL';
 
-/** Baseline cerrado en Fase 6.2 sobre esta misma instancia. */
-const EXPECTED_APPLIED_BASELINE = 58;
+/** Perfiles fijos de expectativa (no se auto-ajustan al estado remoto). */
+export const PREFLIGHT_PROFILES = Object.freeze({
+  E2: Object.freeze({
+    id: 'E2',
+    expectedAppliedBaseline: 58,
+    expectedPending: Object.freeze([
+      '20261207200000_device_token_session_family',
+      '20261208120000_storage_object_lifecycle_r2',
+    ]),
+  }),
+  E9: Object.freeze({
+    id: 'E9',
+    expectedAppliedBaseline: 60,
+    expectedPending: Object.freeze([
+      '20261216120000_e93_commercial_policies',
+      '20261216140000_e94_trial_eligibility',
+    ]),
+  }),
+  /** Tras migrate E.9: 62 aplicadas, cero pendientes. */
+  E9_POST: Object.freeze({
+    id: 'E9_POST',
+    expectedAppliedBaseline: 62,
+    expectedPending: Object.freeze([]),
+  }),
+});
 
-/** Migraciones nuevas del hardening — deben estar pendientes en IT. */
-const EXPECTED_PENDING = [
-  '20261207200000_device_token_session_family',
-  '20261208120000_storage_object_lifecycle_r2',
-];
+/** Compat E.2.1 histórico = perfil E2. */
+const EXPECTED_APPLIED_BASELINE = PREFLIGHT_PROFILES.E2.expectedAppliedBaseline;
+const EXPECTED_PENDING = PREFLIGHT_PROFILES.E2.expectedPending;
+
+/**
+ * Resuelve perfil explícito. Default E2 (comportamiento histórico).
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string[]} [argv]
+ */
+export function resolvePreflightProfile(env = process.env, argv = process.argv.slice(2)) {
+  let fromArg = null;
+  for (const a of argv) {
+    if (a.startsWith('--profile=')) {
+      fromArg = a.slice('--profile='.length);
+    }
+  }
+  const raw = String(fromArg || env.DRINKQUEST_IT_PREFLIGHT_PROFILE || 'E2')
+    .trim()
+    .toUpperCase();
+  if (!PREFLIGHT_PROFILES[raw]) {
+    throw new Error(`preflight_profile_rejected value=${raw} allow=${Object.keys(PREFLIGHT_PROFILES).join(',')}`);
+  }
+  return PREFLIGHT_PROFILES[raw];
+}
+
+/**
+ * Señales GO/NO_GO de migraciones (puras; offline-testeable).
+ * @param {{
+ *   appliedNames: string[],
+ *   failedUnresolved: string[],
+ *   localMigrationNames: string[],
+ *   checksumUnexplained: number,
+ *   readOnlyOk?: boolean,
+ *   identityOk?: boolean,
+ *   tlsOk?: boolean,
+ * }} state
+ * @param {{ id: string, expectedAppliedBaseline: number, expectedPending: readonly string[] }} profile
+ */
+export function evaluateMigrationSignals(state, profile) {
+  const expectedPending = [...profile.expectedPending];
+  const appliedNames = state.appliedNames || [];
+  const localNames = state.localMigrationNames || [];
+  const pendingExpected = [];
+  const alreadyAppliedPending = [];
+  for (const name of expectedPending) {
+    if (appliedNames.includes(name)) alreadyAppliedPending.push(name);
+    else pendingExpected.push(name);
+  }
+  const unexpectedLocalOnly = localNames.filter(
+    (n) => !expectedPending.includes(n) && !appliedNames.includes(n),
+  );
+  const signals = {
+    identity_ok: state.identityOk !== false,
+    tls_ok: state.tlsOk !== false,
+    read_only_ok: state.readOnlyOk !== false,
+    applied_baseline_ok: appliedNames.length === profile.expectedAppliedBaseline,
+    no_failed: (state.failedUnresolved || []).length === 0,
+    pending_two_ok:
+      pendingExpected.length === expectedPending.length && alreadyAppliedPending.length === 0,
+    no_unexpected_pending_ok: unexpectedLocalOnly.length === 0,
+    checksum_ok: Number(state.checksumUnexplained || 0) === 0,
+  };
+  return {
+    profileId: profile.id,
+    pendingExpected,
+    alreadyAppliedPending,
+    unexpectedLocalOnly,
+    signals,
+    go: Object.values(signals).every(Boolean),
+  };
+}
 
 /** Baseline pre-hardening (prod release) — solo lectura offline. */
 const PRE_HARDENING_BASELINE = '01f49e0bd0ef35ecd242eb2f29e924e0ce65ba38';
@@ -757,10 +854,23 @@ function runSelfTest() {
     if (local.size < 60) throw new Error(`got ${local.size}`);
   });
   for (const name of EXPECTED_PENDING) {
-    expectOk(`pending migration present locally: ${name}`, () => {
+    expectOk(`E2 pending migration present locally: ${name}`, () => {
       if (!local.has(name)) throw new Error('missing');
     });
   }
+  for (const name of PREFLIGHT_PROFILES.E9.expectedPending) {
+    expectOk(`E9 pending migration present locally: ${name}`, () => {
+      if (!local.has(name)) throw new Error('missing');
+    });
+  }
+  expectOk('default profile is E2', () => {
+    const p = resolvePreflightProfile({}, []);
+    if (p.id !== 'E2' || p.expectedAppliedBaseline !== 58) throw new Error('default_not_e2');
+  });
+  expectOk('env profile E9', () => {
+    const p = resolvePreflightProfile({ DRINKQUEST_IT_PREFLIGHT_PROFILE: 'E9' }, []);
+    if (p.id !== 'E9' || p.expectedAppliedBaseline !== 60) throw new Error('e9_profile');
+  });
 
   expectOk('isAuthorizedIntegrationTarget pin', () => {
     if (
@@ -776,6 +886,192 @@ function runSelfTest() {
 
   if (failed > 0) fail(`self-test falló (${failed})`);
   info('SELF_TEST=PASS');
+  process.exit(0);
+}
+
+function runProfileOfflineTest() {
+  info('--- profile-offline-test ---');
+  let failed = 0;
+  const expect = (label, cond) => {
+    if (cond) info(`OK ${label}`);
+    else {
+      failed += 1;
+      console.error(`FAIL ${label}`);
+    }
+  };
+
+  const e2 = resolvePreflightProfile({}, []);
+  expect('E2_default_profile', e2.id === 'E2' && e2.expectedAppliedBaseline === 58);
+  expect(
+    'E2_pending_names',
+    e2.expectedPending[0] === '20261207200000_device_token_session_family' &&
+      e2.expectedPending[1] === '20261208120000_storage_object_lifecycle_r2',
+  );
+
+  const e9 = resolvePreflightProfile({ DRINKQUEST_IT_PREFLIGHT_PROFILE: 'E9' }, []);
+  expect('E9_env_profile', e9.id === 'E9' && e9.expectedAppliedBaseline === 60);
+  expect(
+    'E9_pending_names',
+    e9.expectedPending[0] === '20261216120000_e93_commercial_policies' &&
+      e9.expectedPending[1] === '20261216140000_e94_trial_eligibility',
+  );
+
+  const e9Arg = resolvePreflightProfile({}, ['--profile=E9']);
+  expect('E9_arg_overrides_default', e9Arg.id === 'E9');
+
+  let badProfileBlocked = false;
+  try {
+    resolvePreflightProfile({ DRINKQUEST_IT_PREFLIGHT_PROFILE: 'AUTO' }, []);
+  } catch {
+    badProfileBlocked = true;
+  }
+  expect('reject_auto_or_unknown_profile', badProfileBlocked);
+
+  const localAll = [
+    ...Array.from({ length: 58 }, (_, i) => `20260101000000_base_${String(i).padStart(2, '0')}`),
+    '20261207200000_device_token_session_family',
+    '20261208120000_storage_object_lifecycle_r2',
+    '20261216120000_e93_commercial_policies',
+    '20261216140000_e94_trial_eligibility',
+  ];
+
+  // E2 histórico: 58 aplicadas, exactamente las 2 pending E2 (e93/e94 aún no existen en local del escenario)
+  const e2Local = localAll.filter(
+    (n) =>
+      !n.includes('e93') &&
+      !n.includes('e94'),
+  );
+  const e2Applied = e2Local.filter(
+    (n) =>
+      n !== '20261207200000_device_token_session_family' &&
+      n !== '20261208120000_storage_object_lifecycle_r2',
+  );
+  const e2Go = evaluateMigrationSignals(
+    {
+      appliedNames: e2Applied,
+      failedUnresolved: [],
+      localMigrationNames: e2Local,
+      checksumUnexplained: 0,
+    },
+    PREFLIGHT_PROFILES.E2,
+  );
+  expect('E2_accepts_58_plus_exact_two_pending', e2Go.go === true);
+
+  // E9: 60 aplicadas (= base58 + device + storage), pending e93+e94
+  const e9Applied = localAll.filter(
+    (n) =>
+      n !== '20261216120000_e93_commercial_policies' &&
+      n !== '20261216140000_e94_trial_eligibility',
+  );
+  expect('E9_applied_count_fixture', e9Applied.length === 60);
+  const e9Go = evaluateMigrationSignals(
+    {
+      appliedNames: e9Applied,
+      failedUnresolved: [],
+      localMigrationNames: localAll,
+      checksumUnexplained: 0,
+    },
+    PREFLIGHT_PROFILES.E9,
+  );
+  expect('E9_accepts_60_plus_exact_two_pending', e9Go.go === true);
+
+  const e9Unexpected = evaluateMigrationSignals(
+    {
+      appliedNames: e9Applied,
+      failedUnresolved: [],
+      localMigrationNames: [...localAll, '20261299999999_unexpected_extra'],
+      checksumUnexplained: 0,
+    },
+    PREFLIGHT_PROFILES.E9,
+  );
+  expect(
+    'E9_rejects_unexpected_pending',
+    e9Unexpected.go === false && e9Unexpected.signals.no_unexpected_pending_ok === false,
+  );
+
+  const e9BadChecksum = evaluateMigrationSignals(
+    {
+      appliedNames: e9Applied,
+      failedUnresolved: [],
+      localMigrationNames: localAll,
+      checksumUnexplained: 1,
+    },
+    PREFLIGHT_PROFILES.E9,
+  );
+  expect(
+    'E9_rejects_bad_checksum',
+    e9BadChecksum.go === false && e9BadChecksum.signals.checksum_ok === false,
+  );
+
+  const e9WrongBaseline = evaluateMigrationSignals(
+    {
+      appliedNames: e9Applied.slice(0, 59),
+      failedUnresolved: [],
+      localMigrationNames: localAll,
+      checksumUnexplained: 0,
+    },
+    PREFLIGHT_PROFILES.E9,
+  );
+  expect(
+    'E9_rejects_wrong_baseline',
+    e9WrongBaseline.go === false && e9WrongBaseline.signals.applied_baseline_ok === false,
+  );
+
+  // Prod identity still rejected (reusa assertNotProduction)
+  let prodBlocked = false;
+  try {
+    assertNotProduction({
+      host: 'dpg-drinkquest-db-a.ohio-postgres.render.com',
+      database: 'drinkquest',
+    });
+  } catch {
+    prodBlocked = true;
+  }
+  expect('E9_rejects_prod_destination', prodBlocked);
+
+  // E2 default preserved: E9 state must NO_GO under E2 profile
+  const e2OnE9State = evaluateMigrationSignals(
+    {
+      appliedNames: e9Applied,
+      failedUnresolved: [],
+      localMigrationNames: localAll,
+      checksumUnexplained: 0,
+    },
+    PREFLIGHT_PROFILES.E2,
+  );
+  expect(
+    'E2_rejects_current_E9_state',
+    e2OnE9State.go === false && e2OnE9State.signals.applied_baseline_ok === false,
+  );
+
+  const e9Post = resolvePreflightProfile({ DRINKQUEST_IT_PREFLIGHT_PROFILE: 'E9_POST' }, []);
+  expect('E9_POST_profile', e9Post.id === 'E9_POST' && e9Post.expectedAppliedBaseline === 62);
+  const e9PostGo = evaluateMigrationSignals(
+    {
+      appliedNames: localAll,
+      failedUnresolved: [],
+      localMigrationNames: localAll,
+      checksumUnexplained: 0,
+    },
+    PREFLIGHT_PROFILES.E9_POST,
+  );
+  expect('E9_POST_accepts_62_zero_pending', e9PostGo.go === true && localAll.length === 62);
+  const e9PostPendingLeft = evaluateMigrationSignals(
+    {
+      appliedNames: e9Applied,
+      failedUnresolved: [],
+      localMigrationNames: localAll,
+      checksumUnexplained: 0,
+    },
+    PREFLIGHT_PROFILES.E9_POST,
+  );
+  expect(
+    'E9_POST_rejects_still_pending',
+    e9PostPendingLeft.go === false && e9PostPendingLeft.signals.applied_baseline_ok === false,
+  );
+
+  if (failed > 0) fail(`profile-offline-test falló (${failed})`);
+  info('PROFILE_OFFLINE_TEST=PASS');
   process.exit(0);
 }
 
@@ -804,13 +1100,20 @@ async function main() {
     process.exit(0);
     return;
   }
+  if (args.has('--profile-offline-test')) {
+    runProfileOfflineTest();
+    return;
+  }
+
+  const profile = resolvePreflightProfile(process.env, process.argv.slice(2));
 
   info('fase=6.3.7E.2.1 mode=READ_ONLY');
+  info(`preflight_profile=${profile.id}`);
   info(`expected_host=${PINNED_IT_HOST}`);
   info(`expected_database=${AUTHORIZED_IT_DATABASE}`);
   info(`expected_user=${PINNED_IT_USER}`);
-  info(`expected_applied_baseline=${EXPECTED_APPLIED_BASELINE}`);
-  info(`expected_pending=${EXPECTED_PENDING.join(',')}`);
+  info(`expected_applied_baseline=${profile.expectedAppliedBaseline}`);
+  info(`expected_pending=${profile.expectedPending.join(',')}`);
 
   const rawUrl = readExplicitEnv(URL_ENV);
   if (!rawUrl) {
@@ -986,34 +1289,27 @@ async function main() {
           info(`  checksum_kind_count ${kind}=${n}`);
         }
 
-        const pendingExpected = [];
-        const alreadyAppliedPending = [];
-        for (const name of EXPECTED_PENDING) {
-          if (appliedNames.includes(name)) alreadyAppliedPending.push(name);
-          else pendingExpected.push(name);
-        }
-        info(`pending_expected_present=${pendingExpected.length}/${EXPECTED_PENDING.length}`);
+        const evaluated = evaluateMigrationSignals(
+          {
+            appliedNames,
+            failedUnresolved,
+            localMigrationNames: [...localMap.keys()],
+            checksumUnexplained,
+            readOnlyOk: ro === 'on',
+            identityOk: true,
+            tlsOk: true,
+          },
+          profile,
+        );
+        const { pendingExpected, alreadyAppliedPending, unexpectedLocalOnly, signals } = evaluated;
+
+        info(
+          `pending_expected_present=${pendingExpected.length}/${profile.expectedPending.length}`,
+        );
         for (const n of pendingExpected) info(`  pending_ok=${n}`);
         for (const n of alreadyAppliedPending) info(`  already_applied=${n}`);
-
-        const unexpectedLocalOnly = [...localMap.keys()].filter(
-          (n) => !EXPECTED_PENDING.includes(n) && !appliedNames.includes(n),
-        );
         info(`local_not_applied_other=${unexpectedLocalOnly.length}`);
         for (const n of unexpectedLocalOnly.slice(0, 20)) info(`  local_other=${n}`);
-
-        // --- GO / NO-GO signals (solo lectura; no mutate) ---
-        const signals = {
-          identity_ok: true,
-          tls_ok: true,
-          read_only_ok: ro === 'on',
-          applied_baseline_ok: appliedNames.length === EXPECTED_APPLIED_BASELINE,
-          no_failed: failedUnresolved.length === 0,
-          pending_two_ok:
-            pendingExpected.length === EXPECTED_PENDING.length &&
-            alreadyAppliedPending.length === 0,
-          checksum_ok: checksumUnexplained === 0,
-        };
 
         info(`signal_identity_ok=${signals.identity_ok}`);
         info(`signal_tls_ok=${signals.tls_ok}`);
@@ -1021,6 +1317,7 @@ async function main() {
         info(`signal_applied_baseline_ok=${signals.applied_baseline_ok} (got=${appliedNames.length})`);
         info(`signal_no_failed=${signals.no_failed}`);
         info(`signal_pending_two_ok=${signals.pending_two_ok}`);
+        info(`signal_no_unexpected_pending_ok=${signals.no_unexpected_pending_ok}`);
         info(
           `signal_checksum_ok=${signals.checksum_ok} (unexplained=${checksumUnexplained}; git_only_mismatches=${checksumGitOnlyMismatches} informativo)`,
         );
@@ -1030,12 +1327,12 @@ async function main() {
           );
         }
 
-        const goMigrateLater = Object.values(signals).every(Boolean);
+        const goMigrateLater = evaluated.go;
         info(`VERDICT=${goMigrateLater ? 'GO_FOR_MIGRATE_PLANNING' : 'NO_GO'}`);
         if (!goMigrateLater) {
           exitCode = 2;
           info(
-            'NO_GO: no autorizar migrate deploy hasta resolver señales en rojo (ver acta E.2.1).',
+            'NO_GO: no autorizar migrate deploy hasta resolver señales en rojo (ver acta E.2.1/E.9.6).',
           );
         } else {
           info(

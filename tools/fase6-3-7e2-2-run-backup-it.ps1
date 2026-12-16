@@ -27,7 +27,10 @@ param(
   [switch]$ExecuteBackup,
   [switch]$OfflineSimulation,
   [switch]$KeepClipboard,
-  [string]$OutDir
+  [string]$OutDir,
+  # E2 = histórico (baseline 58 + pending device/storage). E9 = baseline 60 + e93/e94.
+  [ValidateSet('E2', 'E9')]
+  [string]$PreflightProfile = 'E2'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,6 +61,7 @@ function Clear-SensitiveState {
   Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
   Remove-Item Env:DRINKQUEST_IT_BACKUP_AUTHORIZED -ErrorAction SilentlyContinue
   Remove-Item Env:DRINKQUEST_IT_WRITE_AUTHORIZED -ErrorAction SilentlyContinue
+  Remove-Item Env:DRINKQUEST_IT_PREFLIGHT_PROFILE -ErrorAction SilentlyContinue
   Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
   Remove-Item Env:PGUSER,Env:PGHOST,Env:PGDATABASE,Env:PGPORT -ErrorAction SilentlyContinue
   if (-not $KeepClipboard) {
@@ -69,6 +73,11 @@ function Clear-SensitiveState {
       try { cmd.exe /c 'echo.| clip' | Out-Null } catch { }
     }
   }
+}
+
+function Set-PreflightProfileEnv {
+  $env:DRINKQUEST_IT_PREFLIGHT_PROFILE = $PreflightProfile
+  Write-Info "preflight_profile=$PreflightProfile"
 }
 
 function Invoke-NodeTool([string[]]$NodeArgs) {
@@ -151,14 +160,32 @@ try {
       throw 'OfflineSimulation no admite -ExecuteBackup (evitar dump real).'
     }
 
+    Set-PreflightProfileEnv
+    $prof = Invoke-NodeTool @($PreflightJs, '--profile-offline-test')
+    if ($prof -ne 0) { throw "profile-offline-test FAIL exit=$prof" }
+    Write-Info 'OK profile-offline-test (E2 preservado + E9 fijo)'
+
     # A) IT sintética: identity OK + propagación
     Clear-SensitiveState
+    Set-PreflightProfileEnv
     $env:DRINKQUEST_TEST_DATABASE_URL = $SyntheticIt
     Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
     $id = Invoke-NodeTool @($PreflightJs, '--identity-preview')
     if ($id -ne 0) { throw "identity IT sintética FAIL exit=$id" }
     Assert-EnvPropagatesToChild
-    Write-Info 'OK identity + propagación IT'
+    # Propagación del perfil al hijo (herencia de env del padre)
+    $expectedProf = $PreflightProfile
+    $outProf = & powershell -NoProfile -ExecutionPolicy Bypass -Command @"
+if (`$env:DRINKQUEST_IT_PREFLIGHT_PROFILE -ne '$expectedProf') {
+  Write-Output ('CHILD_PROFILE=WRONG got=' + `$env:DRINKQUEST_IT_PREFLIGHT_PROFILE)
+  exit 7
+}
+Write-Output ('CHILD_PROFILE=OK value=' + `$env:DRINKQUEST_IT_PREFLIGHT_PROFILE)
+exit 0
+"@
+    if ([int]$LASTEXITCODE -ne 0) { throw "propagación perfil FAIL: $outProf" }
+    Write-Info ("child_profile_probe=" + ($outProf | Out-String).Trim())
+    Write-Info 'OK identity + propagación IT + perfil'
 
     # B) Prod sintética: rechazo
     $env:DRINKQUEST_TEST_DATABASE_URL = $SyntheticProd
@@ -215,15 +242,15 @@ try {
 
   Import-ItUrlFromClipboard
   Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
+  Set-PreflightProfileEnv
 
   Write-Info 'identity-preview…'
   $idCode = Invoke-NodeTool @($PreflightJs, '--identity-preview')
   if ($idCode -ne 0) { throw "identity-preview FAIL exit=$idCode — abortado antes del dump" }
 
-  Write-Info 'preflight READ ONLY…'
-  $pfCode = Invoke-NodeTool @($PreflightJs)
+  Write-Info "preflight READ ONLY profile=$PreflightProfile…"
+  $pfCode = Invoke-NodeTool @($PreflightJs, "--profile=$PreflightProfile")
   if ($pfCode -ne 0) { throw "preflight FAIL exit=$pfCode — abortado antes del dump" }
-
   Assert-EnvPropagatesToChild
 
   $env:DRINKQUEST_IT_BACKUP_AUTHORIZED = '1'

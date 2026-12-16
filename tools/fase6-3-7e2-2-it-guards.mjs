@@ -25,14 +25,70 @@ export const URL_ENV = 'DRINKQUEST_TEST_DATABASE_URL';
 export const BACKUP_AUTH_ENV = 'DRINKQUEST_IT_BACKUP_AUTHORIZED';
 /** Autoriza migrate deploy IT. NO autoriza dump. */
 export const WRITE_AUTH_ENV = 'DRINKQUEST_IT_WRITE_AUTHORIZED';
-export const EXPECTED_HEAD = 'ce78b797970aedd85980c1366f9e29a11d094631';
-export const EXPECTED_PENDING = [
-  '20261207200000_device_token_session_family',
-  '20261208120000_storage_object_lifecycle_r2',
-];
-export const EXPECTED_APPLIED_BEFORE = 58;
-export const EXPECTED_APPLIED_AFTER = 60;
+export const MIGRATE_PROFILE_ENV = 'DRINKQUEST_IT_MIGRATE_PROFILE';
+
+/** Perfiles fijos migrate/postvalidate (no auto-detectan estado PG). */
+export const MIGRATE_PROFILES = Object.freeze({
+  E2: Object.freeze({
+    id: 'E2',
+    expectedHead: 'ce78b797970aedd85980c1366f9e29a11d094631',
+    expectedPending: Object.freeze([
+      '20261207200000_device_token_session_family',
+      '20261208120000_storage_object_lifecycle_r2',
+    ]),
+    expectedAppliedBefore: 58,
+    expectedAppliedAfter: 60,
+    structural: 'e2_fcm_lifecycle',
+  }),
+  E9: Object.freeze({
+    id: 'E9',
+    /** HEAD autorizado E.9.6 — se fija vía DRINKQUEST_IT_EXPECTED_HEAD o param del runner. */
+    expectedHead: null,
+    expectedPending: Object.freeze([
+      '20261216120000_e93_commercial_policies',
+      '20261216140000_e94_trial_eligibility',
+    ]),
+    expectedAppliedBefore: 60,
+    expectedAppliedAfter: 62,
+    structural: 'e9_commercial',
+  }),
+});
+
+/** Compat E.2.2 histórico = perfil E2. */
+export const EXPECTED_HEAD = MIGRATE_PROFILES.E2.expectedHead;
+export const EXPECTED_PENDING = MIGRATE_PROFILES.E2.expectedPending;
+export const EXPECTED_APPLIED_BEFORE = MIGRATE_PROFILES.E2.expectedAppliedBefore;
+export const EXPECTED_APPLIED_AFTER = MIGRATE_PROFILES.E2.expectedAppliedAfter;
 export const PINNED_PORT = '5432';
+
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {typeof MIGRATE_PROFILES.E2}
+ */
+export function resolveMigrateProfile(env = process.env) {
+  const raw = String(env[MIGRATE_PROFILE_ENV] || 'E2')
+    .trim()
+    .toUpperCase();
+  if (raw !== 'E2' && raw !== 'E9') {
+    throw new Error(`migrate_profile_rejected value=${raw} allow=E2,E9`);
+  }
+  return MIGRATE_PROFILES[raw];
+}
+
+/** HEAD efectivo: perfil E2 fijo; E9 exige DRINKQUEST_IT_EXPECTED_HEAD o override. */
+export function resolveExpectedHead(profile = resolveMigrateProfile(), env = process.env) {
+  const override = readExplicitEnv('DRINKQUEST_IT_EXPECTED_HEAD');
+  if (override) {
+    if (!/^[0-9a-f]{40}$/i.test(override)) {
+      throw new Error('DRINKQUEST_IT_EXPECTED_HEAD_shape');
+    }
+    return override.toLowerCase();
+  }
+  if (profile.expectedHead) return profile.expectedHead;
+  throw new Error(
+    `expected_head_required profile=${profile.id} set=DRINKQUEST_IT_EXPECTED_HEAD`,
+  );
+}
 
 export function info(msg) {
   console.log(`[e2.2-it-guards] ${msg}`);
@@ -134,9 +190,10 @@ export function getGitHead() {
   }).trim();
 }
 
-export function assertExpectedHead(actual = getGitHead()) {
-  if (actual !== EXPECTED_HEAD) {
-    throw new Error(`HEAD=${actual} ≠ esperado ${EXPECTED_HEAD}`);
+export function assertExpectedHead(actual = getGitHead(), expected = null) {
+  const want = expected || resolveExpectedHead(resolveMigrateProfile());
+  if (String(actual).toLowerCase() !== String(want).toLowerCase()) {
+    throw new Error(`HEAD=${actual} ≠ esperado ${want}`);
   }
 }
 
@@ -149,15 +206,17 @@ export function migrationSqlPath(name) {
   return path.join(REPO_ROOT, 'prisma', 'migrations', name, 'migration.sql');
 }
 
-export function assertPendingMigrationFilesPresent() {
-  for (const name of EXPECTED_PENDING) {
+export function assertPendingMigrationFilesPresent(pending = null) {
+  const list = pending || resolveMigrateProfile().expectedPending;
+  for (const name of list) {
     const p = migrationSqlPath(name);
     if (!fs.existsSync(p)) throw new Error(`Falta migration.sql: ${name}`);
   }
 }
 
-export function assertNoMigrationDriftVsHead() {
-  for (const name of EXPECTED_PENDING) {
+export function assertNoMigrationDriftVsHead(pending = null) {
+  const list = pending || resolveMigrateProfile().expectedPending;
+  for (const name of list) {
     const rel = `prisma/migrations/${name}/migration.sql`;
     const wt = fs.readFileSync(path.join(REPO_ROOT, rel));
     let git;
@@ -256,10 +315,11 @@ export function redactError(err) {
     .replace(/PGPASSWORD=\S+/gi, 'PGPASSWORD=***');
 }
 
-/** Análisis estático de las dos migraciones nuevas (sin DB). */
-export function analyzePendingMigrationSql() {
+/** Análisis estático de las migraciones pendientes del perfil activo (sin DB). */
+export function analyzePendingMigrationSql(pending = null) {
+  const list = pending || resolveMigrateProfile().expectedPending;
   const reports = [];
-  for (const name of EXPECTED_PENDING) {
+  for (const name of list) {
     const sql = fs.readFileSync(migrationSqlPath(name), 'utf8');
     const lower = sql.toLowerCase();
     const destructive =
@@ -285,8 +345,24 @@ export function analyzePendingMigrationSql() {
       hasUncommentedInsert,
       mentionsBackfillComment: /backfill/i.test(sql),
       ifNotExists: /if not exists/i.test(sql),
+      expandOnlyLikely:
+        !destructive &&
+        (/add column/i.test(sql) ||
+          /create table/i.test(sql) ||
+          /create type/i.test(sql) ||
+          /create index/i.test(sql) ||
+          /alter column[\s\S]*drop not null/i.test(sql)),
     });
     void lower;
   }
   return reports;
 }
+
+/** Respaldo E.9.6 cerrado (validado por propietario 2026-12-16). */
+export const CLOSED_BACKUP_E9 = Object.freeze({
+  dir: 'C:\\Users\\Beto\\Documents\\vesper\\backups\\fase6-3-7e9-6-pg-it-20261216-124627',
+  dumpFile: 'drinkquest_integration_test.pgdump',
+  bytes: 261952,
+  sha256: '1fe0ab99ada181e823056b02bc7ee03e48035572115bfae7443cf3dde1652cba',
+  pgRestoreListLines: 545,
+});

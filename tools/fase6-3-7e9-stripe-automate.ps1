@@ -8,7 +8,9 @@ param(
     'credentials-check',
     'backup-prepare',
     'backup-execute',
+    'revalidate-backup',
     'migrate-precheck',
+    'migrate-execute',
     'execute',
     'restore-resume'
   )]
@@ -53,6 +55,9 @@ function Clear-TemporaryAuth {
     'DRINKQUEST_IT_BACKUP_AUTHORIZED',
     'DRINKQUEST_IT_WRITE_AUTHORIZED',
     'DRINKQUEST_IT_MIGRATE_PRECHECK',
+    'DRINKQUEST_IT_MIGRATE_PROFILE',
+    'DRINKQUEST_IT_PREFLIGHT_PROFILE',
+    'DRINKQUEST_IT_DEPLOY_AUTHORIZED',
     'DQ_IT_STRIPE_SECRET_KEY',
     'DQ_IT_STRIPE_WEBHOOK_SECRET'
   )) {
@@ -101,6 +106,8 @@ function Assert-OfflineGuards {
   if ($scriptText -notmatch "Mode -eq 'backup-prepare'") { throw 'backup_prepare_mode_missing' }
   if ($scriptText -notmatch "Mode -eq 'backup-execute'") { throw 'backup_execute_mode_missing' }
   if ($scriptText -notmatch "Mode -eq 'migrate-precheck'") { throw 'migrate_precheck_mode_missing' }
+  if ($scriptText -notmatch "Mode -eq 'revalidate-backup'") { throw 'revalidate_backup_mode_missing' }
+  if ($scriptText -notmatch "Mode -eq 'migrate-execute'") { throw 'migrate_execute_mode_missing' }
   if ($scriptText -notmatch 'historical_legend_subs|HISTORICAL') { throw 'historical_preserve_guard_missing' }
   if ($scriptText -notmatch 'sk_live_' -or $scriptText -notmatch 'rk_live_') { throw 'live_key_block_missing' }
   if ($scriptText -notmatch 'rk_test_') { throw 'restricted_test_key_support_missing' }
@@ -182,6 +189,7 @@ if ($Mode -eq 'backup-prepare') {
   Write-Safe "PINNED_PG_HOST=$PinnedPgHost"
   Write-Safe "PINNED_PG_DB=$PinnedPgDb"
   Write-Safe "PINNED_PG_USER=$PinnedPgUser"
+  Write-Safe 'PREFLIGHT_PROFILE=E9'
   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e9-6-backup-it.ps1 -OfflineSimulation
   if ($LASTEXITCODE -ne 0) { throw 'backup_prepare_failed' }
   Write-Safe 'E9_AUTOMATE_BACKUP_PREPARE=DONE'
@@ -194,6 +202,9 @@ if ($Mode -eq 'backup-execute') {
   Write-Safe "PINNED_PG_HOST=$PinnedPgHost"
   Write-Safe "PINNED_PG_DB=$PinnedPgDb"
   Write-Safe "PINNED_PG_USER=$PinnedPgUser"
+  Write-Safe 'PREFLIGHT_PROFILE=E9'
+  Write-Safe 'PREFLIGHT_BASELINE=60'
+  Write-Safe 'PREFLIGHT_PENDING=20261216120000_e93_commercial_policies,20261216140000_e94_trial_eligibility'
   Write-Safe 'HINT=copy_external_IT_URL_to_clipboard_then_run'
   if ([string]$env:DRINKQUEST_IT_BACKUP_AUTHORIZED -ne '1') {
     Clear-TemporaryAuth
@@ -210,21 +221,66 @@ if ($Mode -eq 'backup-execute') {
   } finally {
     Remove-Item Env:DRINKQUEST_IT_BACKUP_AUTHORIZED -ErrorAction SilentlyContinue
     Remove-Item Env:DRINKQUEST_TEST_DATABASE_URL -ErrorAction SilentlyContinue
+    Remove-Item Env:DRINKQUEST_IT_PREFLIGHT_PROFILE -ErrorAction SilentlyContinue
   }
+  exit 0
+}
+
+if ($Mode -eq 'revalidate-backup') {
+  Write-Safe 'E9_MODE=revalidate-backup'
+  Write-Safe 'E9_NO_NEW_DUMP=1'
+  node .\tools\fase6-3-7e9-6-revalidate-backup.mjs
+  if ($LASTEXITCODE -ne 0) { throw 'revalidate_backup_failed' }
+  Write-Safe 'E9_AUTOMATE_REVALIDATE_BACKUP=DONE'
   exit 0
 }
 
 if ($Mode -eq 'migrate-precheck') {
   Write-Safe 'E9_MODE=migrate-precheck'
   Write-Safe 'E9_MIGRATE_APPLY=0'
+  Write-Safe 'MIGRATE_PROFILE=E9'
   node .\tools\fase6-3-7e9-6-migrate-precheck.mjs offline
   if ($LASTEXITCODE -ne 0) { throw 'migrate_precheck_offline_failed' }
+  $env:DRINKQUEST_IT_MIGRATE_PROFILE = 'E9'
+  if (-not $env:DRINKQUEST_IT_EXPECTED_HEAD) {
+    $env:DRINKQUEST_IT_EXPECTED_HEAD = (git rev-parse HEAD).Trim()
+  }
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e9-6-run-migrate-it.ps1 -OfflineSimulation
+  if ($LASTEXITCODE -ne 0) { throw 'migrate_offline_simulation_failed' }
   if ([string]$env:DRINKQUEST_IT_MIGRATE_PRECHECK -eq '1') {
     node .\tools\fase6-3-7e9-6-migrate-precheck.mjs remote-hint
     if ($LASTEXITCODE -ne 0) { throw 'migrate_precheck_remote_hint_failed' }
   }
   Write-Safe 'E9_AUTOMATE_MIGRATE_PRECHECK=DONE'
   Write-Safe 'E9_MIGRATE_APPLY_REQUIRES=backup_manifest_ok+DRINKQUEST_IT_WRITE_AUTHORIZED=1+owner_GO'
+  exit 0
+}
+
+if ($Mode -eq 'migrate-execute') {
+  Write-Safe 'E9_MODE=migrate-execute'
+  Write-Safe 'MIGRATE_PROFILE=E9'
+  Write-Safe 'PREFLIGHT_BEFORE=E9'
+  Write-Safe 'POSTVALIDATE=E9_applied_62'
+  Write-Safe 'PREFLIGHT_AFTER=E9_POST'
+  Write-Safe 'IT02_DEPLOY=0'
+  if ([string]$env:DRINKQUEST_IT_WRITE_AUTHORIZED -ne '1') {
+    Clear-TemporaryAuth
+    throw 'migrate_execute_not_authorized'
+  }
+  if ([string]::IsNullOrWhiteSpace($env:DRINKQUEST_IT_EXPECTED_HEAD)) {
+    Clear-TemporaryAuth
+    throw 'DRINKQUEST_IT_EXPECTED_HEAD requerido'
+  }
+  try {
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\fase6-3-7e9-6-run-migrate-it.ps1 -ExecuteMigration -ExpectedHead $env:DRINKQUEST_IT_EXPECTED_HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'migrate_execute_failed' }
+    Write-Safe 'E9_AUTOMATE_MIGRATE_EXECUTE=DONE'
+  } finally {
+    Remove-Item Env:DRINKQUEST_IT_WRITE_AUTHORIZED -ErrorAction SilentlyContinue
+    Remove-Item Env:DRINKQUEST_TEST_DATABASE_URL -ErrorAction SilentlyContinue
+    Remove-Item Env:DRINKQUEST_IT_MIGRATE_PROFILE -ErrorAction SilentlyContinue
+    Remove-Item Env:DRINKQUEST_IT_PREFLIGHT_PROFILE -ErrorAction SilentlyContinue
+  }
   exit 0
 }
 
