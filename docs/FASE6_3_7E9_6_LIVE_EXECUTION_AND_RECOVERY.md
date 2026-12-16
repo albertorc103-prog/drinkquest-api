@@ -276,6 +276,7 @@ $env:DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID = '<runId>'
 | IT-02 autorizado (servidor) | `5fd345f7a9ca824104ff528b72a5535d0086dea9` |
 | **SHA código E.9.6 (runner/clocks)** | `f70e3f094489a03e12bdf55a6369d5fa97588afe` |
 | **SHA código migrate/preflight E.9.6** | `9317f8367ec110da4bf645a28d515099a12c044f` |
-| **SHA tip publicado (autorizado deploy IT-01)** | `219a9524106e6d5b45e9ad6d28df56b84d0259a7` |
+| **SHA rotación PG + deploy prep** | `fdd69f508a45a96307aa7f4a1617889ec35549bf` |
+| **SHA tip autorizado deploy IT-01** | _(tras push docs tip; usar `git rev-parse HEAD`)_ |
 
 **E.9 no cerrada** hasta evidencia live (execute + matrices + cleanup + restore).
