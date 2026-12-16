@@ -34,13 +34,19 @@ function setup(rows: LocalRow[], bars?: Parameters<typeof makePrismaMock>[1]) {
   const mutate = jest.fn().mockImplementation(async (_barId, data) => ({ id: 'sub-row', ...data }));
   const notifyAfterPersisted = jest.fn().mockResolvedValue(undefined);
   const redis = makeRedisMock();
+  const trialEligibility = {
+    markConsumed: jest.fn().mockResolvedValue(undefined),
+    assertEligibleOrThrow: jest.fn(),
+    reserveForCheckout: jest.fn(),
+  };
   const service = new StripeSubscriptionSyncService(
     prisma as any,
     { mutate, notifyAfterPersisted } as any,
     makeConfigMock() as any,
     redis as any,
+    trialEligibility as any,
   );
-  return { prisma, mutate, notifyAfterPersisted, service, redis };
+  return { prisma, mutate, notifyAfterPersisted, service, redis, trialEligibility };
 }
 
 const ownerSyncA = { source: 'owner_sync' as const, authorizedBarId: BAR_A };
@@ -259,15 +265,38 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
       expect(mutate).not.toHaveBeenCalled();
     });
 
-    it('markPastDue legítimo → PAST_DUE con flags apagados', async () => {
+    it('markPastDue tras TRIAL → PAST_DUE sin gracia comercial (DEC-06 pendiente primer cobro)', async () => {
       const { service, mutate } = setup([rowA()]);
-      await service.markPastDue(stripeSubscription());
+      await service.markPastDue(stripeSubscription(), 1_700_000_000, 'subscription_cycle');
       expect(mutate.mock.calls[0][0]).toBe(BAR_A);
       expect(mutate.mock.calls[0][1]).toMatchObject({
         status: SubscriptionStatus.PAST_DUE,
         qrEnabled: false,
         promoEnabled: false,
       });
+    });
+
+    it('markPastDue tras ACTIVE → PAST_DUE con gracia sticky 7d y beneficios', async () => {
+      const { service, mutate } = setup([
+        localRow({
+          barId: BAR_A,
+          status: 'ACTIVE',
+          plan: 'INTERMEDIATE',
+          stripeCustomerId: 'cus_A',
+          stripeSubscriptionId: 'sub_A',
+        }),
+      ]);
+      // event.created reciente: gracia aún vigente respecto al reloj DrinkQuest.
+      const created = Math.floor(Date.now() / 1000) - 60;
+      await service.markPastDue(stripeSubscription(), created, 'subscription_cycle');
+      expect(mutate.mock.calls[0][1]).toMatchObject({
+        status: SubscriptionStatus.PAST_DUE,
+        qrEnabled: true,
+        // Explorer no tiene promos; Mixologist sí durante gracia.
+        promoEnabled: true,
+      });
+      expect(mutate.mock.calls[0][1].graceStartedAt).toBeInstanceOf(Date);
+      expect(mutate.mock.calls[0][1].graceEndsAt).toBeInstanceOf(Date);
     });
 
     it('SEC-7A-21 pin: deleted/updated de sub antigua no cancela la vigente', async () => {
@@ -339,11 +368,13 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
       );
       const mutate = jest.fn().mockResolvedValue({});
       const redis = makeRedisMock();
+      const trialEligibility = { markConsumed: jest.fn().mockResolvedValue(undefined) };
       const service = new StripeSubscriptionSyncService(
         prisma as any,
         { mutate, notifyAfterPersisted: jest.fn() } as any,
         makeConfigMock() as any,
         redis as any,
+        trialEligibility as any,
       );
       await expect(
         service.applyStripeSubscription(
@@ -364,6 +395,7 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
         { mutate, notifyAfterPersisted: jest.fn() } as any,
         makeConfigMock() as any,
         makeRedisMock() as any,
+        { markConsumed: jest.fn() } as any,
       );
       await service.applyStripeSubscription(stripeSubscription({ status: 'active' }));
       expect(mutate).not.toHaveBeenCalled();
@@ -387,6 +419,7 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
         { mutate, notifyAfterPersisted: jest.fn() } as any,
         makeConfigMock() as any,
         makeRedisMock() as any,
+        { markConsumed: jest.fn() } as any,
       );
       await service.applyStripeSubscription(stripeSubscription({ status: 'active' }), {
         source: 'webhook',
@@ -407,6 +440,7 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
         { mutate, notifyAfterPersisted: jest.fn() } as any,
         makeConfigMock() as any,
         makeRedisMock() as any,
+        { markConsumed: jest.fn() } as any,
       );
       await expect(
         service.applyStripeSubscription(stripeSubscription(), {

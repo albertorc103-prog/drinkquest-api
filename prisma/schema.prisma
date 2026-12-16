@@ -1207,6 +1207,20 @@ model BarSubscription {
   qrEnabled            Boolean            @default(true) @map("qr_enabled")
   promoEnabled         Boolean            @default(true) @map("promo_enabled")
   canceledAt           DateTime?          @map("canceled_at")
+  /// Cancelación voluntaria al fin del periodo (DEC-04).
+  cancelAtPeriodEnd    Boolean            @default(false) @map("cancel_at_period_end")
+  /// Plan pendiente (upgrade SCA/pago o downgrade programado).
+  pendingPlan          SubscriptionPlan?  @map("pending_plan")
+  pendingPlanEffectiveAt DateTime?        @map("pending_plan_effective_at")
+  /// UPGRADE | DOWNGRADE
+  pendingPlanKind      String?            @map("pending_plan_kind")
+  stripeScheduleId     String?            @map("stripe_schedule_id")
+  /// Periodo de gracia por fallo de renovación pagada (DEC-06). Sticky: no reinicia.
+  graceStartedAt       DateTime?          @map("grace_started_at")
+  graceEndsAt          DateTime?          @map("grace_ends_at")
+  lastRenewalFailureAt DateTime?          @map("last_renewal_failure_at")
+  /// Marca de trial ya consumido (local); elegibilidad durable en BarTrialEligibility.
+  trialConsumedAt      DateTime?          @map("trial_consumed_at")
   stripeCustomerId     String?            @unique @map("stripe_customer_id")
   stripeSubscriptionId String?            @unique @map("stripe_subscription_id")
   metadata             Json?              @db.JsonB
@@ -1222,8 +1236,78 @@ model BarSubscription {
   @@index([status])
   @@index([currentPeriodEnd])
   @@index([trialEndsAt])
+  @@index([graceEndsAt])
+  @@index([pendingPlanEffectiveAt])
   @@index([updatedByAdminId])
   @@map("bar_subscriptions")
+}
+
+/// Deduplicación persistente de webhooks Stripe por event.id (claim → process → mark).
+model StripeWebhookEvent {
+  id             String    @id
+  type           String
+  createdAtStripe Int      @map("created_at_stripe")
+  claimedAt      DateTime  @default(now()) @map("claimed_at")
+  processedAt    DateTime? @map("processed_at")
+  failedAt       DateTime? @map("failed_at")
+  lastError      String?   @map("last_error") @db.VarChar(500)
+
+  @@index([processedAt])
+  @@index([type, createdAtStripe])
+  @@map("stripe_webhook_events")
+}
+
+/// Estado de elegibilidad trial comercial (E.9.4).
+enum BarTrialEligibilityStatus {
+  /// Hold temporal durante Checkout (no consume definitivamente).
+  RESERVED
+  /// Trial Stripe iniciado / consumido.
+  CONSUMED
+}
+
+/// Elegibilidad de trial durable sin PII en claro (hash).
+/// Clave preferente: hash(googlePlaceId) si existe; si no, hash(barId) — ver docs E.9.4 (limitación post hard-delete).
+model BarTrialEligibility {
+  id                      String                     @id @default(uuid()) @db.Uuid
+  eligibilityKey          String                     @unique @map("eligibility_key")
+  status                  BarTrialEligibilityStatus  @default(RESERVED)
+  /// Null mientras RESERVED; set al consumir (webhook trialing / sync).
+  trialConsumedAt         DateTime?                  @map("trial_consumed_at")
+  sourceBarIdHash         String?                    @map("source_bar_id_hash")
+  /// Hold de Checkout abandonable (TRIAL-04 abandonado no consume).
+  reservedUntil           DateTime?                  @map("reserved_until")
+  reservationToken        String?                    @map("reservation_token")
+  stripeCheckoutSessionId String?                    @map("stripe_checkout_session_id")
+  /// Excepción admin de un solo uso que habilitó este trial (si aplica).
+  exceptionId             String?                    @map("exception_id") @db.Uuid
+  createdAt               DateTime                   @default(now()) @map("created_at")
+  updatedAt               DateTime                   @updatedAt @map("updated_at")
+
+  exception BarTrialAdminException? @relation(fields: [exceptionId], references: [id], onDelete: SetNull)
+
+  @@index([status, reservedUntil])
+  @@map("bar_trial_eligibility")
+}
+
+/// Autorización administrativa de un segundo trial (un solo uso). Solo ADMIN con MANAGE_SUBSCRIPTIONS.
+model BarTrialAdminException {
+  id                   String    @id @default(uuid()) @db.Uuid
+  /// Mismo material que elegibilidad (hash); sin PII en claro.
+  eligibilityKey       String    @map("eligibility_key")
+  beneficiaryBarIdHash String    @map("beneficiary_bar_id_hash")
+  authorizedByAdminId  String    @map("authorized_by_admin_id") @db.Uuid
+  reason               String
+  /// Vigencia de la autorización (no del trial).
+  expiresAt            DateTime  @map("expires_at")
+  consumedAt           DateTime? @map("consumed_at")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  eligibilityRows BarTrialEligibility[]
+
+  @@index([eligibilityKey, consumedAt])
+  @@index([authorizedByAdminId])
+  @@map("bar_trial_admin_exceptions")
 }
 
 /// Historial de cambios para auditoría, panel admin y webhooks Stripe.

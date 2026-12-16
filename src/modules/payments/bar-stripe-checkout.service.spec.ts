@@ -50,11 +50,24 @@ function setup(
       __kv: lockKv,
     },
   };
+  const trialEligibility = {
+    assertEligibleOrThrow: jest.fn().mockResolvedValue({
+      eligible: true,
+      eligibilityKey: 'dq_trial_v1:test',
+    }),
+    reserveForCheckout: jest.fn().mockResolvedValue({
+      reservationToken: 'tok',
+      eligibilityKey: 'dq_trial_v1:test',
+    }),
+    markConsumed: jest.fn().mockResolvedValue(undefined),
+    grantAdminException: jest.fn(),
+  };
   const sync = new StripeSubscriptionSyncService(
     prisma as any,
     { mutate, notifyAfterPersisted: jest.fn() } as any,
     config as any,
     redis as any,
+    trialEligibility as any,
   );
 
   const stripeClient = {
@@ -109,8 +122,9 @@ function setup(
     sync,
     accessState as any,
     redis as any,
+    trialEligibility as any,
   );
-  return { service, prisma, mutate, stripeClient, accessState, redis };
+  return { service, prisma, mutate, stripeClient, accessState, redis, trialEligibility };
 }
 
 const rowA = () => localRow({ barId: BAR_A, stripeCustomerId: 'cus_A', stripeSubscriptionId: 'sub_A_old' });
@@ -352,9 +366,11 @@ describe('BarStripeCheckoutService.createCheckoutSession — lifecycle (SEC-7A-2
       'sub_A_old',
       expect.objectContaining({
         items: [{ id: 'si_1', price: 'price_mixologist' }],
+        proration_behavior: 'always_invoice',
+        payment_behavior: 'pending_if_incomplete',
       }),
       expect.objectContaining({
-        idempotencyKey: expect.stringContaining('dq-plan:'),
+        idempotencyKey: expect.stringContaining('dq-upgrade:'),
       }),
     );
     expect(t.stripeClient.checkout.sessions.create).not.toHaveBeenCalled();
@@ -440,8 +456,9 @@ describe('BarStripeCheckoutService.createCheckoutSession — lifecycle (SEC-7A-2
     const params = t.stripeClient.subscriptions.update.mock.calls[0][1];
     expect(params.items).toEqual([{ id: 'si_keep', price: 'price_legend' }]);
     expect(params.items).toHaveLength(1);
-    expect(params.proration_behavior).toBeUndefined();
-    expect(params.payment_behavior).toBeUndefined();
+    // DEC-02: upgrade con prorrateo inmediato y pago pendiente si incompleto.
+    expect(params.proration_behavior).toBe('always_invoice');
+    expect(params.payment_behavior).toBe('pending_if_incomplete');
     expect(params.billing_cycle_anchor).toBeUndefined();
   });
 

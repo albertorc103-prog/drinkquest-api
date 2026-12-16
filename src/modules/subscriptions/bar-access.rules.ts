@@ -5,7 +5,10 @@ import { AccessDecision } from './interfaces/access-decision.interface';
 export type SubscriptionSlice = Pick<
   BarSubscription,
   'status' | 'trialEndsAt' | 'currentPeriodEnd' | 'canceledAt' | 'qrEnabled' | 'promoEnabled'
->;
+> & {
+  /** Ausente en selects legacy → sin gracia (comportamiento pre-E.9.3). */
+  graceEndsAt?: Date | null;
+};
 
 const MESSAGES: Record<BarAccessDenialReason, string> = {
   [BarAccessDenialReason.BAR_NOT_FOUND]: 'Local no encontrado o no autorizado.',
@@ -17,6 +20,8 @@ const MESSAGES: Record<BarAccessDenialReason, string> = {
     'La suscripción de este local fue cancelada.',
   [BarAccessDenialReason.SUBSCRIPTION_PAST_DUE]:
     'La suscripción tiene pagos pendientes. Regulariza el plan para continuar.',
+  [BarAccessDenialReason.SUBSCRIPTION_GRACE_EXPIRED]:
+    'El periodo de gracia ha finalizado. Regulariza el pago para recuperar el acceso.',
   [BarAccessDenialReason.SUBSCRIPTION_EXPIRED]:
     'La suscripción ha vencido. Renueva tu plan para seguir usando la plataforma.',
   [BarAccessDenialReason.TRIAL_EXPIRED]:
@@ -49,8 +54,16 @@ export function evaluateSubscriptionActive(
       return denial(BarAccessDenialReason.SUBSCRIPTION_SUSPENDED);
     case SubscriptionStatus.CANCELED:
       return denial(BarAccessDenialReason.SUBSCRIPTION_CANCELED);
-    case SubscriptionStatus.PAST_DUE:
+    case SubscriptionStatus.PAST_DUE: {
+      // DEC-06: acceso comercial durante gracia; suspensión efectiva al vencer (reloj app).
+      if (subscription.graceEndsAt && subscription.graceEndsAt >= now) {
+        return allow();
+      }
+      if (subscription.graceEndsAt && subscription.graceEndsAt < now) {
+        return denial(BarAccessDenialReason.SUBSCRIPTION_GRACE_EXPIRED);
+      }
       return denial(BarAccessDenialReason.SUBSCRIPTION_PAST_DUE);
+    }
     case SubscriptionStatus.TRIAL:
       if (subscription.trialEndsAt && subscription.trialEndsAt < now) {
         return denial(BarAccessDenialReason.TRIAL_EXPIRED);

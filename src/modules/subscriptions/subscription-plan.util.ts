@@ -43,13 +43,16 @@ export function normalizeSubscriptionPlan(
   }
 }
 
-/** Promociones habilitadas para todos los planes (Explorer con tope de activas). */
+/**
+ * Promociones comerciales (Happy Hour / magazine): Mixologist y Legend.
+ * E.9.4: Explorer **no** incluye creación de promociones comerciales.
+ */
 export function promotionsEnabledForPlan(plan: SubscriptionPlan): boolean {
   switch (normalizeSubscriptionPlan(plan)) {
-    case SubscriptionPlan.EXPLORER:
     case SubscriptionPlan.INTERMEDIATE:
     case SubscriptionPlan.LEGEND:
       return true;
+    case SubscriptionPlan.EXPLORER:
     default:
       return false;
   }
@@ -57,15 +60,12 @@ export function promotionsEnabledForPlan(plan: SubscriptionPlan): boolean {
 
 /**
  * Límite de promociones ACTIVAS simultáneas por plan.
- * `null` = ilimitado en código.
- * SEC-7A-20: discrepancia comercial — política de negocio describe Explorer
- * **sin promociones**, pero el código tiene `promoEnabled=true` y tope **3**
- * activas; Mixologist/Legend sin tope. No modificar sin autorización.
+ * `null` = ilimitado en código. Explorer = 0 (sin creación comercial).
  */
 export function activePromotionLimitForPlan(plan: SubscriptionPlan): number | null {
   switch (normalizeSubscriptionPlan(plan)) {
     case SubscriptionPlan.EXPLORER:
-      return 3;
+      return 0;
     case SubscriptionPlan.INTERMEDIATE:
     case SubscriptionPlan.LEGEND:
     default:

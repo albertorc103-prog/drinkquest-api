@@ -18,6 +18,29 @@ import {
 } from './stripe-ownership.util';
 import { StripeService } from './stripe.service';
 import { StripeSubscriptionSyncService } from './stripe-subscription-sync.service';
+import { StripeWebhookDedupService } from './stripe-webhook-dedup.service';
+
+/** Eventos obligatorios E.9.3 (Dashboard webhook E9 — actualizar manualmente). */
+export const STRIPE_WEBHOOK_EVENTS_REQUIRED = [
+  'checkout.session.completed',
+  'customer.subscription.created',
+  'customer.subscription.updated',
+  'customer.subscription.deleted',
+  'customer.subscription.pending_update_applied',
+  'customer.subscription.pending_update_expired',
+  'invoice.paid',
+  'invoice.payment_failed',
+] as const;
+
+/** Eventos opcionales recomendados (trial, schedules). */
+export const STRIPE_WEBHOOK_EVENTS_OPTIONAL = [
+  'customer.subscription.trial_will_end',
+  'subscription_schedule.created',
+  'subscription_schedule.updated',
+  'subscription_schedule.completed',
+  'subscription_schedule.canceled',
+  'subscription_schedule.released',
+] as const;
 
 @ApiExcludeController()
 @Controller('webhooks/stripe')
@@ -27,6 +50,7 @@ export class StripeWebhookController {
   constructor(
     private readonly stripe: StripeService,
     private readonly sync: StripeSubscriptionSyncService,
+    private readonly dedup: StripeWebhookDedupService,
   ) {}
 
   @Post()
@@ -51,6 +75,40 @@ export class StripeWebhookController {
       return { received: false };
     }
 
+    const claim = await this.dedup.claim(event.id, event.type, event.created);
+    if (claim === 'already_processed' || claim === 'in_flight') {
+      this.logger.log(
+        JSON.stringify({
+          event: 'stripe_webhook_dedup_skip',
+          eventId: event.id,
+          type: event.type,
+          claim,
+        }),
+      );
+      return { received: true };
+    }
+
+    try {
+      await this.dispatch(client, event);
+      await this.dedup.markProcessed(event.id);
+    } catch (err) {
+      await this.dedup.markFailed(event.id, err);
+      this.logger.warn(
+        JSON.stringify({
+          event: 'stripe_webhook_handler_failed',
+          eventId: event.id,
+          type: event.type,
+          error: sanitizeErrorForLog(err).message,
+        }),
+      );
+      // 200 para evitar storms; dedup permite reintento en reentrega tras failedAt.
+      return { received: true };
+    }
+
+    return { received: true };
+  }
+
+  private async dispatch(client: Stripe, event: Stripe.Event): Promise<void> {
     switch (event.type) {
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
@@ -72,7 +130,6 @@ export class StripeWebhookController {
             break;
           }
           const sub = await client.subscriptions.retrieve(subscriptionId);
-          // SEC-7A-21: solo el checkout completado puede reemplazar el id local.
           await this.sync.applyStripeSubscription(sub, {
             source: 'webhook',
             claimedBarId,
@@ -83,8 +140,18 @@ export class StripeWebhookController {
         break;
       }
       case 'customer.subscription.created':
-      case 'customer.subscription.updated': {
+      case 'customer.subscription.updated':
+      case 'customer.subscription.pending_update_applied': {
         const sub = event.data.object as Stripe.Subscription;
+        await this.sync.applyStripeSubscription(sub, {
+          source: 'webhook',
+          eventCreatedAt: event.created,
+        });
+        break;
+      }
+      case 'customer.subscription.pending_update_expired': {
+        const sub = event.data.object as Stripe.Subscription;
+        await this.sync.clearPendingUpgrade(sub, event.created);
         await this.sync.applyStripeSubscription(sub, {
           source: 'webhook',
           eventCreatedAt: event.created,
@@ -99,11 +166,20 @@ export class StripeWebhookController {
         });
         break;
       }
+      case 'customer.subscription.trial_will_end': {
+        // Observacional: sync refresca trialEndsAt; no asume política comercial pendiente.
+        const sub = event.data.object as Stripe.Subscription;
+        await this.sync.applyStripeSubscription(sub, {
+          source: 'webhook',
+          eventCreatedAt: event.created,
+        });
+        break;
+      }
       case 'invoice.payment_failed': {
         const invoice = event.data.object as Stripe.Invoice;
         if (invoice.subscription) {
           const sub = await client.subscriptions.retrieve(String(invoice.subscription));
-          await this.sync.markPastDue(sub, event.created);
+          await this.sync.markPastDue(sub, event.created, invoice.billing_reason);
         }
         break;
       }
@@ -118,10 +194,23 @@ export class StripeWebhookController {
         }
         break;
       }
+      case 'subscription_schedule.completed':
+      case 'subscription_schedule.updated':
+      case 'subscription_schedule.released':
+      case 'subscription_schedule.canceled': {
+        const schedule = event.data.object as Stripe.SubscriptionSchedule;
+        const subId = stripeRefId(schedule.subscription);
+        if (subId) {
+          const sub = await client.subscriptions.retrieve(subId);
+          await this.sync.applyStripeSubscription(sub, {
+            source: 'webhook',
+            eventCreatedAt: event.created,
+          });
+        }
+        break;
+      }
       default:
         break;
     }
-
-    return { received: true };
   }
 }

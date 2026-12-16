@@ -23,6 +23,17 @@ import {
   stripeRefId,
 } from './stripe-ownership.util';
 import { planForStripePriceId } from './stripe-plan.util';
+import { BarTrialEligibilityService } from './bar-trial-eligibility.service';
+import {
+  commercialBenefitsDuringGrace,
+  comparePlans,
+  isGraceActive,
+  resolveGraceDays,
+  resolveSubscriptionPeriodEnd,
+  shouldApplyPlanFromStripe,
+  shouldStartGrace,
+  stickyGraceWindow,
+} from './stripe-commercial-policy.util';
 
 const EVENT_WATERMARK_PREFIX = 'dq:stripe:evt:wm:v1:';
 const EVENT_WATERMARK_TTL_SEC = 60 * 60 * 24 * 7;
@@ -59,6 +70,7 @@ export class StripeSubscriptionSyncService {
     private readonly subscriptions: BarSubscriptionService,
     private readonly config: ConfigService,
     private readonly redis: RedisService,
+    private readonly trialEligibility: BarTrialEligibilityService,
   ) {}
 
   async applyStripeSubscription(
@@ -79,13 +91,54 @@ export class StripeSubscriptionSyncService {
     const planFromMeta = stripeSub.metadata?.plan
       ? normalizeSubscriptionPlan(stripeSub.metadata.plan)
       : null;
-    const plan = planFromPrice ?? planFromMeta ?? normalizeSubscriptionPlan(local.plan);
+    const stripePlan = planFromPrice ?? planFromMeta ?? normalizeSubscriptionPlan(local.plan);
     const status = this.mapStripeStatus(stripeSub.status);
-    const currentPeriodEnd = new Date(stripeSub.current_period_end * 1000);
+    const periodEnd =
+      resolveSubscriptionPeriodEnd(stripeSub) ??
+      (local.currentPeriodEnd ? new Date(local.currentPeriodEnd) : new Date());
+    // TRIAL-05: trial_end Stripe es la fuente de vencimiento; no reiniciar con period end.
+    const stripeTrialEnd =
+      typeof stripeSub.trial_end === 'number' && stripeSub.trial_end > 0
+        ? new Date(stripeSub.trial_end * 1000)
+        : null;
     const canceledAt = stripeSub.canceled_at
       ? new Date(stripeSub.canceled_at * 1000)
       : null;
-    const accessAllowed = status === SubscriptionStatus.ACTIVE || status === SubscriptionStatus.TRIAL;
+
+    const applyPlan = shouldApplyPlanFromStripe({
+      pendingUpdate: stripeSub.pending_update,
+      stripeStatus: stripeSub.status,
+      localPendingPlanKind: local.pendingPlanKind,
+    });
+    const changeKind = comparePlans(local.plan, stripePlan);
+    // DEC-02/05: conservar plan local ante upgrade pendiente/rechazado.
+    const plan =
+      applyPlan || changeKind !== 'upgrade'
+        ? stripePlan
+        : normalizeSubscriptionPlan(local.plan);
+
+    const pendingCleared =
+      applyPlan &&
+      local.pendingPlan &&
+      normalizeSubscriptionPlan(local.pendingPlan) === stripePlan;
+
+    let accessAllowed =
+      status === SubscriptionStatus.ACTIVE || status === SubscriptionStatus.TRIAL;
+    let qrEnabled = accessAllowed;
+    let promoEnabled = accessAllowed && promotionsEnabledForPlan(plan);
+    let graceStartedAt: Date | null | undefined = local.graceStartedAt;
+    let graceEndsAt: Date | null | undefined = local.graceEndsAt;
+
+    if (status === SubscriptionStatus.ACTIVE) {
+      // Recuperación post-gracia / pago confirmado.
+      graceStartedAt = null;
+      graceEndsAt = null;
+    } else if (status === SubscriptionStatus.PAST_DUE && isGraceActive(local.graceEndsAt, new Date())) {
+      const benefits = commercialBenefitsDuringGrace(local.graceEndsAt, new Date());
+      accessAllowed = benefits.withinGrace;
+      qrEnabled = benefits.qrEnabled;
+      promoEnabled = benefits.promoEnabled && promotionsEnabledForPlan(plan);
+    }
 
     const eventType = this.eventTypeForTransition(local.status, status);
 
@@ -96,14 +149,39 @@ export class StripeSubscriptionSyncService {
       {
         status,
         plan,
-        currentPeriodEnd,
+        currentPeriodEnd: periodEnd,
         canceledAt,
+        cancelAtPeriodEnd: Boolean(stripeSub.cancel_at_period_end),
         stripeCustomerId: stripeRefId(stripeSub.customer),
         stripeSubscriptionId: stripeSub.id,
-        qrEnabled: accessAllowed,
-        promoEnabled: accessAllowed && promotionsEnabledForPlan(plan),
+        qrEnabled,
+        promoEnabled,
         trialEndsAt:
-          status === SubscriptionStatus.TRIAL ? currentPeriodEnd : local.trialEndsAt,
+          status === SubscriptionStatus.TRIAL
+            ? (stripeTrialEnd ?? local.trialEndsAt ?? periodEnd)
+            : local.trialEndsAt,
+        trialConsumedAt:
+          status === SubscriptionStatus.TRIAL
+            ? (local.trialConsumedAt ?? new Date())
+            : local.trialConsumedAt,
+        graceStartedAt: graceStartedAt ?? null,
+        graceEndsAt: graceEndsAt ?? null,
+        lastRenewalFailureAt:
+          status === SubscriptionStatus.ACTIVE ? null : local.lastRenewalFailureAt,
+        ...(pendingCleared
+          ? {
+              pendingPlan: null,
+              pendingPlanEffectiveAt: null,
+              pendingPlanKind: null,
+            }
+          : {}),
+        ...(!applyPlan && changeKind === 'upgrade'
+          ? {
+              pendingPlan: stripePlan,
+              pendingPlanKind: 'UPGRADE',
+              pendingPlanEffectiveAt: null,
+            }
+          : {}),
       },
       { eventType, statusChange: local.status !== status, payload: { stripeSubscriptionId: stripeSub.id } },
       `stripe:${stripeSub.status}`,
@@ -113,9 +191,14 @@ export class StripeSubscriptionSyncService {
     await this.rememberWebhookEvent(barId, stripeSub.id, context.eventCreatedAt);
   }
 
+  /**
+   * DEC-06: fallo de renovación → PAST_DUE + gracia sticky de N días (default 7).
+   * No reinicia por duplicados. Beneficios comerciales se mantienen hasta graceEndsAt (reloj app).
+   */
   async markPastDue(
     stripeSub: Stripe.Subscription,
     eventCreatedAt?: number,
+    billingReason?: string | null,
   ): Promise<void> {
     const context: StripeSyncContext = { source: 'webhook', eventCreatedAt };
     const owned = await this.resolveOwnedSubscription(stripeSub, context, 'skip');
@@ -126,6 +209,39 @@ export class StripeSubscriptionSyncService {
       return;
     }
 
+    const failureAt =
+      eventCreatedAt != null && Number.isFinite(eventCreatedAt)
+        ? new Date(eventCreatedAt * 1000)
+        : new Date();
+    const graceDays = resolveGraceDays(
+      this.config.get<string>('BAR_GRACE_DAYS') ??
+        String(this.config.get<number>('subscription.barGraceDays') ?? 7),
+    );
+
+    const startGrace = shouldStartGrace({
+      previousLocalStatus: local.status,
+      billingReason,
+    });
+
+    let graceStartedAt = local.graceStartedAt;
+    let graceEndsAt = local.graceEndsAt;
+    let qrEnabled = false;
+    let promoEnabled = false;
+
+    if (startGrace || (local.graceEndsAt && local.status === SubscriptionStatus.PAST_DUE)) {
+      const window = stickyGraceWindow(
+        graceStartedAt,
+        graceEndsAt,
+        failureAt,
+        graceDays,
+      );
+      graceStartedAt = window.startedAt;
+      graceEndsAt = window.endsAt;
+      const benefits = commercialBenefitsDuringGrace(graceEndsAt, new Date());
+      qrEnabled = benefits.qrEnabled;
+      promoEnabled = benefits.promoEnabled && promotionsEnabledForPlan(local.plan);
+    }
+
     const applied = await this.mutateIfBarCommerciallyOpen(
       barId,
       context,
@@ -133,8 +249,11 @@ export class StripeSubscriptionSyncService {
       {
         status: SubscriptionStatus.PAST_DUE,
         stripeSubscriptionId: stripeSub.id,
-        qrEnabled: false,
-        promoEnabled: false,
+        qrEnabled,
+        promoEnabled,
+        graceStartedAt: graceStartedAt ?? null,
+        graceEndsAt: graceEndsAt ?? null,
+        lastRenewalFailureAt: local.lastRenewalFailureAt ?? failureAt,
       },
       { eventType: SubscriptionEventType.STATUS_CHANGED, statusChange: true },
       'invoice.payment_failed',
@@ -142,6 +261,31 @@ export class StripeSubscriptionSyncService {
     if (!applied) return;
 
     await this.rememberWebhookEvent(barId, stripeSub.id, eventCreatedAt);
+  }
+
+  /** Cancela pending upgrade local tras pending_update_expired (DEC-05). */
+  async clearPendingUpgrade(
+    stripeSub: Stripe.Subscription,
+    eventCreatedAt?: number,
+  ): Promise<void> {
+    const context: StripeSyncContext = { source: 'webhook', eventCreatedAt };
+    const owned = await this.resolveOwnedSubscription(stripeSub, context, 'skip');
+    if (!owned) return;
+    const { barId, local } = owned;
+    if (local.pendingPlanKind !== 'UPGRADE') return;
+
+    await this.mutateIfBarCommerciallyOpen(
+      barId,
+      context,
+      local,
+      {
+        pendingPlan: null,
+        pendingPlanEffectiveAt: null,
+        pendingPlanKind: null,
+      },
+      { eventType: SubscriptionEventType.STATUS_CHANGED, statusChange: false },
+      'pending_update_expired',
+    );
   }
 
   /**
@@ -158,11 +302,20 @@ export class StripeSubscriptionSyncService {
       plan?: SubscriptionPlan;
       currentPeriodEnd?: Date;
       canceledAt?: Date | null;
+      cancelAtPeriodEnd?: boolean;
+      pendingPlan?: SubscriptionPlan | null;
+      pendingPlanEffectiveAt?: Date | null;
+      pendingPlanKind?: string | null;
+      stripeScheduleId?: string | null;
+      graceStartedAt?: Date | null;
+      graceEndsAt?: Date | null;
+      lastRenewalFailureAt?: Date | null;
       stripeCustomerId?: string | null;
       stripeSubscriptionId?: string | null;
       qrEnabled?: boolean;
       promoEnabled?: boolean;
       trialEndsAt?: Date | null;
+      trialConsumedAt?: Date | null;
     },
     event: {
       eventType: SubscriptionEventType;
@@ -221,6 +374,28 @@ export class StripeSubscriptionSyncService {
 
     // Post-commit only: no puede reabrir BAR ni mutar fuera de la TX comercial.
     await this.subscriptions.notifyAfterPersisted(barId, local, outcome.updated);
+
+    // Consumo definitivo de elegibilidad tras trial Stripe confirmado (idempotente).
+    if (data.status === SubscriptionStatus.TRIAL) {
+      try {
+        const bar = await this.prisma.bar.findUnique({
+          where: { id: barId },
+          select: { googlePlaceId: true },
+        });
+        await this.trialEligibility.markConsumed({
+          barId,
+          googlePlaceId: bar?.googlePlaceId,
+        });
+      } catch (err) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'stripe_trial_eligibility_consume_failed',
+            barId,
+            error: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+      }
+    }
     return true;
   }
 

@@ -9,6 +9,7 @@ import {
 import { PrismaService } from '../../database/prisma.service';
 import { SubscriptionChangeContext } from './interfaces/subscription-change-context.interface';
 import { LegendMedalEligibilityNotifyService } from './legend-medal-eligibility-notify.service';
+import { promotionsEnabledForPlan } from './subscription-plan.util';
 
 type DbClient = Prisma.TransactionClient | PrismaService;
 
@@ -39,18 +40,20 @@ export class BarSubscriptionService {
       throw new ConflictException('Este local ya tiene una suscripción registrada.');
     }
 
-    const trialDays = options?.trialDays ?? this.config.get<number>('subscription.barTrialDays', 14);
+    const trialDays = options?.trialDays ?? this.config.get<number>('subscription.barTrialDays', 30);
     const trialEndsAt = this.addDays(new Date(), trialDays);
+    const plan = options?.plan ?? SubscriptionPlan.EXPLORER;
 
     return db.barSubscription.create({
       data: {
         barId,
         status: SubscriptionStatus.TRIAL,
-        plan: options?.plan ?? SubscriptionPlan.EXPLORER,
+        plan,
         trialEndsAt,
         currentPeriodEnd: trialEndsAt,
+        // trialConsumedAt solo al confirmar trial Stripe comercial (no al registro local).
         qrEnabled: true,
-        promoEnabled: true,
+        promoEnabled: promotionsEnabledForPlan(plan),
       },
     });
   }

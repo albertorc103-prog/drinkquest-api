@@ -66,6 +66,16 @@ export class BarsController {
     return this.stripeCheckout.syncSubscriptionFromStripe(user.sub, body?.sessionId);
   }
 
+  @Post('subscription/cancel-at-period-end')
+  @RequireVerifiedEmail()
+  @ApiOperation({
+    summary:
+      'Cancelación voluntaria al final del periodo pagado (DEC-04). Sin reembolso automático.',
+  })
+  cancelSubscriptionAtPeriodEnd(@CurrentUser() user: JwtPayload) {
+    return this.stripeCheckout.cancelAtPeriodEnd(user.sub);
+  }
+
   @Get('dashboard')
   dashboard(@CurrentUser() user: JwtPayload) {
     return this.bars.dashboard(user.sub);

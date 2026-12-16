@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { HealthModule } from '../../common/health/health.module';
 import { AuthModule } from '../auth/auth.module';
+import { PaymentsModule } from '../payments/payments.module';
 import { PromotionsModule } from '../promotions/promotions.module';
 import { SubscriptionsModule } from '../subscriptions/subscriptions.module';
 import { UploadsModule } from '../uploads/uploads.module';
@@ -16,6 +17,7 @@ import { AdminService } from './admin.service';
   imports: [
     AuthModule,
     SubscriptionsModule,
+    PaymentsModule,
     PromotionsModule,
     UsersModule,
     UploadsModule,

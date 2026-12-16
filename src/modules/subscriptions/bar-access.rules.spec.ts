@@ -10,6 +10,7 @@ const base = {
   canceledAt: null,
   qrEnabled: true,
   promoEnabled: true,
+  graceEndsAt: null as Date | null,
 };
 
 describe('bar-access.rules', () => {
@@ -87,6 +88,34 @@ describe('bar-access.rules', () => {
     it('rechaza sin fila de suscripción', () => {
       const r = evaluateSubscriptionActive(null, now);
       expect(r.reason).toBe(BarAccessDenialReason.SUBSCRIPTION_MISSING);
+    });
+
+    it('permite PAST_DUE dentro de gracia DEC-06', () => {
+      const r = evaluateSubscriptionActive(
+        {
+          ...base,
+          status: SubscriptionStatus.PAST_DUE,
+          trialEndsAt: null,
+          currentPeriodEnd: new Date('2025-05-01'),
+          graceEndsAt: new Date('2025-06-08'),
+        },
+        now,
+      );
+      expect(r.allowed).toBe(true);
+    });
+
+    it('rechaza PAST_DUE con gracia vencida', () => {
+      const r = evaluateSubscriptionActive(
+        {
+          ...base,
+          status: SubscriptionStatus.PAST_DUE,
+          trialEndsAt: null,
+          currentPeriodEnd: new Date('2025-05-01'),
+          graceEndsAt: new Date('2025-05-20'),
+        },
+        now,
+      );
+      expect(r.reason).toBe(BarAccessDenialReason.SUBSCRIPTION_GRACE_EXPIRED);
     });
   });
 

@@ -21,7 +21,7 @@ describe('SubscriptionProviderCancellationPort', () => {
     ).resolves.toBe('blocked_awaiting_policy');
   });
 
-  it('aunque STRIPE_CANCEL_ENABLED=true permanece blocked (no implementado)', async () => {
+  it('STRIPE_CANCEL_ENABLED=true sin secret → blocked_awaiting_policy', async () => {
     const port = new SubscriptionProviderCancellationPort({
       get: jest.fn((key: string) => (key === 'STRIPE_CANCEL_ENABLED' ? 'true' : undefined)),
     } as any);
