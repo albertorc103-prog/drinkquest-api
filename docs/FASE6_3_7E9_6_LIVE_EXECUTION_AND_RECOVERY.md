@@ -257,7 +257,8 @@ Apply: **una vez**, después de respaldo aprobado + `DRINKQUEST_IT_WRITE_AUTHORI
 | Código E.9.5 | `f302e4d7d5610c21b0098c93367fe08cfd23d98f` |
 | IT-01 autorizado (servidor) | `9fe85e3d4889c23cf1f062013b7ca7dcc23557b6` |
 | IT-02 autorizado (servidor) | `5fd345f7a9ca824104ff528b72a5535d0086dea9` |
-| **SHA código E.9.6** | `f70e3f094489a03e12bdf55a6369d5fa97588afe` |
-| **SHA tip publicado E.9.6** | `9317f8367ec110da4bf645a28d515099a12c044f` |
+| **SHA código E.9.6 (runner/clocks)** | `f70e3f094489a03e12bdf55a6369d5fa97588afe` |
+| **SHA código migrate/preflight E.9.6** | `9317f8367ec110da4bf645a28d515099a12c044f` |
+| **SHA tip publicado (autorizado deploy IT-01)** | `219a9524106e6d5b45e9ad6d28df56b84d0259a7` |
 
 **E.9 no cerrada** hasta evidencia live (execute + matrices + cleanup + restore).
