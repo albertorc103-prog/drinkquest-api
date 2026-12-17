@@ -81,7 +81,7 @@ export const E9_WEBHOOK_EVENTS = E9_WEBHOOK_EVENTS_REQUIRED;
 /** Gap Dashboard cerrado en E.9.5 (8 eventos). Opcionales siguen fuera. */
 export const E9_WEBHOOK_EVENT_GAP = Object.freeze([]);
 
-export const AUTHORIZED_SHA_IT01 = '9fe85e3d4889c23cf1f062013b7ca7dcc23557b6';
+export const AUTHORIZED_SHA_IT01 = 'e294a4d6d3d36ea701177827579c6195ca43e3fa';
 export const AUTHORIZED_SHA_IT02 = '5fd345f7a9ca824104ff528b72a5535d0086dea9';
 
 /**

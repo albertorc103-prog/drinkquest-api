@@ -103,6 +103,18 @@ function setup(
       }),
       list: jest.fn(async () => ({ data: stripeData.list ?? [] })),
     },
+    subscriptionSchedules: {
+      create: jest.fn(async ({ from_subscription }: { from_subscription: string }) => ({
+        id: `sub_sched_${from_subscription}`,
+        phases: [{ start_date: Math.floor(Date.now() / 1000) - 3600 }],
+      })),
+      update: jest.fn(async (id: string, params: any) => ({
+        id,
+        status: 'active',
+        ...params,
+      })),
+      release: jest.fn(async (id: string) => ({ id, status: 'released' })),
+    },
     customers: { create: jest.fn(async () => ({ id: 'cus_created' })) },
   };
   const stripeService = {
@@ -536,5 +548,180 @@ describe('BarStripeCheckoutService.createCheckoutSession — lifecycle (SEC-7A-2
       ConflictException,
     );
     expect(t.stripeClient.checkout.sessions.create).not.toHaveBeenCalled();
+  });
+
+  it('regresión E.9.9: downgrade LEGEND→EXPLORER programa Subscription Schedule sin crédito inmediato', async () => {
+    const periodEndUnix = Math.floor(Date.now() / 1000) + 15 * 86400;
+    const t = setup(
+      [
+        localRow({
+          barId: BAR_A,
+          plan: 'LEGEND',
+          status: 'ACTIVE',
+          stripeCustomerId: 'cus_A',
+          stripeSubscriptionId: 'sub_A_legend',
+        }),
+      ],
+      {
+        subscriptions: {
+          sub_A_legend: {
+            ...stripeSubscription({
+              id: 'sub_A_legend',
+              status: 'active',
+              priceId: 'price_legend',
+            }),
+            current_period_end: periodEndUnix,
+            items: {
+              data: [
+                {
+                  id: 'si_leg',
+                  price: { id: 'price_legend' },
+                  current_period_end: periodEndUnix,
+                },
+              ],
+            },
+          },
+        },
+      },
+    );
+
+    const res = await t.service.createCheckoutSession(OWNER_A, 'EXPLORER');
+    expect(res.sessionId).toBe('');
+    expect(t.stripeClient.subscriptionSchedules.create).toHaveBeenCalledWith(
+      { from_subscription: 'sub_A_legend' },
+      expect.objectContaining({ idempotencyKey: expect.stringContaining('dq-sched-from:') }),
+    );
+    expect(t.stripeClient.subscriptionSchedules.update).toHaveBeenCalledWith(
+      'sub_sched_sub_A_legend',
+      expect.objectContaining({
+        end_behavior: 'release',
+        phases: expect.arrayContaining([
+          expect.objectContaining({ end_date: periodEndUnix, items: [{ price: 'price_legend', quantity: 1 }] }),
+          expect.objectContaining({ start_date: periodEndUnix, items: [{ price: 'price_explorer', quantity: 1 }] }),
+        ]),
+      }),
+      expect.objectContaining({ idempotencyKey: expect.stringContaining('dq-sched-upd:') }),
+    );
+    expect(t.stripeClient.subscriptions.update).not.toHaveBeenCalled();
+    expect(t.prisma.barSubscription.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { barId: BAR_A },
+        data: expect.objectContaining({
+          plan: 'LEGEND',
+          pendingPlan: 'EXPLORER',
+          pendingPlanKind: 'DOWNGRADE',
+          stripeScheduleId: 'sub_sched_sub_A_legend',
+        }),
+      }),
+    );
+  });
+
+  it('regresión E.9.9: cancelación voluntaria con downgrade programado libera schedule antes de cancel_at_period_end', async () => {
+    const callOrder: string[] = [];
+    const subWithSched = {
+      ...stripeSubscription({ id: 'sub_A_dg', status: 'active', priceId: 'price_legend' }),
+      schedule: 'sub_sched_active_1',
+    };
+    const t = setup(
+      [
+        localRow({
+          barId: BAR_A,
+          plan: 'LEGEND',
+          status: 'ACTIVE',
+          stripeCustomerId: 'cus_A',
+          stripeSubscriptionId: 'sub_A_dg',
+        }),
+      ],
+      { subscriptions: { sub_A_dg: subWithSched } },
+    );
+    t.stripeClient.subscriptionSchedules.release.mockImplementationOnce(async (id: string) => {
+      callOrder.push(`release:${id}`);
+      return { id, status: 'released' };
+    });
+    t.stripeClient.subscriptions.update.mockImplementationOnce(async (id: string, params: any) => {
+      callOrder.push(`update:${id}:${Boolean(params?.cancel_at_period_end)}`);
+      return { ...subWithSched, schedule: null, cancel_at_period_end: true };
+    });
+
+    await t.service.cancelAtPeriodEnd(OWNER_A);
+
+    expect(callOrder).toEqual(['release:sub_sched_active_1', 'update:sub_A_dg:true']);
+    expect(t.stripeClient.subscriptionSchedules.release).toHaveBeenCalledWith(
+      'sub_sched_active_1',
+      undefined,
+      { idempotencyKey: `dq-cancel-release-sched:${BAR_A}:sub_sched_active_1` },
+    );
+    expect(t.stripeClient.subscriptions.update).toHaveBeenCalledWith(
+      'sub_A_dg',
+      { cancel_at_period_end: true },
+      { idempotencyKey: `dq-cancel-period-end:${BAR_A}:sub_A_dg` },
+    );
+    expect((t.stripeClient.subscriptions as any).cancel).toBeUndefined();
+  });
+
+  it('regresión E.9.9: si release falla en cancelAtPeriodEnd lanza Conflict sin cancelar ni mutar BD', async () => {
+    const subWithSched = {
+      ...stripeSubscription({ id: 'sub_A_failrel', status: 'active', priceId: 'price_legend' }),
+      schedule: 'sub_sched_stuck',
+    };
+    const t = setup(
+      [
+        localRow({
+          barId: BAR_A,
+          plan: 'LEGEND',
+          status: 'ACTIVE',
+          stripeCustomerId: 'cus_A',
+          stripeSubscriptionId: 'sub_A_failrel',
+        }),
+      ],
+      { subscriptions: { sub_A_failrel: subWithSched } },
+    );
+    t.stripeClient.subscriptionSchedules.release.mockRejectedValueOnce(new Error('stripe_500'));
+
+    await expect(t.service.cancelAtPeriodEnd(OWNER_A)).rejects.toBeInstanceOf(ConflictException);
+    expect(t.stripeClient.subscriptions.update).not.toHaveBeenCalled();
+    expect(t.prisma.barSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it('regresión E.9.9: fallo parcial entre release y cancel_at_period_end permite reintento idempotente sin cancel inmediata', async () => {
+    const subWithSched = {
+      ...stripeSubscription({ id: 'sub_A_partial', status: 'active', priceId: 'price_legend' }),
+      schedule: 'sub_sched_partial',
+    };
+    const t = setup(
+      [
+        localRow({
+          barId: BAR_A,
+          plan: 'LEGEND',
+          status: 'ACTIVE',
+          stripeCustomerId: 'cus_A',
+          stripeSubscriptionId: 'sub_A_partial',
+        }),
+      ],
+      { subscriptions: { sub_A_partial: subWithSched } },
+    );
+    t.stripeClient.subscriptions.update.mockRejectedValueOnce(new Error('stripe_timeout'));
+
+    await expect(t.service.cancelAtPeriodEnd(OWNER_A)).rejects.toThrow('stripe_timeout');
+    expect(t.stripeClient.subscriptionSchedules.release).toHaveBeenCalledTimes(1);
+
+    // En el reintento Stripe ya reporta schedule: null y update completa cancel_at_period_end=true.
+    t.stripeClient.subscriptions.retrieve.mockResolvedValueOnce({
+      ...subWithSched,
+      schedule: null,
+    });
+    t.stripeClient.subscriptions.update.mockResolvedValueOnce({
+      ...subWithSched,
+      schedule: null,
+      cancel_at_period_end: true,
+    });
+
+    await t.service.cancelAtPeriodEnd(OWNER_A);
+    expect(t.stripeClient.subscriptionSchedules.release).toHaveBeenCalledTimes(1);
+    expect(t.stripeClient.subscriptions.update).toHaveBeenLastCalledWith(
+      'sub_A_partial',
+      { cancel_at_period_end: true },
+      { idempotencyKey: `dq-cancel-period-end:${BAR_A}:sub_A_partial` },
+    );
   });
 });

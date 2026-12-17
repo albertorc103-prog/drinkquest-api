@@ -127,7 +127,7 @@ function saveResults(runId, results) {
   return file;
 }
 
-async function pinAccount(secret) {
+export async function pinAccount(secret) {
   const res = await stripeRequest(secret, 'GET', '/account');
   if (res.status !== 200) throwClassifiedStripeError('account', res.status, res.json);
   assertAuthorizedStripeAccountId(String(res.json.id || ''));
@@ -136,7 +136,7 @@ async function pinAccount(secret) {
   return res.json;
 }
 
-async function attachPaymentMethod(secret, customerId, pmToken) {
+export async function attachPaymentMethod(secret, customerId, pmToken) {
   // Tokens pm_card_* se adjuntan creando PM desde tipo card + customer en test mode vía attach path.
   const attach = await stripeRequest(
     secret,
@@ -165,7 +165,7 @@ async function attachPaymentMethod(secret, customerId, pmToken) {
   return attach.json;
 }
 
-async function createFixtureCustomer(secret, manifest, { slot, testClockId, email }) {
+export async function createFixtureCustomer(secret, manifest, { slot, testClockId, email }) {
   const meta = buildFixtureMetadata(manifest.runId, slot);
   const fields = {
     email,
@@ -187,7 +187,7 @@ async function createFixtureCustomer(secret, manifest, { slot, testClockId, emai
   return res.json;
 }
 
-async function createSubscriptionWithTrial(secret, manifest, {
+export async function createSubscriptionWithTrial(secret, manifest, {
   customerId,
   priceId,
   slot,
@@ -220,7 +220,33 @@ async function createSubscriptionWithTrial(secret, manifest, {
   return res.json;
 }
 
-async function cancelSubscription(secret, subscriptionId, { atPeriodEnd = true } = {}) {
+/** Libera schedule si la suscripción está gestionada (sin cancelar la sub). */
+async function releaseSubscriptionScheduleIfAny(secret, subscriptionId) {
+  const subRes = await stripeRequest(
+    secret,
+    'GET',
+    `/subscriptions/${encodeURIComponent(subscriptionId)}`,
+  );
+  if (subRes.status !== 200) throwClassifiedStripeError('sub_get_before_release', subRes.status, subRes.json);
+  const scheduleRef = subRes.json.schedule;
+  if (!scheduleRef) return { released: false, subscription: subRes.json };
+  const scheduleId = typeof scheduleRef === 'string' ? scheduleRef : scheduleRef.id;
+  if (!scheduleId) return { released: false, subscription: subRes.json };
+  const rel = await stripeRequest(
+    secret,
+    'POST',
+    `/subscription_schedules/${encodeURIComponent(scheduleId)}/release`,
+  );
+  if (rel.status !== 200 && rel.status !== 404) {
+    throwClassifiedStripeError('schedule_release', rel.status, rel.json);
+  }
+  info(`schedule_released id_fp=${String(scheduleId).slice(-8)}`);
+  return { released: true, scheduleId, subscription: subRes.json };
+}
+
+export async function cancelSubscription(secret, subscriptionId, { atPeriodEnd = true } = {}) {
+  // Tras from_subscription, Stripe bloquea updates directos (incl. cancel_at_period_end).
+  await releaseSubscriptionScheduleIfAny(secret, subscriptionId);
   if (atPeriodEnd) {
     const res = await stripeRequest(
       secret,
@@ -240,7 +266,11 @@ async function cancelSubscription(secret, subscriptionId, { atPeriodEnd = true }
   return res.json;
 }
 
-async function scheduleDowngrade(secret, manifest, { subscriptionId, toPriceId, slot }) {
+/**
+ * DEC-03 alineado al backend: from_subscription → update phases (fail-closed en 400).
+ * fromPriceId debe diferir de toPriceId (downgrade real).
+ */
+export async function scheduleDowngrade(secret, manifest, { subscriptionId, toPriceId, slot }) {
   const subRes = await stripeRequest(
     secret,
     'GET',
@@ -250,8 +280,19 @@ async function scheduleDowngrade(secret, manifest, { subscriptionId, toPriceId, 
   const sub = subRes.json;
   const currentItem = Array.isArray(sub.items?.data) ? sub.items.data[0] : null;
   if (!currentItem) throw new Error('subscription_item_missing');
-  const start = sub.current_period_end || sub.trial_end;
-  if (!start) throw new Error('period_end_missing');
+  const currentPriceId = currentItem.price?.id || currentItem.price;
+  if (!currentPriceId) throw new Error('subscription_price_missing');
+  if (String(currentPriceId) === String(toPriceId)) {
+    throw new Error('downgrade_same_price_forbidden');
+  }
+  const periodEnd = sub.current_period_end || sub.trial_end;
+  if (!periodEnd) throw new Error('period_end_missing');
+
+  // Si ya hay schedule, liberar antes (mismo patrón backend).
+  if (sub.schedule) {
+    await releaseSubscriptionScheduleIfAny(secret, subscriptionId);
+  }
+
   const res = await stripeRequest(secret, 'POST', '/subscription_schedules', {
     from_subscription: subscriptionId,
   });
@@ -260,27 +301,34 @@ async function scheduleDowngrade(secret, manifest, { subscriptionId, toPriceId, 
     type: 'subscription_schedule',
     id: res.json.id,
     slot,
-    extra: { subscriptionId },
+    extra: { subscriptionId, toPriceId },
   });
-  // Phase 0 current, phase 1 downgrade at period end — update schedule phases
+
+  const phase0Start =
+    (Array.isArray(res.json.phases) && res.json.phases[0]?.start_date) ||
+    sub.current_period_start ||
+    'now';
+
   const upd = await stripeRequest(
     secret,
     'POST',
     `/subscription_schedules/${encodeURIComponent(res.json.id)}`,
     {
       end_behavior: 'release',
-      'phases[0][start_date]': sub.current_period_start || 'now',
-      'phases[0][end_date]': start,
-      'phases[0][items][0][price]': currentItem.price?.id || currentItem.price,
+      'phases[0][start_date]': phase0Start,
+      'phases[0][end_date]': periodEnd,
+      'phases[0][items][0][price]': currentPriceId,
       'phases[0][items][0][quantity]': 1,
+      'phases[1][start_date]': periodEnd,
       'phases[1][items][0][price]': toPriceId,
       'phases[1][items][0][quantity]': 1,
-      'phases[1][iterations]': 1,
+      'phases[1][metadata][kind]': 'DOWNGRADE',
+      'phases[1][metadata][dq_e9_run_id]': manifest.runId,
     },
   );
+  // Imprescindible: no continuar la secuencia ante 400.
   if (upd.status !== 200) {
-    info(`downgrade_schedule_update_status=${upd.status} (may require manual refine)`);
-    return { schedule: res.json, update: upd.json, needsManual: upd.status !== 200 };
+    throwClassifiedStripeError('schedule_phases_update', upd.status, upd.json);
   }
   return { schedule: upd.json, needsManual: false };
 }
@@ -319,7 +367,11 @@ async function runStripeClockCycle(secret, manifest, results, { failFirstCharge 
     return { clock, blocked: true };
   }
 
-  const priceId = EXPECTED_PRICES.EXPLORER.id;
+  // clockok: empezar en LEGEND para poder ejercitar DEC-03 (Legend→Explorer).
+  // clockfail: Explorer basta (no hace downgrade en ese path).
+  const priceId = failFirstCharge
+    ? EXPECTED_PRICES.EXPLORER.id
+    : EXPECTED_PRICES.LEGEND.id;
   const sub = await createSubscriptionWithTrial(secret, manifest, {
     customerId: customer.id,
     priceId,
@@ -367,7 +419,8 @@ async function runStripeClockCycle(secret, manifest, results, { failFirstCharge 
       subscriptionStatus: subRen.json?.status,
     });
 
-    // Downgrade programado Legend→Explorer vía schedule (si sub activa)
+    // DEC-03: downgrade Legend→Explorer (fail-closed si schedule update ≠ 200).
+    // Luego DEC-04: cancel period-end libera schedule primero (E9-D03 / conflicto).
     if (subRen.json?.status === 'active') {
       const dg = await scheduleDowngrade(secret, manifest, {
         subscriptionId: sub.id,
@@ -376,13 +429,19 @@ async function runStripeClockCycle(secret, manifest, results, { failFirstCharge 
       });
       results.push({
         id: 'E9-D01',
-        status: dg.needsManual ? 'MANUAL' : 'OBSERVED',
+        status: 'OBSERVED',
         scheduleId: dg.schedule?.id,
+        note: 'downgrade_schedule_phases_updated',
+      });
+      results.push({
+        id: 'E9-D03',
+        status: 'OBSERVED',
+        note: 'cancel_after_pending_downgrade_releases_schedule',
       });
     }
 
     await cancelSubscription(secret, sub.id, { atPeriodEnd: true });
-    results.push({ id: 'E9-E01', status: 'OBSERVED', note: 'cancel_at_period_end' });
+    results.push({ id: 'E9-E01', status: 'OBSERVED', note: 'cancel_at_period_end_after_schedule_release' });
     const periodEnd = subRen.json?.current_period_end || daysFromUnix(next, 0);
     await advanceAndWait(secret, clock.id, Number(periodEnd) + 3600);
     results.push({ id: 'E9-E01-end', status: 'OBSERVED', note: 'advanced_past_period_end' });
@@ -430,9 +489,41 @@ function listInteractiveManual(results) {
   }
 }
 
-async function cleanupManifestResources(secret, manifest, { deleteClocks = true } = {}) {
+export async function cleanupManifestResources(secret, manifest, { deleteClocks = true } = {}) {
   const cleaned = [];
-  // Cancelar suscripciones del manifiesto (no históricos)
+  // 1) Schedules primero (release preferente; cancel solo si release falla)
+  for (const sch of activeResources(manifest, 'subscription_schedule')) {
+    try {
+      let ok = false;
+      const rel = await stripeRequest(
+        secret,
+        'POST',
+        `/subscription_schedules/${encodeURIComponent(sch.id)}/release`,
+      );
+      if (rel.status === 200 || rel.status === 404) {
+        ok = true;
+        cleaned.push(`schedule_release:${sch.idFp}`);
+      } else {
+        const can = await stripeRequest(
+          secret,
+          'POST',
+          `/subscription_schedules/${encodeURIComponent(sch.id)}/cancel`,
+        );
+        if (can.status === 200 || can.status === 404) {
+          ok = true;
+          cleaned.push(`schedule_cancel:${sch.idFp}`);
+        } else {
+          info(
+            `cleanup_schedule_fail id_fp=${sch.idFp} release=${rel.status} cancel=${can.status}`,
+          );
+        }
+      }
+      if (ok) markDeleted(manifest, 'subscription_schedule', sch.id);
+    } catch (err) {
+      info(`cleanup_schedule_skip id_fp=${sch.idFp}`);
+    }
+  }
+  // 2) Suscripciones del manifiesto (no históricos)
   for (const sub of activeResources(manifest, 'subscription')) {
     try {
       assertManifestOwns(manifest, { id: sub.id, metadata: buildFixtureMetadata(manifest.runId, sub.slot || 'x') }, 'subscription');
@@ -443,21 +534,77 @@ async function cleanupManifestResources(secret, manifest, { deleteClocks = true 
       info(`cleanup_sub_skip id_fp=${sub.idFp} err=${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  for (const sch of activeResources(manifest, 'subscription_schedule')) {
+  // 3) PaymentMethods ANTES de borrar customers: detach + verificación post-detach (customer=null).
+  // Stripe no ofrece DELETE físico de PM; no fingir eliminación.
+  for (const pm of activeResources(manifest, 'payment_method')) {
     try {
-      const res = await stripeRequest(
+      const get = await stripeRequest(
         secret,
-        'POST',
-        `/subscription_schedules/${encodeURIComponent(sch.id)}/cancel`,
+        'GET',
+        `/payment_methods/${encodeURIComponent(pm.id)}`,
       );
-      if (res.status === 200 || res.status === 404) {
-        markDeleted(manifest, 'subscription_schedule', sch.id);
-        cleaned.push(`schedule:${sch.idFp}`);
+      if (get.status === 404) {
+        markDeleted(manifest, 'payment_method', pm.id);
+        const row = manifest.resources.find((r) => r.type === 'payment_method' && r.id === pm.id);
+        if (row) {
+          row.extra = {
+            ...(row.extra || {}),
+            cleanupDisposition: 'absent',
+            note: 'stripe_404_mark_manifest_only',
+            physicallyDeleted: false,
+          };
+        }
+        cleaned.push(`payment_method_absent:${pm.idFp}`);
+        continue;
+      }
+      if (get.status !== 200) {
+        info(`cleanup_pm_get_fail id_fp=${pm.idFp} status=${get.status}`);
+        continue;
+      }
+      if (get.json?.livemode === true) {
+        info(`cleanup_pm_skip_livemode id_fp=${pm.idFp}`);
+        continue;
+      }
+      const cust = get.json?.customer;
+      if (cust) {
+        const det = await stripeRequest(
+          secret,
+          'POST',
+          `/payment_methods/${encodeURIComponent(pm.id)}/detach`,
+        );
+        if (det.status !== 200 && det.status !== 404) {
+          info(`cleanup_pm_detach_fail id_fp=${pm.idFp} status=${det.status}`);
+          continue;
+        }
+        // Verificar desvinculación real antes de marcar el manifiesto.
+        const verify = await stripeRequest(
+          secret,
+          'GET',
+          `/payment_methods/${encodeURIComponent(pm.id)}`,
+        );
+        if (verify.status === 200 && verify.json?.customer) {
+          info(`cleanup_pm_verify_still_attached id_fp=${pm.idFp}`);
+          continue;
+        }
+        cleaned.push(`payment_method_detach:${pm.idFp}`);
+      } else {
+        cleaned.push(`payment_method_already_detached:${pm.idFp}`);
+      }
+      markDeleted(manifest, 'payment_method', pm.id);
+      const row = manifest.resources.find((r) => r.type === 'payment_method' && r.id === pm.id);
+      if (row) {
+        row.extra = {
+          ...(row.extra || {}),
+          cleanupDisposition: cust ? 'detached' : 'residual_non_operative',
+          note: 'stripe_pm_not_physically_deleted',
+          physicallyDeleted: false,
+        };
       }
     } catch (err) {
-      info(`cleanup_schedule_skip id_fp=${sch.idFp}`);
+      info(`cleanup_pm_skip id_fp=${pm.idFp}`);
     }
   }
+  // 4) Customers del manifiesto (tras detach de PaymentMethods)
   for (const cus of activeResources(manifest, 'customer')) {
     try {
       assertManifestOwns(manifest, { id: cus.id, metadata: buildFixtureMetadata(manifest.runId, cus.slot || 'x') }, 'customer');

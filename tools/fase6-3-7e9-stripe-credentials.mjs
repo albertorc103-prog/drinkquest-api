@@ -47,7 +47,7 @@ function fingerprint(value) {
 
 /**
  * Clasifica fallos HTTP de Stripe sin sugerir elevar a sk_test_ full-access.
- * @returns {'ok'|'credentials_invalid'|'permission_insufficient'|'resource_absent'|'upstream_error'|'unexpected'}
+ * @returns {'ok'|'credentials_invalid'|'permission_insufficient'|'resource_absent'|'upstream_error'|'subscription_managed_by_schedule'|'unexpected'}
  */
 export function classifyStripeReadError(status, body) {
   const code = String(body?.error?.code || '').toLowerCase();
@@ -70,12 +70,53 @@ export function classifyStripeReadError(status, body) {
     return 'resource_absent';
   }
   if (status >= 500) return 'upstream_error';
+  if (
+    status === 400 &&
+    (message.includes('subscription schedule') ||
+      message.includes('managed by a subscription schedule') ||
+      message.includes('managed by the subscription schedule') ||
+      code === 'resource_already_exists' && message.includes('schedule'))
+  ) {
+    return 'subscription_managed_by_schedule';
+  }
   if (status >= 400) return 'unexpected';
   return 'ok';
 }
 
+/** Diagnóstico sanitizado (sin secretos, PAN ni cuerpos de request). */
+export function extractStripeErrorDiag(status, body) {
+  const err = body && typeof body === 'object' ? body.error || {} : {};
+  const rawMsg = String(err.message || '');
+  const messageSanitized = rawMsg
+    .replace(/\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]+/g, '[REDACTED_KEY]')
+    .replace(/\bwhsec_[A-Za-z0-9]+/g, '[REDACTED_WHSEC]')
+    .replace(/\b(?:tok|pm|card)_[A-Za-z0-9]+/gi, '[REDACTED_PM]')
+    .replace(/\b\d{12,19}\b/g, '[REDACTED_DIGITS]')
+    .replace(/[\r\n\u2028\u2029]+/g, ' ')
+    .slice(0, 240);
+  return {
+    status: Number(status) || 0,
+    type: String(err.type || ''),
+    code: String(err.code || ''),
+    param: String(err.param || ''),
+    messageSanitized,
+    requestId: String(err.request_id || body?.requestId || ''),
+  };
+}
+
+export function formatStripeErrorLine(label, status, body) {
+  const kind = classifyStripeReadError(status, body);
+  const d = extractStripeErrorDiag(status, body);
+  return (
+    `stripe_request_failed label=${label} status=${d.status} class=${kind}` +
+    ` type=${d.type || 'none'} code=${d.code || 'none'} param=${d.param || 'none'}` +
+    ` msg=${d.messageSanitized || 'none'} request_id=${d.requestId || 'none'}`
+  );
+}
+
 export function throwClassifiedStripeError(label, status, body) {
   const kind = classifyStripeReadError(status, body);
+  const line = formatStripeErrorLine(label, status, body);
   if (kind === 'credentials_invalid') {
     throw new Error(`stripe_credentials_invalid label=${label} status=${status}`);
   }
@@ -90,7 +131,7 @@ export function throwClassifiedStripeError(label, status, body) {
   if (kind === 'upstream_error') {
     throw new Error(`stripe_upstream_error label=${label} status=${status}`);
   }
-  throw new Error(`stripe_request_failed label=${label} status=${status} class=${kind}`);
+  throw new Error(line);
 }
 
 export function runOfflineCredentialGuards() {
@@ -117,6 +158,32 @@ export function runOfflineCredentialGuards() {
   }
   if (classifyStripeReadError(404, { error: { code: 'resource_missing' } }) !== 'resource_absent') {
     throw new Error('classify_404');
+  }
+  if (
+    classifyStripeReadError(400, {
+      error: {
+        type: 'invalid_request_error',
+        message: 'You cannot update a subscription that is managed by a subscription schedule.',
+        request_id: 'req_test_offline',
+      },
+    }) !== 'subscription_managed_by_schedule'
+  ) {
+    throw new Error('managed_by_schedule_class');
+  }
+  const diagLine = formatStripeErrorLine('sub_cancel_period_end', 400, {
+    error: {
+      type: 'invalid_request_error',
+      code: 'resource_invalid',
+      param: 'cancel_at_period_end',
+      message: 'You cannot update a subscription that is managed by a subscription schedule.',
+      request_id: 'req_offline',
+    },
+  });
+  if (!diagLine.includes('type=invalid_request_error') || !diagLine.includes('request_id=req_offline')) {
+    throw new Error('stripe_diag_line_incomplete');
+  }
+  if (diagLine.includes('sk_test_') || diagLine.includes('whsec_')) {
+    throw new Error('stripe_diag_leaked_secret');
   }
   assertWebhookSecretShape('whsec_offline_guard_value');
   for (const [plan, row] of Object.entries(EXPECTED_PRICES)) {
@@ -296,6 +363,9 @@ export async function runCredentialsCheck(env = process.env) {
     info(`e9_webhook_events_count=${enabledEvents.length}`);
   }
   if (e9.status !== 'disabled') {
+    if (String(env.DRINKQUEST_IT_STRIPE_E9_REQUIRE_WEBHOOK_DISABLED || '') === '1') {
+      throw new Error('e9_webhook_must_be_disabled_before_deploy');
+    }
     info('e9_webhook_must_remain_disabled_until_execute=WARN');
   } else {
     info('e9_webhook_disabled=PASS');

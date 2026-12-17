@@ -375,6 +375,40 @@ export class BarStripeCheckoutService {
       const existing = await stripe.subscriptions.retrieve(local.stripeSubscriptionId);
       let updated: Stripe.Subscription;
 
+      // DEC-03 + DEC-04: si hay Subscription Schedule (p. ej. downgrade pendiente),
+      // Stripe bloquea updates directos (HTTP 400). Liberar schedule sin cancelar la sub.
+      if (existing.schedule) {
+        const scheduleId =
+          typeof existing.schedule === 'string' ? existing.schedule : existing.schedule.id;
+        if (scheduleId) {
+          try {
+            await stripe.subscriptionSchedules.release(scheduleId, undefined, {
+              idempotencyKey: `dq-cancel-release-sched:${bar.id}:${scheduleId}`,
+            });
+          } catch (err) {
+            this.logger.warn(
+              JSON.stringify({
+                event: 'stripe_cancel_schedule_release_failed',
+                barId: bar.id,
+                error: sanitizeErrorForLog(err).message,
+              }),
+            );
+            throw new ConflictException(
+              'Hay un cambio de plan programado. No se pudo liberar antes de cancelar. Reintenta.',
+            );
+          }
+          await this.prisma.barSubscription.update({
+            where: { barId: bar.id },
+            data: {
+              pendingPlan: null,
+              pendingPlanKind: null,
+              pendingPlanEffectiveAt: null,
+              stripeScheduleId: null,
+            },
+          });
+        }
+      }
+
       if (existing.status === 'trialing' || local.status === 'TRIAL') {
         // TRIAL-07: cancela ya; no invoice ni prorrateo.
         updated = await stripe.subscriptions.cancel(

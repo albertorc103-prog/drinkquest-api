@@ -58,7 +58,40 @@ export class SubscriptionProviderCancellationPort {
 
     try {
       const client = new Stripe(secret);
+      // Si hay schedule activo (downgrade pendiente), liberar antes; si no, cancel directo.
       // DEC-07: cierre inmediato → cancel ahora (no period_end). Sin reembolso (DEC-08).
+      let scheduleId: string | null = null;
+      try {
+        const sub = await client.subscriptions.retrieve(input.stripeSubscriptionId);
+        if (sub.schedule) {
+          scheduleId =
+            typeof sub.schedule === 'string' ? sub.schedule : sub.schedule.id || null;
+        }
+      } catch {
+        scheduleId = null;
+      }
+      if (scheduleId) {
+        try {
+          await client.subscriptionSchedules.release(scheduleId, undefined, {
+            idempotencyKey: `dq-bar-delete-release:${input.barId}:${scheduleId}`,
+          });
+        } catch (relErr) {
+          // Alternativa: cancelar el schedule (también cancela la suscripción).
+          await client.subscriptionSchedules.cancel(scheduleId, undefined, {
+            idempotencyKey: `dq-bar-delete-sched-cancel:${input.barId}:${scheduleId}`,
+          });
+          this.logger.log(
+            JSON.stringify({
+              event: 'stripe_schedule_canceled_on_bar_delete',
+              barId: input.barId,
+              scheduleId,
+              stripeSubscriptionId: input.stripeSubscriptionId,
+              releaseError: sanitizeErrorForLog(relErr).message,
+            }),
+          );
+          return 'canceled';
+        }
+      }
       await client.subscriptions.cancel(
         input.stripeSubscriptionId,
         { invoice_now: false, prorate: false },
@@ -69,6 +102,7 @@ export class SubscriptionProviderCancellationPort {
           event: 'stripe_subscription_canceled_on_bar_delete',
           barId: input.barId,
           stripeSubscriptionId: input.stripeSubscriptionId,
+          scheduleReleased: Boolean(scheduleId),
         }),
       );
       return 'canceled';
