@@ -14,6 +14,7 @@ import { sanitizeErrorForLog } from '../../common/logging/log-sanitize.util';
 import {
   StripeOwnershipError,
   claimedBarIdFromCheckoutSession,
+  resolveInvoiceSubscriptionId,
   stripeRefId,
 } from './stripe-ownership.util';
 import { StripeService } from './stripe.service';
@@ -177,21 +178,41 @@ export class StripeWebhookController {
       }
       case 'invoice.payment_failed': {
         const invoice = event.data.object as Stripe.Invoice;
-        if (invoice.subscription) {
-          const sub = await client.subscriptions.retrieve(String(invoice.subscription));
-          await this.sync.markPastDue(sub, event.created, invoice.billing_reason);
+        const failedSubId = resolveInvoiceSubscriptionId(invoice);
+        if (!failedSubId) {
+          this.logger.warn(
+            JSON.stringify({
+              event: 'stripe_invoice_subscription_missing',
+              eventId: event.id,
+              type: event.type,
+              invoiceId: stripeRefId(invoice.id) ?? null,
+            }),
+          );
+          break;
         }
+        const failedSub = await client.subscriptions.retrieve(failedSubId);
+        await this.sync.markPastDue(failedSub, event.created, invoice.billing_reason);
         break;
       }
       case 'invoice.paid': {
         const invoice = event.data.object as Stripe.Invoice;
-        if (invoice.subscription) {
-          const sub = await client.subscriptions.retrieve(String(invoice.subscription));
-          await this.sync.applyStripeSubscription(sub, {
-            source: 'webhook',
-            eventCreatedAt: event.created,
-          });
+        const paidSubId = resolveInvoiceSubscriptionId(invoice);
+        if (!paidSubId) {
+          this.logger.warn(
+            JSON.stringify({
+              event: 'stripe_invoice_subscription_missing',
+              eventId: event.id,
+              type: event.type,
+              invoiceId: stripeRefId(invoice.id) ?? null,
+            }),
+          );
+          break;
         }
+        const paidSub = await client.subscriptions.retrieve(paidSubId);
+        await this.sync.applyStripeSubscription(paidSub, {
+          source: 'webhook',
+          eventCreatedAt: event.created,
+        });
         break;
       }
       case 'subscription_schedule.completed':

@@ -137,18 +137,28 @@ export async function pinAccount(secret) {
 }
 
 export async function attachPaymentMethod(secret, customerId, pmToken) {
-  // Tokens pm_card_* se adjuntan creando PM desde tipo card + customer en test mode vía attach path.
+  // Docs: pm_card_chargeCustomerFail se adjunta OK y falla al cobrar.
+  // pm_card_*chargeDeclined* NO se puede adjuntar (402 en attach) — no usar para fixtures.
+  const token = String(pmToken || PM_SUCCESS).trim();
+  const wantsChargeFail =
+    token === PM_FAIL ||
+    token === 'pm_card_chargeCustomerFail' ||
+    token === 'tok_chargeCustomerFail';
+  if (/chargeDeclined/i.test(token) && !wantsChargeFail) {
+    throw new Error(
+      `pm_token_rejects_at_attach token=${token} use=pm_card_chargeCustomerFail (docs.stripe.com/testing)`,
+    );
+  }
   const attach = await stripeRequest(
     secret,
     'POST',
-    `/payment_methods/${encodeURIComponent(pmToken)}/attach`,
+    `/payment_methods/${encodeURIComponent(token)}/attach`,
     { customer: customerId },
   );
   if (attach.status !== 200) {
-    // Alternativa: crear customer con invoice_settings después de payment_method create
     const created = await stripeRequest(secret, 'POST', '/payment_methods', {
       type: 'card',
-      'card[token]': pmToken === PM_FAIL ? 'tok_chargeCustomerFail' : 'tok_visa',
+      'card[token]': wantsChargeFail ? 'tok_chargeCustomerFail' : 'tok_visa',
     });
     if (created.status !== 200) {
       throwClassifiedStripeError('payment_method', attach.status, attach.json);
@@ -285,7 +295,7 @@ export async function scheduleDowngrade(secret, manifest, { subscriptionId, toPr
   if (String(currentPriceId) === String(toPriceId)) {
     throw new Error('downgrade_same_price_forbidden');
   }
-  const periodEnd = sub.current_period_end || sub.trial_end;
+  const periodEnd = sub.current_period_end || currentItem.current_period_end || sub.trial_end;
   if (!periodEnd) throw new Error('period_end_missing');
 
   // Si ya hay schedule, liberar antes (mismo patrón backend).
@@ -307,6 +317,7 @@ export async function scheduleDowngrade(secret, manifest, { subscriptionId, toPr
   const phase0Start =
     (Array.isArray(res.json.phases) && res.json.phases[0]?.start_date) ||
     sub.current_period_start ||
+    currentItem.current_period_start ||
     'now';
 
   const upd = await stripeRequest(

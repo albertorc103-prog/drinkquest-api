@@ -4,6 +4,7 @@ import {
   claimedBarIdFromCheckoutSession,
   normalizeCheckoutSessionId,
   resolveConsistentBarId,
+  resolveInvoiceSubscriptionId,
   stripeMetadataValue,
   stripeRefId,
 } from './stripe-ownership.util';
@@ -60,6 +61,49 @@ describe('stripe-ownership.util', () => {
           claimedBarIdFromCheckoutSession(checkoutSession({ client_reference_id: BAR_B })),
         ),
       ).toBe('checkout_session_bar_mismatch');
+    });
+
+    describe('resolveInvoiceSubscriptionId (E.9.11.3 / H-API-1 Dahlia)', () => {
+      it('estructura legacy: invoice.subscription string', () => {
+        expect(resolveInvoiceSubscriptionId({ subscription: 'sub_legacy' })).toBe('sub_legacy');
+      });
+
+      it('estructura legacy: invoice.subscription objeto expandido', () => {
+        expect(resolveInvoiceSubscriptionId({ subscription: { id: 'sub_exp' } })).toBe('sub_exp');
+      });
+
+      it('estructura Dahlia: parent.subscription_details.subscription string', () => {
+        expect(
+          resolveInvoiceSubscriptionId({
+            subscription: null,
+            parent: { subscription_details: { subscription: 'sub_dahlia' } },
+          }),
+        ).toBe('sub_dahlia');
+      });
+
+      it('estructura Dahlia: parent.subscription_details.subscription expandido', () => {
+        expect(
+          resolveInvoiceSubscriptionId({
+            parent: { subscription_details: { subscription: { id: 'sub_dahlia_obj' } } },
+          }),
+        ).toBe('sub_dahlia_obj');
+      });
+
+      it('prefiere top-level si ambos existen', () => {
+        expect(
+          resolveInvoiceSubscriptionId({
+            subscription: 'sub_top',
+            parent: { subscription_details: { subscription: 'sub_nested' } },
+          }),
+        ).toBe('sub_top');
+      });
+
+      it('sin suscripción asociada → null', () => {
+        expect(resolveInvoiceSubscriptionId({ id: 'in_x' })).toBeNull();
+        expect(resolveInvoiceSubscriptionId({ subscription: null, parent: {} })).toBeNull();
+        expect(resolveInvoiceSubscriptionId(null)).toBeNull();
+        expect(resolveInvoiceSubscriptionId(undefined)).toBeNull();
+      });
     });
   });
 

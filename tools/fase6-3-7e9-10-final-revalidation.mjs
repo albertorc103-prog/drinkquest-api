@@ -10,6 +10,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHmac } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   AUTHORIZED_E9_WEBHOOK_ENDPOINT_ID,
@@ -56,7 +57,8 @@ export const E9_10_PREVIOUS_IT01_SHA = 'e294a4d6d3d36ea701177827579c6195ca43e3fa
 export const E9_10_PINNED_IT02_SHA = AUTHORIZED_SHA_IT02;
 
 const PM_SUCCESS = 'pm_card_visa';
-const PM_FAIL = 'pm_card_chargeDeclined';
+/** Decline after attach (no usar *chargeDeclined*: no adjuntan a Customer). */
+const PM_FAIL = 'pm_card_chargeCustomerFail';
 
 /** Evidencia ya aprobada en corridas previas — conservar intacta sin re-aprobar otras artificialmente. */
 export const E9_10_PRIOR_APPROVED = Object.freeze([
@@ -85,6 +87,7 @@ export const E9_10_REQUIRED_STRIPE_PERMISSIONS = Object.freeze([
   { resource: 'Webhook endpoints', level: 'Read', purpose: 'Verificar estado DISABLED/ENABLED sin mutar por API' },
   { resource: 'Events', level: 'Read', purpose: 'Comprobar eventos pendientes en cierre RO' },
   { resource: 'Invoices', level: 'Read', purpose: 'Inspeccionar prorrateo, primer cobro fallido y renovación fallida' },
+  { resource: 'Invoices', level: 'Write', purpose: 'E.9.10.2: POST /v1/invoices/:id/pay para recuperación efectiva E9-T13 (no solo swap PM)' },
   { resource: 'Customers', level: 'Write', purpose: 'Crear, actualizar default PM y eliminar fixtures del run' },
   { resource: 'PaymentMethods', level: 'Write', purpose: 'Crear, adjuntar, desvincular (detach) y verificar customer=null' },
   { resource: 'Subscriptions', level: 'Write', purpose: 'Trial 30d, cambio plan, upgrade prorrateo, cancel period-end, cleanup' },
@@ -320,6 +323,46 @@ async function createIsolatedFixture(secret, manifest, { slot, pmToken = PM_SUCC
   return { clock, frozen0, customer, pm, sub };
 }
 
+function resolveSubPeriodEnd(sub, fallbackUnix) {
+  const itemEnd = Array.isArray(sub?.items?.data) ? sub.items.data[0]?.current_period_end : null;
+  const val = Number(sub?.current_period_end || itemEnd || sub?.trial_end || fallbackUnix || 0);
+  return Number.isFinite(val) && val > 0 ? val : fallbackUnix;
+}
+
+export function buildStripeWebhookTestSignature(rawBody, webhookSecret, timestampSec = Math.floor(Date.now() / 1000)) {
+  const mac = createHmac('sha256', String(webhookSecret))
+    .update(`${timestampSec}.${rawBody}`, 'utf8')
+    .digest('hex');
+  return `t=${timestampSec},v1=${mac}`;
+}
+
+/**
+ * IT-01 (src/modules/payments/stripe-webhook.controller.ts):
+ * @HttpCode(200) -> ante firma ausente o inválida devuelve HTTP 200 { received: false }.
+ * Nunca debe aceptar { received: true }.
+ */
+export function isWebhookRejectedResponse(status, body) {
+  if (body && body.received === true) return false;
+  if (status === 400 || status === 401 || status === 403) return true;
+  if (status === 200 && body && body.received === false) return true;
+  return false;
+}
+
+async function verifyIt01WebhookMissingSig(baseUrl) {
+  const url = `${baseUrl.replace(/\/$/, '')}/api/v1/webhooks/stripe`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'evt_e910_missing_sig_probe', type: 'invoice.paid' }),
+    });
+    const body = await res.json().catch(() => ({}));
+    return { ok: isWebhookRejectedResponse(res.status, body), status: res.status, received: body?.received };
+  } catch (err) {
+    return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 async function verifyIt01WebhookInvalidSig(baseUrl) {
   const url = `${baseUrl.replace(/\/$/, '')}/api/v1/webhooks/stripe`;
   try {
@@ -331,10 +374,77 @@ async function verifyIt01WebhookInvalidSig(baseUrl) {
       },
       body: JSON.stringify({ id: 'evt_e910_invalid_sig_probe', type: 'invoice.paid' }),
     });
-    return { ok: res.status === 400, status: res.status };
+    const body = await res.json().catch(() => ({}));
+    return { ok: isWebhookRejectedResponse(res.status, body), status: res.status, received: body?.received };
   } catch (err) {
     return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/**
+ * Prueba integral real de firma válida + deduplicación PG (StripeWebhookEvent) en IT-01.
+ * Usa un evento sintético inocuo (type=e9.10.dedup_probe -> rama default de dispatch, 0 mutación comercial).
+ * Solo se ejecuta si DQ_IT_STRIPE_WEBHOOK_SECRET está presente en sesión (sin imprimirlo).
+ */
+async function verifyIt01WebhookValidSigAndDedup(baseUrl, webhookSecret, runId) {
+  const url = `${baseUrl.replace(/\/$/, '')}/api/v1/webhooks/stripe`;
+  const evtId = `evt_e910_dedup_${runId}_${Date.now()}`;
+  const rawBody = JSON.stringify({
+    id: evtId,
+    object: 'event',
+    api_version: '2026-06-24.dahlia',
+    created: Math.floor(Date.now() / 1000),
+    livemode: false,
+    type: 'e9.10.dedup_probe',
+    data: { object: { id: `probe_${runId}` } },
+  });
+  const sig = buildStripeWebhookTestSignature(rawBody, webhookSecret);
+  const send = async () => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'stripe-signature': sig },
+      body: rawBody,
+    });
+    const body = await res.json().catch(() => ({}));
+    return { status: res.status, received: body?.received };
+  };
+  const first = await send();
+  const second = await send();
+  return {
+    ok: first.status === 200 && first.received === true && second.status === 200 && second.received === true,
+    first,
+    second,
+    eventId: evtId,
+  };
+}
+
+/**
+ * Sonda integral RO contra IT-01 si el owner provee DQ_IT01_BAR_TOKEN (y/o DQ_IT01_ADMIN_TOKEN).
+ * Comprueba estado persistido en PostgreSQL y entitlements vía /bars/me/access (sin modificar cuentas ajenas).
+ */
+async function verifyIt01BarIntegralOptional(baseUrl, env) {
+  const barToken = String(env.DQ_IT01_BAR_TOKEN || '').trim();
+  const adminToken = String(env.DQ_IT01_ADMIN_TOKEN || '').trim();
+  const out = { barChecked: false, adminChecked: false };
+  if (barToken) {
+    const headers = { Authorization: `Bearer ${barToken}`, Accept: 'application/json' };
+    const rAccess = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v1/bars/me/access`, { headers });
+    const access = await rAccess.json().catch(() => null);
+    out.barChecked = true;
+    out.accessHttp = rAccess.status;
+    out.barPlan = access?.plan || access?.subscription?.plan || null;
+    out.barStatus = access?.status || access?.subscription?.status || null;
+    out.hasAccessFlags = Boolean(access && typeof access === 'object');
+  }
+  if (adminToken) {
+    const headers = { Authorization: `Bearer ${adminToken}`, Accept: 'application/json' };
+    const rJobs = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v1/admin/account-deletion/subscription-jobs`, {
+      headers,
+    });
+    out.adminChecked = true;
+    out.adminSubJobsHttp = rJobs.status;
+  }
+  return out;
 }
 
 async function runExecuteFinal(env = process.env) {
@@ -372,18 +482,70 @@ async function runExecuteFinal(env = process.env) {
   const cleanup = String(env.DRINKQUEST_IT_STRIPE_E9_CLEANUP || '1') === '1';
 
   try {
-    // 1) HTTP Webhook signature rejection real contra IT-01 (capa INTEGRAL_DRINKQUEST_E2E)
+    // 1) HTTP Webhooks reales contra IT-01 (capa INTEGRAL_DRINKQUEST_E2E)
+    const missingSigProbe = await verifyIt01WebhookMissingSig(it01BaseUrl);
+    results.push({
+      ...evaluateCaseResult({
+        id: 'E9-H01a-missing-sig',
+        stripeVerified: true,
+        drinkquestVerified: missingSigProbe.ok,
+        requiresDrinkQuestE2E: true,
+      }),
+      httpStatus: missingSigProbe.status,
+      received: missingSigProbe.received,
+      note: 'POST /api/v1/webhooks/stripe sin firma debe rechazar (HTTP 200 {received:false})',
+    });
+
     const sigProbe = await verifyIt01WebhookInvalidSig(it01BaseUrl);
     results.push({
       ...evaluateCaseResult({
-        id: 'E9-H01-invalid-sig',
+        id: 'E9-H01b-invalid-sig',
         stripeVerified: true,
         drinkquestVerified: sigProbe.ok,
         requiresDrinkQuestE2E: true,
       }),
       httpStatus: sigProbe.status,
-      note: 'POST /api/v1/webhooks/stripe con firma inválida debe devolver HTTP 400 en IT-01',
+      received: sigProbe.received,
+      note: 'POST /api/v1/webhooks/stripe con firma inválida debe rechazar (HTTP 200 {received:false})',
     });
+
+    const whSecret = String(env.DQ_IT_STRIPE_WEBHOOK_SECRET || env.STRIPE_WEBHOOK_SECRET || '').trim();
+    if (whSecret) {
+      const dedupProbe = await verifyIt01WebhookValidSigAndDedup(it01BaseUrl, whSecret, runId);
+      results.push({
+        ...evaluateCaseResult({
+          id: 'E9-H02-valid-sig-and-pg-dedup',
+          stripeVerified: true,
+          drinkquestVerified: dedupProbe.ok,
+          requiresDrinkQuestE2E: true,
+        }),
+        first: dedupProbe.first,
+        second: dedupProbe.second,
+        note: 'Evento sintético inocuo firmado HMAC-SHA256 enviado 2x -> constructEvent + dedup PG StripeWebhookEvent',
+      });
+    } else {
+      results.push({
+        id: 'E9-H02-valid-sig-and-pg-dedup',
+        status: 'SKIPPED_NO_WEBHOOK_SECRET',
+        layer: 'INTEGRAL_DRINKQUEST_E2E',
+        canApprove: false,
+        note: 'Proveer DQ_IT_STRIPE_WEBHOOK_SECRET en sesión para ejecutar sonda HMAC+dedup PG contra IT-01',
+      });
+    }
+
+    const barProbe = await verifyIt01BarIntegralOptional(it01BaseUrl, env);
+    if (barProbe.barChecked || barProbe.adminChecked) {
+      results.push({
+        id: 'E9-IT01-API-PROBE',
+        layer: 'INTEGRAL_DRINKQUEST_E2E',
+        status:
+          (!barProbe.barChecked || barProbe.accessHttp === 200) &&
+          (!barProbe.adminChecked || barProbe.adminSubJobsHttp === 200)
+            ? 'PASS'
+            : 'CHECK',
+        ...barProbe,
+      });
+    }
 
     // 2) Slot trial-chg: trial 30d -> cambio de plan durante prueba sin reiniciar trial_end -> cobro fin trial
     info('slot=trial-chg start');
@@ -521,7 +683,7 @@ async function runExecuteFinal(env = process.env) {
       slot: 'downgrade-only',
     });
     saveManifest(manifest);
-    const dgPeriodEnd = Number(sDg.sub.current_period_end || daysFromUnix(sDg.frozen0, 31));
+    const dgPeriodEnd = resolveSubPeriodEnd(sDg.sub, daysFromUnix(sDg.frozen0, 31));
     await advanceAndWait(secret, sDg.clock.id, dgPeriodEnd + 3600);
     const dgAfter = await stripeRequest(
       secret,
@@ -557,7 +719,7 @@ async function runExecuteFinal(env = process.env) {
     });
     saveManifest(manifest);
     const cAfterDg = await cancelSubscription(secret, sDgCan.sub.id, { atPeriodEnd: true });
-    const periodEndDgCan = Number(sDgCan.sub.current_period_end || daysFromUnix(sDgCan.frozen0, 31));
+    const periodEndDgCan = resolveSubPeriodEnd(sDgCan.sub, daysFromUnix(sDgCan.frozen0, 31));
     await advanceAndWait(secret, sDgCan.clock.id, periodEndDgCan + 3600);
     const subDgCanEnd = await stripeRequest(
       secret,
@@ -584,7 +746,7 @@ async function runExecuteFinal(env = process.env) {
       trialDays: 0,
     });
     const canSet = await cancelSubscription(secret, sCan.sub.id, { atPeriodEnd: true });
-    const canPeriodEnd = Number(sCan.sub.current_period_end || daysFromUnix(sCan.frozen0, 31));
+    const canPeriodEnd = resolveSubPeriodEnd(sCan.sub, daysFromUnix(sCan.frozen0, 31));
     await advanceAndWait(secret, sCan.clock.id, canPeriodEnd + 3600);
     const canEnded = await stripeRequest(
       secret,
@@ -601,7 +763,7 @@ async function runExecuteFinal(env = process.env) {
       statusAtPeriodEnd: canEnded.json?.status || null,
     });
 
-    // 8) Slot first-charge-fail: trial 30d + PM declinado -> fin trial -> primer cobro fallido (sin gracia en DrinkQuest)
+    // 8) Slot first-charge-fail: trial 30d + PM declinado -> fin trial -> primer cobro fallido (sin gracia en DrinkQuest) + recuperación PM válido (E9-T13)
     info('slot=first-charge-fail start');
     const sFail1 = await createIsolatedFixture(secret, manifest, {
       slot: 'first-charge-fail',
@@ -619,14 +781,38 @@ async function runExecuteFinal(env = process.env) {
     const firstFailObserved =
       fail1After.status === 200 &&
       ['past_due', 'unpaid', 'incomplete'].includes(String(fail1After.json?.status || ''));
+    let pmRecoveryAttached = false;
+    let openInvoiceCount = null;
+    if (firstFailObserved) {
+      const goodPm = await attachPaymentMethod(secret, sFail1.customer.id, PM_SUCCESS);
+      recordResource(manifest, { type: 'payment_method', id: goodPm.id, slot: 'first-charge-fail-recover' });
+      saveManifest(manifest);
+      await stripeRequest(secret, 'POST', `/customers/${encodeURIComponent(sFail1.customer.id)}`, {
+        invoice_settings: { default_payment_method: goodPm.id },
+      });
+      await stripeRequest(secret, 'POST', `/subscriptions/${encodeURIComponent(sFail1.sub.id)}`, {
+        default_payment_method: goodPm.id,
+      });
+      pmRecoveryAttached = true;
+      const invRes = await stripeRequest(
+        secret,
+        'GET',
+        `/invoices?subscription=${encodeURIComponent(sFail1.sub.id)}&status=open&limit=5`,
+      );
+      if (invRes.status === 200 && Array.isArray(invRes.json?.data)) {
+        openInvoiceCount = invRes.json.data.length;
+      }
+    }
     results.push({
       ...evaluateCaseResult({
         id: 'E9-T12/T13-first-charge-fail-no-grace',
-        stripeVerified: firstFailObserved,
+        stripeVerified: firstFailObserved && pmRecoveryAttached,
         drinkquestVerified: false,
         requiresDrinkQuestE2E: true,
       }),
       statusAfterTrial: fail1After.json?.status || null,
+      pmRecoveryAttached,
+      openInvoiceCount,
     });
 
     // 9) Slot renewal-grace: suscripción pagada -> PM declinado -> renovación rechazada (7d gracia con app clock)
@@ -646,7 +832,7 @@ async function runExecuteFinal(env = process.env) {
     await stripeRequest(secret, 'POST', `/subscriptions/${encodeURIComponent(sRen.sub.id)}`, {
       default_payment_method: badPmRen.id,
     });
-    const renEnd = Number(sRen.sub.current_period_end || daysFromUnix(sRen.frozen0, 31));
+    const renEnd = resolveSubPeriodEnd(sRen.sub, daysFromUnix(sRen.frozen0, 31));
     await advanceAndWait(secret, sRen.clock.id, renEnd + 3600);
     const renAfter = await stripeRequest(
       secret,
@@ -761,6 +947,7 @@ function offlineMain() {
   ok('permissions_include_pm_write', E9_10_REQUIRED_STRIPE_PERMISSIONS.some((p) => p.resource === 'PaymentMethods' && p.level === 'Write'));
   ok('permissions_include_schedules_write', E9_10_REQUIRED_STRIPE_PERMISSIONS.some((p) => p.resource === 'Subscription Schedules' && p.level === 'Write'));
   ok('permissions_include_test_clocks_write', E9_10_REQUIRED_STRIPE_PERMISSIONS.some((p) => p.resource.includes('Test Clocks') && p.level === 'Write'));
+  ok('permissions_include_invoices_write', E9_10_REQUIRED_STRIPE_PERMISSIONS.some((p) => p.resource === 'Invoices' && p.level === 'Write'));
   ok('forbidden_blocks_live_and_webhook_write', E9_10_FORBIDDEN_STRIPE_PERMISSIONS.length >= 4);
 
   // Regla anti-falso-PASS: Stripe 200 sin DrinkQuest E2E jamás produce PASS
@@ -779,6 +966,17 @@ function offlineMain() {
     requiresDrinkQuestE2E: true,
   });
   ok('integral_pass_requires_both_layers', fullPass.status === 'PASS' && fullPass.layer === 'INTEGRAL_DRINKQUEST_E2E');
+
+  // Compatibilidad contrato webhook IT-01 (HTTP 200 {received:false}) + HMAC + Dahlia period_end
+  ok('webhook_reject_200_false', isWebhookRejectedResponse(200, { received: false }));
+  ok('webhook_reject_400', isWebhookRejectedResponse(400, {}));
+  ok('webhook_not_rejected_200_true', !isWebhookRejectedResponse(200, { received: true }));
+  const testSig = buildStripeWebhookTestSignature('{"id":"evt_1"}', 'whsec_test_offline_only', 1700000000);
+  ok('webhook_hmac_shape', /^t=1700000000,v1=[0-9a-f]{64}$/.test(testSig));
+  ok(
+    'dahlia_item_period_end',
+    resolveSubPeriodEnd({ items: { data: [{ current_period_end: 1900000000 }] } }, 100) === 1900000000,
+  );
 
   // Verificar orden cleanup PM antes de customer en live-runner
   const runnerSrc = fs.readFileSync(path.join(__dirname, 'fase6-3-7e9-stripe-live-runner.mjs'), 'utf8');
@@ -802,6 +1000,37 @@ function offlineMain() {
     ok('ps1_has_restore_render_it01', ps1.includes("'restore-render-it01'"));
     ok('ps1_protects_it02_sha', ps1.includes(E9_10_PINNED_IT02_SHA));
     ok('ps1_keeps_strictmode', ps1.includes('Set-StrictMode -Version Latest'));
+    // E.9.10.1 — PS 5.1 HTTP splat (GET/HEAD nunca llevan -Body)
+    ok('ps1_has_http_splat_helper', ps1.includes('function New-RenderWebRequestSplat'));
+    ok('ps1_uses_invoke_webrequest_splat', ps1.includes('Invoke-WebRequest @splat'));
+    ok('ps1_blocks_get_head_body', ps1.includes('http_get_head_must_not_include_body'));
+    ok(
+      'ps1_no_string_typed_bodyjson_null_default',
+      !/\[string\]\$BodyJson\s*=\s*\$null/.test(ps1),
+    );
+    // E.9.10.2 — integral consolidado + cleanup por runId exacto (nunca "más reciente")
+    ok('ps1_calls_execute_integral', ps1.includes('fase6-3-7e9-10-2-integral.mjs') && ps1.includes('execute-integral'));
+    ok('ps1_captures_exact_run_id', ps1.includes('E9_10_RUN_ID=') && ps1.includes('exact_run_id_captured'));
+    ok('ps1_no_latest_manifest_sort', !ps1.includes('Sort-Object LastWriteTime'));
+    ok('ps1_skips_cleanup_without_exact_id', ps1.includes('exact_run_id_unavailable'));
+    // E.9.10.4 — preflight fixtures + Select outcome StrictMode-safe
+    ok('ps1_has_select_revalidation_outcome', ps1.includes('function Select-E910RevalidationOutcome'));
+    ok('ps1_has_node_host_only', ps1.includes('function Invoke-NodeHostOnly'));
+    ok('ps1_has_fixture_preflight_step', ps1.includes('FixturePreflightAction') && ps1.includes('STEP=1b_fixture_preflight_offline'));
+    ok('ps1_select_uses_strictmode_safe_props', ps1.includes("Properties['ExitCode']"));
+  }
+
+  const integralPath = path.join(__dirname, 'fase6-3-7e9-10-2-integral.mjs');
+  ok('integral_runner_exists', fs.existsSync(integralPath));
+  if (fs.existsSync(integralPath)) {
+    const integralSrc = fs.readFileSync(integralPath, 'utf8');
+    ok('integral_pays_invoices', integralSrc.includes('/invoices/') && integralSrc.includes('/pay'));
+    ok('integral_metadata_barId', integralSrc.includes('metadata[barId]'));
+    ok('integral_preserves_prior_stripe', integralSrc.includes('STRIPE_DIRECT_PRIOR') || integralSrc.includes('PRIOR_STRIPE_ONLY'));
+    ok('integral_has_bar_fixture_email', integralSrc.includes('buildBarFixtureEmail') && integralSrc.includes('runFixturePreflight'));
+    ok('integral_has_preflight_mode', integralSrc.includes('preflight-fixtures'));
+    ok('integral_uses_charge_customer_fail', integralSrc.includes('pm_card_chargeCustomerFail'));
+    ok('integral_forbids_charge_declined_attach', integralSrc.includes('pm_card_chargeDeclined'));
   }
 
   const actaPath = path.join(__dirname, '..', 'docs', 'FASE6_3_7E9_10_PUBLICATION_AND_FINAL_REVALIDATION.md');

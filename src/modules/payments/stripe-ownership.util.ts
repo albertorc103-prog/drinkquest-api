@@ -33,6 +33,30 @@ export function stripeRefId(ref: StripeRef): string | null {
   return trimmed || null;
 }
 
+/**
+ * E.9.11.3 / H-API-1: ID de Subscription en Invoice.
+ * Compatible con API legacy (`invoice.subscription`) y Dahlia
+ * (`invoice.parent.subscription_details.subscription`); string u objeto expandido.
+ * Prefiere top-level si está presente; no lanza.
+ */
+export function resolveInvoiceSubscriptionId(
+  invoice: Stripe.Invoice | Record<string, unknown> | null | undefined,
+): string | null {
+  if (!invoice || typeof invoice !== 'object') return null;
+  const top = stripeRefId(
+    (invoice as { subscription?: StripeRef }).subscription as StripeRef,
+  );
+  if (top) return top;
+
+  const parent = (invoice as { parent?: unknown }).parent;
+  if (!parent || typeof parent !== 'object') return null;
+  const details = (parent as { subscription_details?: unknown }).subscription_details;
+  if (!details || typeof details !== 'object') return null;
+  return stripeRefId(
+    (details as { subscription?: StripeRef }).subscription as StripeRef,
+  );
+}
+
 export function stripeMetadataValue(
   metadata: Stripe.Metadata | null | undefined,
   key: string,

@@ -118,7 +118,7 @@ describe('StripeWebhookController — regresión SEC-7A-01 + E.9.3 dedup', () =>
     });
   });
 
-  it('invoice.paid → applyStripeSubscription', async () => {
+  it('invoice.paid (legacy top-level) → applyStripeSubscription', async () => {
     const sub = stripeSubscription();
     const t = setup(
       withId({ type: 'invoice.paid', created: 99, data: { object: { subscription: 'sub_A' } } }),
@@ -131,7 +131,33 @@ describe('StripeWebhookController — regresión SEC-7A-01 + E.9.3 dedup', () =>
     });
   });
 
-  it('invoice.payment_failed → markPastDue con billing_reason', async () => {
+  it('invoice.paid (Dahlia nestedOnly) → applyStripeSubscription', async () => {
+    const sub = stripeSubscription();
+    const t = setup(
+      withId({
+        type: 'invoice.paid',
+        created: 100,
+        data: {
+          object: {
+            id: 'in_dahlia_paid',
+            subscription: null,
+            parent: { subscription_details: { subscription: 'sub_A' } },
+            billing_reason: 'subscription_create',
+          },
+        },
+      }),
+      { sub_A: sub },
+    );
+    await t.controller.handle(t.req, 'sig');
+    expect(t.client.subscriptions.retrieve).toHaveBeenCalledWith('sub_A');
+    expect(t.sync.applyStripeSubscription).toHaveBeenCalledWith(sub, {
+      source: 'webhook',
+      eventCreatedAt: 100,
+    });
+    expect(t.dedup.markProcessed).toHaveBeenCalled();
+  });
+
+  it('invoice.payment_failed (legacy) → markPastDue con billing_reason', async () => {
     const sub = stripeSubscription();
     const t = setup(
       withId({
@@ -143,6 +169,55 @@ describe('StripeWebhookController — regresión SEC-7A-01 + E.9.3 dedup', () =>
     );
     await t.controller.handle(t.req, 'sig');
     expect(t.sync.markPastDue).toHaveBeenCalledWith(sub, 42, 'subscription_cycle');
+  });
+
+  it('invoice.payment_failed (Dahlia nestedOnly) → markPastDue renovación', async () => {
+    const sub = stripeSubscription();
+    const t = setup(
+      withId({
+        type: 'invoice.payment_failed',
+        created: 43,
+        data: {
+          object: {
+            id: 'in_dahlia_fail',
+            subscription: null,
+            parent: { subscription_details: { subscription: { id: 'sub_A' } } },
+            billing_reason: 'subscription_cycle',
+          },
+        },
+      }),
+      { sub_A: sub },
+    );
+    await t.controller.handle(t.req, 'sig');
+    expect(t.client.subscriptions.retrieve).toHaveBeenCalledWith('sub_A');
+    expect(t.sync.markPastDue).toHaveBeenCalledWith(sub, 43, 'subscription_cycle');
+  });
+
+  it('invoice.paid sin subscription → 200 processed sin sync (log missing)', async () => {
+    const t = setup(
+      withId({
+        type: 'invoice.paid',
+        created: 50,
+        data: { object: { id: 'in_orphan', subscription: null } },
+      }),
+    );
+    await expect(t.controller.handle(t.req, 'sig')).resolves.toEqual({ received: true });
+    expect(t.client.subscriptions.retrieve).not.toHaveBeenCalled();
+    expect(t.sync.applyStripeSubscription).not.toHaveBeenCalled();
+    expect(t.sync.markPastDue).not.toHaveBeenCalled();
+    expect(t.dedup.markProcessed).toHaveBeenCalledWith('evt_test_1');
+  });
+
+  it('invoice.payment_failed sin subscription → 200 processed sin markPastDue', async () => {
+    const t = setup(
+      withId({
+        type: 'invoice.payment_failed',
+        data: { object: { id: 'in_no_sub', parent: { subscription_details: {} } } },
+      }),
+    );
+    await expect(t.controller.handle(t.req, 'sig')).resolves.toEqual({ received: true });
+    expect(t.sync.markPastDue).not.toHaveBeenCalled();
+    expect(t.dedup.markProcessed).toHaveBeenCalled();
   });
 
   it('fallo transitorio → 200 + markFailed (reentrega Stripe)', async () => {

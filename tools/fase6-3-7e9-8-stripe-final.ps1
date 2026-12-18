@@ -75,10 +75,20 @@ $headers = @{
 }
 
 function Get-Json($method, $uri, $body) {
-  if ($null -eq $body) {
-    return (Invoke-WebRequest -Method $method -Uri $uri -Headers $headers -UseBasicParsing).Content | ConvertFrom-Json
+  # E.9.10.1: splatting PS5.1-safe. Nunca enviar -Body en GET/HEAD ni Body vacio.
+  $methodUpper = ([string]$method).Trim().ToUpperInvariant()
+  $hasBody = $null -ne $body -and -not [string]::IsNullOrWhiteSpace([string]$body)
+  if ($hasBody -and (@('GET', 'HEAD', 'DELETE') -contains $methodUpper)) {
+    throw "http_body_forbidden_for_method method=$methodUpper"
   }
-  return (Invoke-WebRequest -Method $method -Uri $uri -Headers $headers -Body $body -UseBasicParsing).Content | ConvertFrom-Json
+  $splat = @{
+    Method          = $methodUpper
+    Uri             = $uri
+    Headers         = $headers
+    UseBasicParsing = $true
+  }
+  if ($hasBody) { $splat['Body'] = $body }
+  return (Invoke-WebRequest @splat).Content | ConvertFrom-Json
 }
 
 function Get-RenderDeploy($Object) {
