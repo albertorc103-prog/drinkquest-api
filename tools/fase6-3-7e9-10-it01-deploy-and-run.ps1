@@ -19,7 +19,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-Set-Location 'C:\Users\Beto\Documents\vesper\backend'
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $RepoRoot
 
 $It01 = @{
   Name   = 'drinkquest-api-integration-test-01'
@@ -30,6 +31,11 @@ $It02 = @{
   Name   = 'drinkquest-api-integration-test-02'
   Id     = 'srv-dcg06dks728c73eou7ug'
   Health = 'https://drinkquest-api-integration-test-02.onrender.com/api/v1/health'
+}
+$Prod = @{
+  Name   = 'drinkquest-api'
+  Host   = 'drinkquest-api.onrender.com'
+  Health = 'https://drinkquest-api.onrender.com/api/v1/health'
 }
 $PinnedIt02Sha = '5fd345f7a9ca824104ff528b72a5535d0086dea9'
 $PinnedPgUser = 'drinkquest_test_v2'
@@ -394,6 +400,72 @@ function Get-RenderEnvMap([string]$ServiceId) {
     if (-not [string]::IsNullOrWhiteSpace($k)) { $map[$k] = $v }
   }
   return $map
+}
+
+function Get-RenderServiceInfo([string]$ServiceId) {
+  $raw = Invoke-RenderJson -Method GET -Uri "https://api.render.com/v1/services/$ServiceId"
+  return (Unwrap-Render -Obj $raw -Key 'service')
+}
+
+function Find-RenderProdServiceRO {
+  $raw = Invoke-RenderJson -Method GET -Uri 'https://api.render.com/v1/services?limit=50'
+  foreach ($row in @($raw)) {
+    $svc = Unwrap-Render -Obj $row -Key 'service'
+    $name = [string](Get-OptProp -Obj $svc -Name 'name' -Default '')
+    $details = Get-OptProp -Obj $svc -Name 'serviceDetails' -Default $null
+    $url = if ($null -ne $details) { [string](Get-OptProp -Obj $details -Name 'url' -Default '') } else { '' }
+    if ($name -eq $Prod.Name -or $url -match [regex]::Escape($Prod.Host)) {
+      return $svc
+    }
+  }
+  return $null
+}
+
+function Test-AutoDeploySafeForBranch {
+  param(
+    [Parameter(Mandatory = $true)][string]$Label,
+    [Parameter()][string]$Branch = '',
+    [Parameter()][AllowNull()]$AutoDeploy = '',
+    [string]$PushBranch = 'integration/cloud-it'
+  )
+  $autoNorm = if ($null -eq $AutoDeploy) { '' } else { ([string]$AutoDeploy).Trim().ToLowerInvariant() }
+  $autoOff = ($autoNorm -eq 'no' -or $autoNorm -eq 'false' -or $autoNorm -eq 'off' -or $autoNorm -eq '0')
+  if ($Branch.Trim() -eq $PushBranch -and -not $autoOff) {
+    throw "${Label}_auto_deploy_enabled_on_${PushBranch} autoDeploy=$autoNorm"
+  }
+  return $true
+}
+
+function Assert-RenderAutoDeployAndProdSafeRO {
+  $svc1 = Get-RenderServiceInfo $It01.Id
+  $svc2 = Get-RenderServiceInfo $It02.Id
+  $b1 = [string](Get-OptProp -Obj $svc1 -Name 'branch' -Default '')
+  $a1 = [string](Get-OptProp -Obj $svc1 -Name 'autoDeploy' -Default '')
+  $b2 = [string](Get-OptProp -Obj $svc2 -Name 'branch' -Default '')
+  $a2 = [string](Get-OptProp -Obj $svc2 -Name 'autoDeploy' -Default '')
+  Write-Safe "SERVICE it01 id=$($It01.Id) branch=$b1 autoDeploy=$a1"
+  Write-Safe "SERVICE it02 id=$($It02.Id) branch=$b2 autoDeploy=$a2"
+  [void](Test-AutoDeploySafeForBranch -Label 'it02' -Branch $b2 -AutoDeploy $a2)
+
+  $prodSvc = Find-RenderProdServiceRO
+  $prodId = ''
+  $prodSha = ''
+  if ($null -ne $prodSvc) {
+    $prodId = [string](Get-OptProp -Obj $prodSvc -Name 'id' -Default '')
+    $bp = [string](Get-OptProp -Obj $prodSvc -Name 'branch' -Default '')
+    $ap = [string](Get-OptProp -Obj $prodSvc -Name 'autoDeploy' -Default '')
+    Write-Safe "SERVICE prod id=$prodId branch=$bp autoDeploy=$ap"
+    [void](Test-AutoDeploySafeForBranch -Label 'prod' -Branch $bp -AutoDeploy $ap)
+    if (-not [string]::IsNullOrWhiteSpace($prodId)) {
+      $prodSha = Get-LiveCommitSha $prodId
+      Write-Safe "LIVE_SHA prod=$prodSha"
+    }
+  } else {
+    Write-Safe 'SERVICE prod_lookup=NOT_FOUND_IN_TOKEN_SCOPE (verifying public health only)'
+  }
+
+  Assert-ServiceHealth $Prod.Health 'prod'
+  return @{ ProdId = $prodId; ProdSha = $prodSha; It01AutoDeploy = $a1; It02AutoDeploy = $a2 }
 }
 
 function Get-LiveCommitSha([string]$ServiceId) {
@@ -1429,7 +1501,22 @@ if ($Mode -eq 'offline') {
   Write-Safe "STRIPE_ACCOUNT=$AuthorizedStripeAccountId WEBHOOK_E9=$AuthorizedE9WebhookId"
   Write-Safe 'DEPLOYS_IT01_MIN=1 DEPLOYS_IT02=0 MIGRATE_REPEAT=0 BACKUP_REPEAT=0'
   Write-Safe 'MUTATIONS=0'
-  Write-Safe "AUTHORIZED_BACKEND_SHA_IT01=1289dab5b4b593dee0918ce94a20a100dc755ebb"
+  $headSha = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+  $targetHint = [string]$env:DRINKQUEST_IT_E9_TARGET_SHA_IT01
+  $displaySha = if ($targetHint -match '^[0-9a-f]{40}$') { $targetHint } elseif ($headSha -match '^[0-9a-f]{40}$') { $headSha } else { 'unset' }
+  Write-Safe "AUTHORIZED_BACKEND_SHA_IT01=$displaySha"
+
+  # E.9.17: pruebas positivas y negativas del guard de Auto-Deploy (0 red)
+  if (-not (Test-AutoDeploySafeForBranch -Label 'it02' -Branch 'integration/cloud-it' -AutoDeploy 'no')) { throw 'autodeploy_it02_no_failed' }
+  if (-not (Test-AutoDeploySafeForBranch -Label 'prod' -Branch 'main' -AutoDeploy 'yes')) { throw 'autodeploy_prod_main_failed' }
+  $blockedIt02 = $false
+  try { [void](Test-AutoDeploySafeForBranch -Label 'it02' -Branch 'integration/cloud-it' -AutoDeploy 'yes') } catch { $blockedIt02 = $true }
+  if (-not $blockedIt02) { throw 'autodeploy_it02_yes_not_blocked' }
+  $blockedProd = $false
+  try { [void](Test-AutoDeploySafeForBranch -Label 'prod' -Branch 'integration/cloud-it' -AutoDeploy '') } catch { $blockedProd = $true }
+  if (-not $blockedProd) { throw 'autodeploy_prod_unknown_not_blocked' }
+  Write-Safe 'OFFLINE_E9_17_AUTODEPLOY_GUARD=PASS'
+
   Assert-HttpCompatOffline
   Assert-StageAuthIsolationOffline
   node .\tools\fase6-3-7e9-10-final-revalidation.mjs offline
@@ -1490,6 +1577,8 @@ if ($Mode -eq 'predeploy-ro') {
   Write-Safe "LIVE_SHA it02=$sha2"
   if ($sha2 -ne $PinnedIt02Sha) { throw "it02_sha_drift got=$sha2 expected=$PinnedIt02Sha" }
 
+  [void](Assert-RenderAutoDeployAndProdSafeRO)
+
   Assert-ServiceHealth $It01.Health 'it01'
   Assert-ServiceHealth $It02.Health 'it02'
 
@@ -1515,9 +1604,10 @@ if ($Mode -eq 'deploy-it01-only') {
     throw 'DRINKQUEST_IT_E9_TARGET_SHA_IT01_must_be_40_hex'
   }
   try {
-    # Verificar IT-02 intacto antes
+    # Verificar IT-02 y Produccion intactos antes + Auto-Deploy seguro
     $sha2Pre = Get-LiveCommitSha $It02.Id
     if ($sha2Pre -ne $PinnedIt02Sha) { throw "it02_sha_mismatch_pre got=$sha2Pre" }
+    $prodPre = Assert-RenderAutoDeployAndProdSafeRO
 
     # Verificar si IT-01 ya esta live en targetSha o en vuelo
     $deploys = Invoke-RenderJson -Method GET -Uri "https://api.render.com/v1/services/$($It01.Id)/deploys?limit=5"
@@ -1571,6 +1661,14 @@ if ($Mode -eq 'deploy-it01-only') {
 
     Assert-ServiceHealth $It01.Health 'it01_post_deploy'
     Assert-ServiceHealth $It02.Health 'it02_post_deploy'
+    Assert-ServiceHealth $Prod.Health 'prod_post_deploy'
+    if (-not [string]::IsNullOrWhiteSpace([string]$prodPre.ProdId)) {
+      $prodShaPost = Get-LiveCommitSha ([string]$prodPre.ProdId)
+      Write-Safe "POST_LIVE_SHA prod=$prodShaPost"
+      if (-not [string]::IsNullOrWhiteSpace([string]$prodPre.ProdSha) -and $prodShaPost -ne [string]$prodPre.ProdSha) {
+        throw "prod_post_sha_drift got=$prodShaPost expected=$($prodPre.ProdSha)"
+      }
+    }
     Write-Safe 'DEPLOY_IT01_ONLY=DONE'
   } finally {
     Clear-E910Auth
