@@ -460,8 +460,11 @@ export async function collectLiveEntitlementsSnapshot({
 
 export function liveExecutionRequirements() {
   return [
+    'Render IT-01/IT-02 recuperados y desplegados (GET /api/v1/health HTTP 200, sin x-render-routing: no-deploy)',
     'DRINKQUEST_IT_E9_16_EXECUTE=1',
     'DRINKQUEST_IT_E9_16_ALLOW_WRITES=1 para POST de beneficios y recuperación',
+    'Vínculo de evidencia live: DRINKQUEST_IT_E9_DEPLOYED_SHA (40 hex), DRINKQUEST_IT_E9_ENV (IT-01/IT-02), DRINKQUEST_IT_E9_BASE_URL, DRINKQUEST_IT_E9_STRIPE_ACCOUNT_ID (acct_...)',
+    'Manifiesto de fixtures por plan+estado en DRINKQUEST_IT_E9_FIXTURES_JSON (o DRINKQUEST_IT_E9_FIXTURES_FILE) vinculado al runId exacto',
     'DRINKQUEST_IT_E9_BAR_EMAIL / PASSWORD y fixtures por plan+estado',
     'DRINKQUEST_IT_E9_USER_EMAIL / PASSWORD para mapa, feeds y reservas',
     'DRINKQUEST_IT_E9_ADMIN_EMAIL / PASSWORD para trial exception y promotions/enable',
@@ -472,5 +475,16 @@ export function liveExecutionRequirements() {
     'Sin BAR_HARD_DELETE_ALLOW_STRIPE_LINKED',
     'Sin ampliar permisos Stripe',
     'sync-smoke se ejecuta aparte con tools/fase6-3-7e9-10-2-integral.mjs execute-sync-smoke',
+  ];
+}
+
+export function postRenderRecoveryProcedure() {
+  return [
+    '1. Verificar health RO en IT-01 e IT-02 (GET /api/v1/health -> HTTP 200 y SHA desplegado coincidente con el candidato aprobado).',
+    '2. Confirmar que no existen corridas offline mezcladas: generar un runId nuevo exclusivo para ejecución live (--run-id=e916live<ts>).',
+    '3. Cargar variables de vínculo live (DRINKQUEST_IT_E9_DEPLOYED_SHA, DRINKQUEST_IT_E9_ENV, DRINKQUEST_IT_E9_BASE_URL, DRINKQUEST_IT_E9_STRIPE_ACCOUNT_ID), credenciales BAR/USER/ADMIN, buzón OTP autorizado y DRINKQUEST_IT_E9_FIXTURES_JSON del runId.',
+    '4. Ejecutar primero sync-smoke independiente (tools/fase6-3-7e9-10-2-integral.mjs execute-sync-smoke) solo tras autorización explícita de webhook/Stripe.',
+    '5. Ejecutar la corrida comercial live con el nuevo runId y autorización explícita (DRINKQUEST_IT_E9_16_EXECUTE=1); si se interrumpe, reanudar con --resume --run-id=<mismoRunId> manteniendo idénticos SHA, entorno, cuenta Stripe y fixtures.',
+    '6. Al cerrar, ejecutar reconciliación RO y limpieza selectiva por runId exacto (sin BAR_HARD_DELETE_ALLOW_STRIPE_LINKED) y archivar summary.json + evidence/*.json.',
   ];
 }

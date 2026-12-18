@@ -67,6 +67,18 @@ export function reviewBarDeletionSafety(root = ROOT) {
       ok: cancel.includes('canExecuteStripeCancellation') && cancel.includes("return 'blocked'"),
       detail: 'Sin worker o puerto Stripe configurado, el hard-delete permanece bloqueado.',
     },
+    {
+      id: 'retrieve-failure-not-swallowed',
+      ok: !port.includes('scheduleId = null') && port.includes('extractActiveScheduleId'),
+      detail: 'Fallo de subscriptions.retrieve no se oculta; impide cancelar a ciegas si puede existir schedule activo.',
+    },
+    {
+      id: 'cancel-response-confirmed',
+      ok:
+        port.includes("canceledSub?.status !== 'canceled'") &&
+        port.includes("canceledSchedule?.status !== 'canceled'"),
+      detail: 'La cancelación de suscripción y el fallback de schedule exigen status=canceled confirmado.',
+    },
   ];
 
   const residualRisks = [];
@@ -75,7 +87,7 @@ export function reviewBarDeletionSafety(root = ROOT) {
       id: 'stripe-cancel-inside-db-transaction',
       severity: 'operational',
       detail:
-        'La cancelación Stripe ocurre dentro de la transacción. Si Stripe confirma y PostgreSQL revierte, el cobro queda detenido y la cuenta permanece; el reintento depende de que Stripe reporte canceled.',
+        'La cancelación Stripe ocurre dentro de la transacción. Si Stripe confirma y PostgreSQL revierte, el cobro queda detenido y la cuenta permanece; el reintento es idempotente porque Stripe reporta canceled sin schedule activo.',
     });
   }
   if (port.includes('scheduleId = null')) {
@@ -83,7 +95,7 @@ export function reviewBarDeletionSafety(root = ROOT) {
       id: 'schedule-retrieve-failure-swallowed',
       severity: 'review',
       detail:
-        'Si retrieve de la suscripción falla, el puerto continúa e intenta cancelar la suscripción. Un schedule activo podría no liberarse en ese camino. No se modifica src/ en E.9.16.',
+        'Si retrieve de la suscripción falla, el puerto continúa e intenta cancelar la suscripción. Un schedule activo podría no liberarse en ese camino.',
     });
   }
 

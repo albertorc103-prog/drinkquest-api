@@ -1,4 +1,5 @@
 import { SubscriptionProviderCancellationPort } from './subscription-provider-cancellation.port';
+import { SubscriptionCancellationService } from './subscription-cancellation.service';
 import Stripe from 'stripe';
 
 jest.mock('stripe', () => ({
@@ -179,5 +180,237 @@ describe('SubscriptionProviderCancellationPort', () => {
       { invoice_now: false, prorate: false },
       { idempotencyKey: 'dq-bar-delete-cancel:bar-3:sub_plain' },
     );
+  });
+
+  it('regresión E.9.16.1: si subscriptions.retrieve falla no intenta cancelar a ciegas ni devuelve canceled (impide hard-delete)', async () => {
+    const client = {
+      subscriptions: {
+        retrieve: jest.fn(async () => {
+          throw new Error('stripe_retrieve_500_schedule_unknown');
+        }),
+        cancel: jest.fn(async () => ({ id: 'sub_unknown_sched', status: 'canceled' })),
+      },
+      subscriptionSchedules: {
+        release: jest.fn(),
+        cancel: jest.fn(),
+      },
+    };
+    StripeMock.mockImplementation(() => client);
+
+    const port = new SubscriptionProviderCancellationPort({
+      get: jest.fn((key: string) =>
+        key === 'STRIPE_CANCEL_ENABLED'
+          ? 'true'
+          : key === 'STRIPE_SECRET_KEY'
+            ? 'sk_test_dummy_for_unit_test'
+            : undefined,
+      ),
+    } as any);
+
+    await expect(
+      port.requestCancel({
+        barId: 'bar-4',
+        stripeSubscriptionId: 'sub_unknown_sched',
+        stripeCustomerId: 'cus_4',
+      }),
+    ).rejects.toThrow('stripe_retrieve_500_schedule_unknown');
+
+    expect(client.subscriptions.cancel).not.toHaveBeenCalled();
+    expect(client.subscriptionSchedules.release).not.toHaveBeenCalled();
+    expect(client.subscriptionSchedules.cancel).not.toHaveBeenCalled();
+  });
+
+  it('regresión E.9.16.1: si subscriptions.cancel no confirma status=canceled o deja schedule activo, rechaza (fail-closed)', async () => {
+    const client = {
+      subscriptions: {
+        retrieve: jest.fn(async () => ({ id: 'sub_unconfirmed', status: 'active', schedule: null })),
+        cancel: jest.fn(async () => ({
+          id: 'sub_unconfirmed',
+          status: 'active',
+          schedule: 'sub_sched_lingering',
+        })),
+      },
+      subscriptionSchedules: {
+        release: jest.fn(),
+        cancel: jest.fn(),
+      },
+    };
+    StripeMock.mockImplementation(() => client);
+
+    const port = new SubscriptionProviderCancellationPort({
+      get: jest.fn((key: string) =>
+        key === 'STRIPE_CANCEL_ENABLED'
+          ? 'true'
+          : key === 'STRIPE_SECRET_KEY'
+            ? 'sk_test_dummy_for_unit_test'
+            : undefined,
+      ),
+    } as any);
+
+    await expect(
+      port.requestCancel({
+        barId: 'bar-5',
+        stripeSubscriptionId: 'sub_unconfirmed',
+        stripeCustomerId: 'cus_5',
+      }),
+    ).rejects.toThrow('stripe_subscription_cancel_unconfirmed');
+  });
+
+  it('regresión E.9.16.1: si sub ya está canceled pero conserva schedule activo y no puede cerrarse, rechaza', async () => {
+    const client = {
+      subscriptions: {
+        retrieve: jest.fn(async () => ({
+          id: 'sub_canceled_with_sched',
+          status: 'canceled',
+          schedule: { id: 'sub_sched_still_active', status: 'active' },
+        })),
+        cancel: jest.fn(),
+      },
+      subscriptionSchedules: {
+        release: jest.fn(async () => {
+          throw new Error('release_failed');
+        }),
+        cancel: jest.fn(async () => {
+          throw new Error('schedule_cancel_failed');
+        }),
+      },
+    };
+    StripeMock.mockImplementation(() => client);
+
+    const port = new SubscriptionProviderCancellationPort({
+      get: jest.fn((key: string) =>
+        key === 'STRIPE_CANCEL_ENABLED'
+          ? 'true'
+          : key === 'STRIPE_SECRET_KEY'
+            ? 'sk_test_dummy_for_unit_test'
+            : undefined,
+      ),
+    } as any);
+
+    await expect(
+      port.requestCancel({
+        barId: 'bar-6',
+        stripeSubscriptionId: 'sub_canceled_with_sched',
+        stripeCustomerId: 'cus_6',
+      }),
+    ).rejects.toThrow('schedule_cancel_failed');
+  });
+
+  it('regresión E.9.16.1: fallback subscriptionSchedules.cancel exige status=canceled confirmado', async () => {
+    const client = {
+      subscriptions: {
+        retrieve: jest.fn(async () => ({
+          id: 'sub_sched_unconfirmed',
+          status: 'active',
+          schedule: 'sub_sched_9',
+        })),
+        cancel: jest.fn(),
+      },
+      subscriptionSchedules: {
+        release: jest.fn(async () => {
+          throw new Error('release_denied');
+        }),
+        cancel: jest.fn(async () => ({
+          id: 'sub_sched_9',
+          status: 'active',
+        })),
+      },
+    };
+    StripeMock.mockImplementation(() => client);
+
+    const port = new SubscriptionProviderCancellationPort({
+      get: jest.fn((key: string) =>
+        key === 'STRIPE_CANCEL_ENABLED'
+          ? 'true'
+          : key === 'STRIPE_SECRET_KEY'
+            ? 'sk_test_dummy_for_unit_test'
+            : undefined,
+      ),
+    } as any);
+
+    await expect(
+      port.requestCancel({
+        barId: 'bar-7',
+        stripeSubscriptionId: 'sub_sched_unconfirmed',
+        stripeCustomerId: 'cus_7',
+      }),
+    ).rejects.toThrow('stripe_schedule_cancel_unconfirmed');
+  });
+
+  it('regresión E.9.16.1: sub ya canceled sin schedule activo es idempotente y devuelve canceled', async () => {
+    const client = {
+      subscriptions: {
+        retrieve: jest.fn(async () => ({
+          id: 'sub_already_canceled',
+          status: 'canceled',
+          schedule: null,
+        })),
+        cancel: jest.fn(),
+      },
+      subscriptionSchedules: {
+        release: jest.fn(),
+        cancel: jest.fn(),
+      },
+    };
+    StripeMock.mockImplementation(() => client);
+
+    const port = new SubscriptionProviderCancellationPort({
+      get: jest.fn((key: string) =>
+        key === 'STRIPE_CANCEL_ENABLED'
+          ? 'true'
+          : key === 'STRIPE_SECRET_KEY'
+            ? 'sk_test_dummy_for_unit_test'
+            : undefined,
+      ),
+    } as any);
+
+    await expect(
+      port.requestCancel({
+        barId: 'bar-8',
+        stripeSubscriptionId: 'sub_already_canceled',
+        stripeCustomerId: 'cus_8',
+      }),
+    ).resolves.toBe('canceled');
+    expect(client.subscriptions.cancel).not.toHaveBeenCalled();
+  });
+
+  it('regresión E.9.16.1: fallo de subscriptions.retrieve bloquea cancelStripeBeforeHardDelete (impide hard-delete)', async () => {
+    const client = {
+      subscriptions: {
+        retrieve: jest.fn(async () => {
+          throw new Error('stripe_retrieve_timeout');
+        }),
+        cancel: jest.fn(),
+      },
+      subscriptionSchedules: {
+        release: jest.fn(),
+        cancel: jest.fn(),
+      },
+    };
+    StripeMock.mockImplementation(() => client);
+
+    const port = new SubscriptionProviderCancellationPort({
+      get: jest.fn((key: string) =>
+        key === 'STRIPE_CANCEL_ENABLED'
+          ? 'true'
+          : key === 'STRIPE_SECRET_KEY'
+            ? 'sk_test_dummy_for_unit_test'
+            : undefined,
+      ),
+    } as any);
+    const service = new SubscriptionCancellationService({} as any, port);
+    service.onModuleInit();
+    try {
+      await expect(
+        service.cancelStripeBeforeHardDelete({
+          barId: 'bar-9',
+          stripeSubscriptionId: 'sub_retrieve_fail',
+          stripeCustomerId: 'cus_9',
+        }),
+      ).resolves.toBe('blocked');
+      expect(client.subscriptions.cancel).not.toHaveBeenCalled();
+    } finally {
+      service.onModuleDestroy();
+    }
   });
 });

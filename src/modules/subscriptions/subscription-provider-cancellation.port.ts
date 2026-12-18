@@ -69,36 +69,52 @@ export class SubscriptionProviderCancellationPort {
       const client = new Stripe(secret);
       // Si hay schedule activo (downgrade pendiente), liberar antes; si no, cancel directo.
       // DEC-07: cierre inmediato → cancel ahora (no period_end). Sin reembolso (DEC-08).
-      let scheduleId: string | null = null;
-      try {
-        const sub = await client.subscriptions.retrieve(input.stripeSubscriptionId);
-        if (sub.status === 'canceled') {
-          this.logger.log(
-            JSON.stringify({
-              event: 'stripe_subscription_already_canceled_on_bar_delete',
-              barId: input.barId,
-              stripeSubscriptionId: input.stripeSubscriptionId,
-            }),
-          );
-          return 'canceled';
-        }
-        if (sub.schedule) {
-          scheduleId =
-            typeof sub.schedule === 'string' ? sub.schedule : sub.schedule.id || null;
-        }
-      } catch {
-        scheduleId = null;
+      // E.9.16.1: fail-closed si retrieve falla — no asumir ausencia de schedule activo.
+      const sub = await client.subscriptions.retrieve(input.stripeSubscriptionId);
+      const scheduleId = this.extractActiveScheduleId(sub.schedule);
+
+      if (sub.status === 'canceled' && !scheduleId) {
+        this.logger.log(
+          JSON.stringify({
+            event: 'stripe_subscription_already_canceled_on_bar_delete',
+            barId: input.barId,
+            stripeSubscriptionId: input.stripeSubscriptionId,
+          }),
+        );
+        return 'canceled';
       }
+
       if (scheduleId) {
         try {
-          await client.subscriptionSchedules.release(scheduleId, undefined, {
+          const released = await client.subscriptionSchedules.release(scheduleId, undefined, {
             idempotencyKey: `dq-bar-delete-release:${input.barId}:${scheduleId}`,
           });
+          if (released?.status !== 'released') {
+            throw new Error(`stripe_schedule_release_unconfirmed:${released?.status ?? 'unknown'}`);
+          }
         } catch (relErr) {
           // Alternativa: cancelar el schedule (también cancela la suscripción).
-          await client.subscriptionSchedules.cancel(scheduleId, undefined, {
-            idempotencyKey: `dq-bar-delete-sched-cancel:${input.barId}:${scheduleId}`,
-          });
+          const canceledSchedule = await client.subscriptionSchedules.cancel(
+            scheduleId,
+            undefined,
+            {
+              idempotencyKey: `dq-bar-delete-sched-cancel:${input.barId}:${scheduleId}`,
+            },
+          );
+          if (canceledSchedule?.status !== 'canceled') {
+            throw new Error(
+              `stripe_schedule_cancel_unconfirmed:${canceledSchedule?.status ?? 'unknown'}`,
+            );
+          }
+          const schedSub = canceledSchedule.subscription;
+          if (
+            typeof schedSub === 'object' &&
+            schedSub !== null &&
+            'status' in schedSub &&
+            schedSub.status !== 'canceled'
+          ) {
+            throw new Error(`stripe_schedule_subscription_not_canceled:${schedSub.status}`);
+          }
           this.logger.log(
             JSON.stringify({
               event: 'stripe_schedule_canceled_on_bar_delete',
@@ -110,12 +126,32 @@ export class SubscriptionProviderCancellationPort {
           );
           return 'canceled';
         }
+        if (sub.status === 'canceled') {
+          this.logger.log(
+            JSON.stringify({
+              event: 'stripe_subscription_already_canceled_schedule_released_on_bar_delete',
+              barId: input.barId,
+              scheduleId,
+              stripeSubscriptionId: input.stripeSubscriptionId,
+            }),
+          );
+          return 'canceled';
+        }
       }
-      await client.subscriptions.cancel(
+
+      const canceledSub = await client.subscriptions.cancel(
         input.stripeSubscriptionId,
         { invoice_now: false, prorate: false },
         { idempotencyKey: `dq-bar-delete-cancel:${input.barId}:${input.stripeSubscriptionId}` },
       );
+      if (
+        canceledSub?.status !== 'canceled' ||
+        this.extractActiveScheduleId(canceledSub.schedule)
+      ) {
+        throw new Error(
+          `stripe_subscription_cancel_unconfirmed:${canceledSub?.status ?? 'unknown'}`,
+        );
+      }
       this.logger.log(
         JSON.stringify({
           event: 'stripe_subscription_canceled_on_bar_delete',
@@ -135,5 +171,20 @@ export class SubscriptionProviderCancellationPort {
       );
       throw err;
     }
+  }
+
+  private extractActiveScheduleId(
+    schedule: string | Stripe.SubscriptionSchedule | null | undefined,
+  ): string | null {
+    if (!schedule) return null;
+    if (typeof schedule === 'string') return schedule.trim() || null;
+    if (
+      schedule.status === 'canceled' ||
+      schedule.status === 'released' ||
+      schedule.status === 'completed'
+    ) {
+      return null;
+    }
+    return schedule.id?.trim() || null;
   }
 }

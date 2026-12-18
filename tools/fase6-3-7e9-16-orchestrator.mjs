@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /**
- * E.9.16 — Orquestador comercial por bloques.
+ * E.9.16 / E.9.16.1 — Orquestador comercial por bloques.
  * offline por defecto. execute exige autorización y no se usa en esta fase.
+ * --resume distingue evidencia offline_simulated de live_commercial.
  * sync-smoke permanece independiente.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,9 +14,9 @@ import {
   buildOfflineSnapshot,
   evaluateEntitlementsSnapshot,
   liveExecutionRequirements,
+  postRenderRecoveryProcedure,
 } from './fase6-3-7e9-16-probe.mjs';
-import { assertNoOtpBypass } from './fase6-3-7e9-16-otp.mjs';
-import { resolveOtpMailboxConfig } from './fase6-3-7e9-16-otp.mjs';
+import { assertNoOtpBypass, resolveOtpMailboxConfig } from './fase6-3-7e9-16-otp.mjs';
 import { resolveCommercialAuthReadiness, E916_TRIAL_ADMIN_CASES } from './fase6-3-7e9-16-auth.mjs';
 import { assertCleanupAuthorized, assertExactRunId, reconcileRunRo } from './fase6-3-7e9-16-cleanup.mjs';
 import { reviewBarDeletionSafety } from './fase6-3-7e9-16-deletion-review.mjs';
@@ -22,10 +24,16 @@ import { reviewBarDeletionSafety } from './fase6-3-7e9-16-deletion-review.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
+export const E916_EVIDENCE_KIND = Object.freeze({
+  OFFLINE: 'offline_simulated',
+  LIVE: 'live_commercial',
+});
+
 export const E916_BLOCKS = Object.freeze([
   'preflight-ro',
   'otp-readiness',
   'auth-readiness',
+  'fixtures-readiness',
   'entitlements-explorer',
   'entitlements-intermediate',
   'entitlements-legend',
@@ -49,10 +57,156 @@ function statePath(runId, root) {
   return path.join(root, runId, 'state.json');
 }
 
+function evidencePath(root, runId, caseId) {
+  return path.join(root, runId, 'evidence', `${caseId}.json`);
+}
+
+function stableSortValue(value) {
+  if (Array.isArray(value)) return value.map(stableSortValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) out[key] = stableSortValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function canonicalizeLiveBinding(binding) {
+  return stableSortValue({
+    runId: String(binding?.runId || '').trim(),
+    deployedSha: String(binding?.deployedSha || '').trim().toLowerCase(),
+    environment: String(binding?.environment || '').trim(),
+    baseUrl: binding?.baseUrl ? String(binding.baseUrl).trim().replace(/\/$/, '') : null,
+    stripeAccountId: String(binding?.stripeAccountId || '').trim(),
+    fixtures: binding?.fixtures ?? null,
+  });
+}
+
+export function computeBindingDigest(binding) {
+  const canonical = JSON.stringify(canonicalizeLiveBinding(binding));
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+function hasUsableFixtures(fixtures, runId) {
+  if (!fixtures || typeof fixtures !== 'object') {
+    return { ok: false, reason: 'FIXTURES_MISSING' };
+  }
+  const entries = Array.isArray(fixtures) ? fixtures : Object.values(fixtures);
+  if (entries.length === 0) {
+    return { ok: false, reason: 'FIXTURES_MISSING' };
+  }
+  for (const item of entries) {
+    if (item && typeof item === 'object' && item.runId !== undefined) {
+      if (String(item.runId).trim() !== String(runId).trim()) {
+        return { ok: false, reason: 'FIXTURE_RUN_ID_MISMATCH' };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+export function validateLiveEvidenceBinding(binding) {
+  if (!binding || typeof binding !== 'object') {
+    return { ok: false, status: 'BLOCKED', reason: 'LIVE_EVIDENCE_BINDING_MISSING', missing: ['binding'] };
+  }
+  const missing = [];
+  let exactRunId = null;
+  try {
+    exactRunId = assertExactRunId(binding.runId);
+  } catch {
+    missing.push('runId');
+  }
+  const deployedSha = String(binding.deployedSha || '').trim();
+  if (!/^[0-9a-f]{40}$/i.test(deployedSha)) missing.push('deployedSha');
+  const environment = String(binding.environment || '').trim();
+  if (!environment) missing.push('environment');
+  const stripeAccountId = String(binding.stripeAccountId || '').trim();
+  if (!/^acct_[A-Za-z0-9]+$/.test(stripeAccountId)) missing.push('stripeAccountId');
+
+  const fixtureCheck = hasUsableFixtures(binding.fixtures, exactRunId || binding.runId || '');
+  if (!fixtureCheck.ok) {
+    if (fixtureCheck.reason === 'FIXTURE_RUN_ID_MISMATCH') {
+      return {
+        ok: false,
+        status: 'BLOCKED',
+        reason: 'FIXTURE_RUN_ID_MISMATCH',
+        missing: ['fixtures.runId'],
+      };
+    }
+    missing.push('fixtures');
+  }
+
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      status: 'BLOCKED',
+      reason: missing.length === 1 && missing[0] === 'fixtures'
+        ? 'FIXTURES_MISSING'
+        : 'LIVE_EVIDENCE_BINDING_INCOMPLETE',
+      missing,
+    };
+  }
+  const normalized = canonicalizeLiveBinding(binding);
+  return {
+    ok: true,
+    status: 'READY',
+    binding: normalized,
+    digest: computeBindingDigest(normalized),
+  };
+}
+
+export function resolveLiveFixturesReadiness(runId, env = process.env) {
+  const rawJson = String(env.DRINKQUEST_IT_E9_FIXTURES_JSON || '').trim();
+  const filePath = String(env.DRINKQUEST_IT_E9_FIXTURES_FILE || '').trim();
+  if (!rawJson && !filePath) {
+    return { ready: false, status: 'BLOCKED', reason: 'FIXTURES_MISSING', fixtures: null };
+  }
+  try {
+    const content = rawJson || fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(content);
+    const check = hasUsableFixtures(parsed, runId);
+    if (!check.ok) {
+      return { ready: false, status: 'BLOCKED', reason: check.reason, fixtures: null };
+    }
+    return { ready: true, status: 'READY', fixtures: parsed };
+  } catch {
+    return { ready: false, status: 'BLOCKED', reason: 'FIXTURES_INVALID_JSON', fixtures: null };
+  }
+}
+
+export function resolveLiveEvidenceBindingFromEnv(runId, env = process.env) {
+  const fixtureRes = resolveLiveFixturesReadiness(runId, env);
+  const candidate = {
+    runId,
+    deployedSha: env.DRINKQUEST_IT_E9_DEPLOYED_SHA,
+    environment: env.DRINKQUEST_IT_E9_ENV,
+    baseUrl: env.DRINKQUEST_IT_E9_BASE_URL || null,
+    stripeAccountId: env.DRINKQUEST_IT_E9_STRIPE_ACCOUNT_ID,
+    fixtures: fixtureRes.ready ? fixtureRes.fixtures : null,
+  };
+  const verdict = validateLiveEvidenceBinding(candidate);
+  if (!verdict.ok) {
+    return {
+      ready: false,
+      status: 'BLOCKED',
+      reason: verdict.reason,
+      missing: verdict.missing,
+    };
+  }
+  return {
+    ready: true,
+    status: 'READY',
+    binding: verdict.binding,
+    digest: verdict.digest,
+  };
+}
+
 export function loadState(runId, root) {
   const file = statePath(runId, root);
   if (!fs.existsSync(file)) {
-    return { runId, cases: {}, updatedAt: null };
+    return { runId, executionMode: null, evidenceKind: null, binding: null, cases: {}, updatedAt: null };
   }
   const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (raw.runId !== runId) throw new Error('state_run_id_mismatch');
@@ -69,28 +223,139 @@ export function saveState(state, root) {
 function writeEvidence(root, runId, caseId, payload) {
   const dir = path.join(root, runId, 'evidence');
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, `${caseId}.json`);
+  const file = evidencePath(root, runId, caseId);
   fs.writeFileSync(file, JSON.stringify(payload, null, 2));
   return file;
+}
+
+function readEvidenceSafe(root, runId, caseId) {
+  const file = evidencePath(root, runId, caseId);
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
 }
 
 function logLine(line) {
   process.stdout.write(`${line}\n`);
 }
 
-function recordCase(state, root, caseId, result) {
+/**
+ * Decide si --resume puede omitir un caso ya aprobado.
+ * Regla fail-closed:
+ * - Nunca omite casos BLOCKED, FAIL ni READY_FOR_AUTHORIZED_EXECUTION.
+ * - En modo live, nunca reutiliza evidencia offline_simulated ni evidencia sin evidenceKind.
+ * - En modo live, exige coincidencia exacta de SHA desplegado, entorno, cuenta Stripe, runId y fixtures
+ *   tanto en state.json como en evidence/<caseId>.json.
+ */
+export function canSkipCaseOnResume({
+  state,
+  root,
+  caseId,
+  targetMode,
+  liveBinding = null,
+} = {}) {
+  const entry = state?.cases?.[caseId];
+  if (!entry) return { skip: false, reason: 'CASE_NOT_RECORDED' };
+  if (entry.status !== 'PASS') return { skip: false, reason: `CASE_NOT_PASS_${entry.status}` };
+
+  const diskEvidence = readEvidenceSafe(root, state.runId, caseId);
+  if (!diskEvidence || diskEvidence.status !== 'PASS') {
+    return { skip: false, reason: 'EVIDENCE_FILE_MISSING_OR_NOT_PASS' };
+  }
+
+  if (targetMode === 'offline') {
+    if (
+      entry.evidenceKind !== E916_EVIDENCE_KIND.OFFLINE ||
+      diskEvidence.evidenceKind !== E916_EVIDENCE_KIND.OFFLINE
+    ) {
+      return { skip: false, reason: 'EVIDENCE_KIND_MISMATCH_FOR_OFFLINE' };
+    }
+    return { skip: true, reason: 'OFFLINE_PASS_REUSED' };
+  }
+
+  if (targetMode === 'live') {
+    if (
+      entry.evidenceKind !== E916_EVIDENCE_KIND.LIVE ||
+      diskEvidence.evidenceKind !== E916_EVIDENCE_KIND.LIVE
+    ) {
+      return { skip: false, reason: 'OFFLINE_EVIDENCE_NOT_REUSABLE_IN_LIVE' };
+    }
+    const expectedCheck = validateLiveEvidenceBinding(liveBinding);
+    if (!expectedCheck.ok) {
+      return { skip: false, reason: expectedCheck.reason };
+    }
+    const diskBindingCheck = validateLiveEvidenceBinding(diskEvidence.binding);
+    if (!diskBindingCheck.ok) {
+      return { skip: false, reason: 'STORED_LIVE_BINDING_INVALID' };
+    }
+    if (
+      entry.bindingDigest !== expectedCheck.digest ||
+      diskBindingCheck.digest !== expectedCheck.digest
+    ) {
+      return { skip: false, reason: 'LIVE_EVIDENCE_BINDING_MISMATCH' };
+    }
+    return { skip: true, reason: 'LIVE_COMMERCIAL_PASS_VERIFIED' };
+  }
+
+  return { skip: false, reason: 'UNKNOWN_TARGET_MODE' };
+}
+
+function recordCase(state, root, caseId, result, evidenceKind = E916_EVIDENCE_KIND.OFFLINE) {
+  const stamped = {
+    caseId,
+    evidenceKind,
+    ...result,
+  };
   state.cases[caseId] = {
-    status: result.status,
-    reason: result.reason || null,
+    status: stamped.status,
+    evidenceKind,
+    reason: stamped.reason || null,
+    bindingDigest: stamped.bindingDigest || null,
     at: new Date().toISOString(),
   };
-  const evidence = writeEvidence(root, state.runId, caseId, {
-    caseId,
-    ...result,
-  });
+  const evidence = writeEvidence(root, state.runId, caseId, stamped);
   saveState(state, root);
-  logLine(`CASE ${caseId} ${result.status}${result.reason ? ` ${result.reason}` : ''}`);
+  logLine(`CASE ${caseId} ${stamped.status}${stamped.reason ? ` ${stamped.reason}` : ''}`);
   return evidence;
+}
+
+/**
+ * Registra evidencia de un caso live vinculada a SHA desplegado, entorno, cuenta Stripe, runId y fixtures.
+ * Si falta vínculo o fixtures, jamás registra PASS: degrada fail-closed a BLOCKED.
+ */
+export function recordLiveCase(state, root, caseId, result, liveBinding) {
+  const bindingCheck = validateLiveEvidenceBinding(liveBinding);
+  if (!bindingCheck.ok) {
+    const blockedResult = {
+      ...result,
+      status: result?.status === 'FAIL' ? 'FAIL' : 'BLOCKED',
+      reason:
+        result?.status === 'FAIL'
+          ? result.reason
+          : [result?.reason, bindingCheck.reason].filter(Boolean).join('|') || bindingCheck.reason,
+      binding: null,
+      bindingDigest: null,
+      missingBindingFields: bindingCheck.missing,
+    };
+    return recordCase(state, root, caseId, blockedResult, E916_EVIDENCE_KIND.LIVE);
+  }
+  state.executionMode = 'live';
+  state.evidenceKind = E916_EVIDENCE_KIND.LIVE;
+  state.binding = bindingCheck.binding;
+  return recordCase(
+    state,
+    root,
+    caseId,
+    {
+      ...result,
+      binding: bindingCheck.binding,
+      bindingDigest: bindingCheck.digest,
+    },
+    E916_EVIDENCE_KIND.LIVE,
+  );
 }
 
 export function assertExecuteAuthorized(env = process.env) {
@@ -131,12 +396,33 @@ export async function runOfflineOrchestrator({
 } = {}) {
   const exact = assertExactRunId(runId);
   fs.mkdirSync(path.join(root, exact), { recursive: true });
-  const state = resume ? loadState(exact, root) : { runId: exact, cases: {} };
+  const state = resume
+    ? loadState(exact, root)
+    : {
+        runId: exact,
+        executionMode: 'offline',
+        evidenceKind: E916_EVIDENCE_KIND.OFFLINE,
+        binding: null,
+        cases: {},
+      };
+  if (state.executionMode === 'live') {
+    throw new Error('cannot_resume_live_run_in_offline_mode');
+  }
+  state.executionMode = 'offline';
+  state.evidenceKind = E916_EVIDENCE_KIND.OFFLINE;
+
   logLine(`E9_16_RUN_ID=${exact}`);
-  logLine('mode=offline');
+  logLine(`mode=offline evidenceKind=${E916_EVIDENCE_KIND.OFFLINE}`);
   logLine('sync-smoke permanece independiente: tools/fase6-3-7e9-10-2-integral.mjs execute-sync-smoke');
 
-  const approved = (caseId) => resume && state.cases[caseId]?.status === 'PASS';
+  const approved = (caseId) =>
+    resume &&
+    canSkipCaseOnResume({
+      state,
+      root,
+      caseId,
+      targetMode: 'offline',
+    }).skip;
 
   if (!approved('preflight-ro')) {
     recordCase(state, root, 'preflight-ro', {
@@ -164,6 +450,14 @@ export async function runOfflineOrchestrator({
       missing: auth.missing,
     });
   } else logLine('CASE auth-readiness SKIP_APPROVED');
+
+  if (!approved('fixtures-readiness')) {
+    const fixtures = resolveLiveFixturesReadiness(exact, env);
+    recordCase(state, root, 'fixtures-readiness', {
+      status: fixtures.ready ? 'PASS' : 'BLOCKED',
+      reason: fixtures.reason || 'fixtures_present',
+    });
+  } else logLine('CASE fixtures-readiness SKIP_APPROVED');
 
   for (const plan of E916_PLANS) {
     for (const item of entitlementCases(plan)) {
@@ -212,12 +506,13 @@ export async function runOfflineOrchestrator({
     }
     const auth = resolveCommercialAuthReadiness(env);
     const otp = resolveOtpMailboxConfig(env);
-    const blocked = !auth.ready || !otp.ready;
+    const fixtures = resolveLiveFixturesReadiness(exact, env);
+    const blocked = !auth.ready || !otp.ready || !fixtures.ready;
     recordCase(state, root, adminCase.id, {
       status: blocked ? 'BLOCKED' : 'READY_FOR_AUTHORIZED_EXECUTION',
       reason: blocked
-        ? [auth.reason, otp.reason].filter(Boolean).join('|')
-        : 'credentials_and_mailbox_present_but_live_execute_not_run',
+        ? [auth.reason, otp.reason, fixtures.reason].filter(Boolean).join('|')
+        : 'credentials_mailbox_and_fixtures_present_but_live_execute_not_run',
       endpoint: `${adminCase.method} ${adminCase.path}`,
     });
   }
@@ -266,17 +561,37 @@ export async function runOfflineOrchestrator({
 
   const summary = summarize(state);
   fs.writeFileSync(path.join(root, exact, 'summary.json'), JSON.stringify(summary, null, 2));
-  logLine(`SUMMARY pass=${summary.pass} fail=${summary.fail} blocked=${summary.blocked} ready=${summary.ready}`);
+  logLine(
+    `SUMMARY pass=${summary.pass} offlineSimulatedPass=${summary.offlineSimulatedPass} commercialApproved=${summary.commercialApproved} fail=${summary.fail} blocked=${summary.blocked} ready=${summary.ready}`,
+  );
   return summary;
 }
 
 export function summarize(state) {
-  const values = Object.values(state.cases || {});
+  const entries = Object.entries(state.cases || {});
+  const values = entries.map(([, value]) => value);
+  const offlineSimulatedPass = values.filter(
+    (c) => c.status === 'PASS' && c.evidenceKind === E916_EVIDENCE_KIND.OFFLINE,
+  ).length;
+  const liveCommercialPass = values.filter(
+    (c) => c.status === 'PASS' && c.evidenceKind === E916_EVIDENCE_KIND.LIVE,
+  ).length;
+  const blockedCases = entries
+    .filter(([, c]) => c.status === 'BLOCKED')
+    .map(([id, c]) => ({ id, reason: c.reason || null }));
+
   return {
     runId: state.runId,
+    executionMode: state.executionMode || null,
+    evidenceKind: state.evidenceKind || null,
+    binding: state.binding || null,
     pass: values.filter((c) => c.status === 'PASS').length,
+    offlineSimulatedPass,
+    liveCommercialPass,
+    commercialApproved: liveCommercialPass,
     fail: values.filter((c) => c.status === 'FAIL').length,
-    blocked: values.filter((c) => c.status === 'BLOCKED').length,
+    blocked: blockedCases.length,
+    blockedCases,
     ready: values.filter((c) => c.status === 'READY_FOR_AUTHORIZED_EXECUTION').length,
     cases: state.cases,
   };
@@ -292,6 +607,7 @@ async function main(argv = process.argv.slice(2)) {
     logLine('mode=plan');
     logLine('sync-smoke permanece independiente: tools/fase6-3-7e9-10-2-integral.mjs execute-sync-smoke');
     for (const req of liveExecutionRequirements()) logLine(`REQUIRE ${req}`);
+    for (const step of postRenderRecoveryProcedure()) logLine(`RESUME_STEP ${step}`);
     return;
   }
 
@@ -299,6 +615,12 @@ async function main(argv = process.argv.slice(2)) {
     const gate = assertExecuteAuthorized(process.env);
     logLine(`execute_gate=${gate.ok ? 'AUTHORIZED' : gate.reason}`);
     if (!gate.ok) {
+      process.exitCode = 2;
+      return;
+    }
+    const binding = resolveLiveEvidenceBindingFromEnv(assertExactRunId(runId), process.env);
+    if (!binding.ready) {
+      logLine(`live_binding=${binding.status} reason=${binding.reason} missing=${(binding.missing || []).join(',')}`);
       process.exitCode = 2;
       return;
     }
