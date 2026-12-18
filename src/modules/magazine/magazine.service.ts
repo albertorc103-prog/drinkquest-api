@@ -71,7 +71,7 @@ export class MagazineService {
 
   async feed(section: MagazineSection, page = 1, limit = 30) {
     const skip = (page - 1) * limit;
-    const where = buildMagazineUserFeedWhere(section, new Date());
+    const where = buildMagazineUserFeedWhere(section);
     const [items, total] = await Promise.all([
       this.prisma.magazineEditorial.findMany({
         where,
@@ -373,6 +373,7 @@ export class MagazineService {
 
   private async requireLegendBar(ownerUserId: string) {
     const resolved = await this.barAccess.resolveByOwnerUserId(ownerUserId);
+    this.barAccess.assertSubscriptionActive(resolved);
     const plan = normalizeSubscriptionPlan(resolved.subscription?.plan);
     if (!strongMagazinePromoEnabledForPlan(plan)) {
       throw new ForbiddenException(
@@ -384,6 +385,7 @@ export class MagazineService {
 
   private async requireParaDateLegendBar(ownerUserId: string) {
     const resolved = await this.barAccess.resolveByOwnerUserId(ownerUserId);
+    this.barAccess.assertSubscriptionActive(resolved);
     const plan = normalizeSubscriptionPlan(resolved.subscription?.plan);
     if (!paraDateMagazinePromoEnabledForPlan(plan)) {
       throw new ForbiddenException(

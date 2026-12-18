@@ -13,7 +13,10 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { assertAgeGateForSensitiveAction } from '../../common/utils/age-gate.util';
-import { evaluateSubscriptionActive } from '../subscriptions/bar-access.rules';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
 import { CheckInPlaceDto } from './dto/check-in-place.dto';
 import {
   MyVisitedPlaceDto,
@@ -301,14 +304,7 @@ export class PlaceVisitsService {
             city: true,
             googlePlaceId: true,
             subscription: {
-              select: {
-                status: true,
-                trialEndsAt: true,
-                currentPeriodEnd: true,
-                canceledAt: true,
-                qrEnabled: true,
-                promoEnabled: true,
-              },
+              select: SUBSCRIPTION_ACCESS_SELECT,
             },
           },
         },
@@ -386,14 +382,7 @@ export class PlaceVisitsService {
           city: true,
           googlePlaceId: true,
           subscription: {
-            select: {
-              status: true,
-              trialEndsAt: true,
-              currentPeriodEnd: true,
-              canceledAt: true,
-              qrEnabled: true,
-              promoEnabled: true,
-            },
+            select: SUBSCRIPTION_ACCESS_SELECT,
           },
         },
       });

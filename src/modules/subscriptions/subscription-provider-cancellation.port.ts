@@ -26,6 +26,15 @@ export class SubscriptionProviderCancellationPort {
 
   constructor(private readonly config: ConfigService) {}
 
+  /** True únicamente cuando la política de cancelación Stripe y la credencial están configuradas. */
+  isCancellationConfigured(): boolean {
+    const enabled =
+      this.config.get<string>('STRIPE_CANCEL_ENABLED') === 'true' ||
+      this.config.get<boolean>('payments.stripeCancelEnabled') === true;
+    const secret = this.config.get<string>('STRIPE_SECRET_KEY')?.trim();
+    return Boolean(enabled && secret);
+  }
+
   async requestCancel(input: ProviderCancelInput): Promise<ProviderCancelResult> {
     if (!input.stripeSubscriptionId) {
       return 'noop_local_only';
@@ -63,6 +72,16 @@ export class SubscriptionProviderCancellationPort {
       let scheduleId: string | null = null;
       try {
         const sub = await client.subscriptions.retrieve(input.stripeSubscriptionId);
+        if (sub.status === 'canceled') {
+          this.logger.log(
+            JSON.stringify({
+              event: 'stripe_subscription_already_canceled_on_bar_delete',
+              barId: input.barId,
+              stripeSubscriptionId: input.stripeSubscriptionId,
+            }),
+          );
+          return 'canceled';
+        }
         if (sub.schedule) {
           scheduleId =
             typeof sub.schedule === 'string' ? sub.schedule : sub.schedule.id || null;

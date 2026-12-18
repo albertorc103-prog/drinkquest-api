@@ -10,7 +10,9 @@ import {
   BarMissionTemplate,
   SubscriptionPlan,
 } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
+import { buildActivePlanSubscriptionWhere } from '../subscriptions/bar-access.rules';
 import { BarAccessService } from '../subscriptions/bar-access.service';
 import {
   barMissionsEnabledForPlan,
@@ -209,7 +211,7 @@ export class BarMissionsService {
 
   /** Feed de usuario: temporadas activas vigentes, agrupadas por bar. */
   async listActiveForUser(userId: string) {
-    const now = new Date();
+    const now = resolveAppNow();
     const seasons = await this.prisma.barMissionSeason.findMany({
       where: {
         deletedAt: null,
@@ -219,7 +221,9 @@ export class BarMissionsService {
         bar: {
           deletedAt: null,
           isActive: true,
-          subscription: { plan: SubscriptionPlan.LEGEND },
+          subscription: {
+            is: buildActivePlanSubscriptionWhere(SubscriptionPlan.LEGEND, now),
+          },
         },
       },
       include: {

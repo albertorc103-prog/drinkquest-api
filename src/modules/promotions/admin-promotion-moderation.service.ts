@@ -319,6 +319,7 @@ export class AdminPromotionModerationService {
                 promoEnabled: true,
                 trialEndsAt: true,
                 currentPeriodEnd: true,
+                graceEndsAt: true,
               },
             },
           },

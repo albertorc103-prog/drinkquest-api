@@ -11,8 +11,10 @@ import {
   NotificationType,
   SubscriptionPlan,
 } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { buildActivePlanSubscriptionWhere } from '../subscriptions/bar-access.rules';
 import { BarAccessService } from '../subscriptions/bar-access.service';
 import {
   normalizeSubscriptionPlan,
@@ -46,23 +48,13 @@ export class ReservationsService {
   ) {}
 
   async listBookableBars() {
-    const now = new Date();
+    const now = resolveAppNow();
     const bars = await this.prisma.bar.findMany({
       where: {
         deletedAt: null,
         isActive: true,
         subscription: {
-          plan: SubscriptionPlan.LEGEND,
-          OR: [
-            {
-              status: 'TRIAL',
-              OR: [{ trialEndsAt: null }, { trialEndsAt: { gte: now } }],
-            },
-            {
-              status: 'ACTIVE',
-              OR: [{ currentPeriodEnd: null }, { currentPeriodEnd: { gte: now } }],
-            },
-          ],
+          is: buildActivePlanSubscriptionWhere(SubscriptionPlan.LEGEND, now),
         },
       },
       select: {

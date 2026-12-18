@@ -10,10 +10,15 @@ import {
   NotificationType,
   SubscriptionPlan,
 } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
 import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { evaluateSubscriptionActive } from '../subscriptions/bar-access.rules';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
+import { BarAccessDeniedException } from '../subscriptions/exceptions/bar-access-denied.exception';
 import {
   globalEventsEnabledForPlan,
   normalizeSubscriptionPlan,
@@ -50,7 +55,7 @@ export class GlobalEventsService {
   ) {}
 
   async listEligibleLegendBars() {
-    const now = new Date();
+    const now = resolveAppNow();
     const bars = await this.prisma.bar.findMany({
       where: { deletedAt: null, isActive: true },
       select: {
@@ -60,15 +65,7 @@ export class GlobalEventsService {
         city: true,
         logoUrl: true,
         subscription: {
-          select: {
-            plan: true,
-            status: true,
-            trialEndsAt: true,
-            currentPeriodEnd: true,
-            canceledAt: true,
-            qrEnabled: true,
-            promoEnabled: true,
-          },
+          select: SUBSCRIPTION_ACCESS_SELECT,
         },
       },
       orderBy: { businessName: 'asc' },
@@ -287,13 +284,17 @@ export class GlobalEventsService {
       include: { subscription: true },
     });
     if (!bar) throw new NotFoundException('Bar no encontrado');
+    const now = resolveAppNow();
+    const activeDecision = evaluateSubscriptionActive(bar.subscription, now);
+    if (!activeDecision.allowed && activeDecision.reason && activeDecision.message) {
+      throw new BarAccessDeniedException(activeDecision.reason, activeDecision.message);
+    }
     const plan = normalizeSubscriptionPlan(bar.subscription?.plan);
     if (!globalEventsEnabledForPlan(plan)) {
       throw new ForbiddenException(
         'Los eventos globales son exclusivos del plan Legend.',
       );
     }
-    const now = new Date();
     const rows = await this.prisma.globalEvent.findMany({
       where: {
         deletedAt: null,
@@ -417,7 +418,7 @@ export class GlobalEventsService {
         `El pool debe tener al menos ${targetCount} bares Legend distintos.`,
       );
     }
-    const now = new Date();
+    const now = resolveAppNow();
     const bars = await this.prisma.bar.findMany({
       where: { id: { in: unique }, deletedAt: null, isActive: true },
       include: { subscription: true },

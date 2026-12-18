@@ -8,6 +8,7 @@ import {
 } from '@prisma/client';
 import Stripe from 'stripe';
 import { RedisService } from '../../common/redis/redis.service';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
 import { BarSubscriptionService } from '../subscriptions/bar-subscription.service';
 import {
@@ -129,15 +130,57 @@ export class StripeSubscriptionSyncService {
     let graceStartedAt: Date | null | undefined = local.graceStartedAt;
     let graceEndsAt: Date | null | undefined = local.graceEndsAt;
 
+    const appNow = resolveAppNow();
     if (status === SubscriptionStatus.ACTIVE) {
       // Recuperación post-gracia / pago confirmado.
       graceStartedAt = null;
       graceEndsAt = null;
-    } else if (status === SubscriptionStatus.PAST_DUE && isGraceActive(local.graceEndsAt, new Date())) {
-      const benefits = commercialBenefitsDuringGrace(local.graceEndsAt, new Date());
+    } else if (status === SubscriptionStatus.PAST_DUE && isGraceActive(local.graceEndsAt, appNow)) {
+      const benefits = commercialBenefitsDuringGrace(local.graceEndsAt, appNow);
       accessAllowed = benefits.withinGrace;
       qrEnabled = benefits.qrEnabled;
       promoEnabled = benefits.promoEnabled && promotionsEnabledForPlan(plan);
+    }
+
+    // DEF-05: reconciliación de Subscription Schedule sin borrar referencias activas.
+    const hasScheduleField = Object.prototype.hasOwnProperty.call(stripeSub, 'schedule');
+    const activeScheduleId = stripeRefId(
+      (stripeSub as { schedule?: string | { id: string } | null }).schedule,
+    );
+    let schedulePatch: {
+      stripeScheduleId?: string | null;
+      pendingPlan?: null;
+      pendingPlanEffectiveAt?: null;
+      pendingPlanKind?: null;
+    } = {};
+    if (activeScheduleId) {
+      schedulePatch = { stripeScheduleId: activeScheduleId };
+    } else if (status === SubscriptionStatus.CANCELED) {
+      schedulePatch = {
+        stripeScheduleId: null,
+        pendingPlan: null,
+        pendingPlanEffectiveAt: null,
+        pendingPlanKind: null,
+      };
+    } else if (pendingCleared) {
+      schedulePatch = {
+        stripeScheduleId: null,
+        pendingPlan: null,
+        pendingPlanEffectiveAt: null,
+        pendingPlanKind: null,
+      };
+    } else if (
+      hasScheduleField &&
+      activeScheduleId === null &&
+      local.stripeScheduleId &&
+      local.pendingPlanKind === 'DOWNGRADE'
+    ) {
+      schedulePatch = {
+        stripeScheduleId: null,
+        pendingPlan: null,
+        pendingPlanEffectiveAt: null,
+        pendingPlanKind: null,
+      };
     }
 
     const eventType = this.eventTypeForTransition(local.status, status);
@@ -162,7 +205,7 @@ export class StripeSubscriptionSyncService {
             : local.trialEndsAt,
         trialConsumedAt:
           status === SubscriptionStatus.TRIAL
-            ? (local.trialConsumedAt ?? new Date())
+            ? (local.trialConsumedAt ?? appNow)
             : local.trialConsumedAt,
         graceStartedAt: graceStartedAt ?? null,
         graceEndsAt: graceEndsAt ?? null,
@@ -175,6 +218,7 @@ export class StripeSubscriptionSyncService {
               pendingPlanKind: null,
             }
           : {}),
+        ...schedulePatch,
         ...(!applyPlan && changeKind === 'upgrade'
           ? {
               pendingPlan: stripePlan,
@@ -209,10 +253,11 @@ export class StripeSubscriptionSyncService {
       return;
     }
 
+    const appNow = resolveAppNow();
     const failureAt =
       eventCreatedAt != null && Number.isFinite(eventCreatedAt)
         ? new Date(eventCreatedAt * 1000)
-        : new Date();
+        : appNow;
     const graceDays = resolveGraceDays(
       this.config.get<string>('BAR_GRACE_DAYS') ??
         String(this.config.get<number>('subscription.barGraceDays') ?? 7),
@@ -237,7 +282,7 @@ export class StripeSubscriptionSyncService {
       );
       graceStartedAt = window.startedAt;
       graceEndsAt = window.endsAt;
-      const benefits = commercialBenefitsDuringGrace(graceEndsAt, new Date());
+      const benefits = commercialBenefitsDuringGrace(graceEndsAt, appNow);
       qrEnabled = benefits.qrEnabled;
       promoEnabled = benefits.promoEnabled && promotionsEnabledForPlan(local.plan);
     }

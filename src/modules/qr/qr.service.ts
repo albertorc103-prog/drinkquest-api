@@ -14,13 +14,19 @@ import {
   SpecialDrinkApprovalStatus,
   SpecialDrinkStatus,
 } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
 import { randomToken, sha256 } from '../../common/utils/crypto.util';
 import { NotificationsService } from '../notifications/notifications.service';
 import { MissionsService } from '../missions/missions.service';
 import { BarMissionsService } from '../bar-missions/bar-missions.service';
 import { GlobalEventsService } from '../global-events/global-events.service';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
 import { BarAccessService } from '../subscriptions/bar-access.service';
+import { BarAccessDeniedException } from '../subscriptions/exceptions/bar-access-denied.exception';
 import {
   normalizeSubscriptionPlan,
   shapeAnalyticsForPlan,
@@ -349,8 +355,12 @@ export class QrService {
   async analytics(barId: string) {
     const subscription = await this.prisma.barSubscription.findUnique({
       where: { barId },
-      select: { plan: true },
+      select: SUBSCRIPTION_ACCESS_SELECT,
     });
+    const activeDecision = evaluateSubscriptionActive(subscription, resolveAppNow());
+    if (!activeDecision.allowed && activeDecision.reason && activeDecision.message) {
+      throw new BarAccessDeniedException(activeDecision.reason, activeDecision.message);
+    }
     const plan = normalizeSubscriptionPlan(subscription?.plan);
 
     const startOfDay = new Date();

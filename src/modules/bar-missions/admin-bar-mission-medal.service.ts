@@ -10,7 +10,9 @@ import {
   BarMissionMedalVersionStatus,
   Prisma,
 } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
+import { SUBSCRIPTION_ACCESS_SELECT } from '../subscriptions/bar-access.rules';
 import { StorageObjectLifecycleService } from '../uploads/storage-object-lifecycle.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { resolveDesignConfigForClient } from './bar-medal-design-config';
@@ -92,7 +94,7 @@ export class AdminBarMissionMedalService {
   }) {
     const page = Math.max(1, params.page ?? 1);
     const limit = Math.min(100, Math.max(1, params.limit ?? 20));
-    const now = new Date();
+    const now = resolveAppNow();
 
     const rows = await this.prisma.barMissionMedalVersion.findMany({
       where: {
@@ -117,15 +119,7 @@ export class AdminBarMissionMedalService {
                 slug: true,
                 logoUrl: true,
                 subscription: {
-                  select: {
-                    plan: true,
-                    status: true,
-                    trialEndsAt: true,
-                    currentPeriodEnd: true,
-                    canceledAt: true,
-                    qrEnabled: true,
-                    promoEnabled: true,
-                  },
+                  select: SUBSCRIPTION_ACCESS_SELECT,
                 },
               },
             },
@@ -147,8 +141,9 @@ export class AdminBarMissionMedalService {
       }
       if (row.status === BarMissionMedalVersionStatus.ACTIVE) {
         const legend = evaluateLegendMedalOperational(
-      row.season.bar.subscription as Parameters<typeof evaluateLegendMedalOperational>[0],
-    );
+          row.season.bar.subscription as Parameters<typeof evaluateLegendMedalOperational>[0],
+          now,
+        );
         return legend.operational ? 'ACTIVE' : 'SUSPENDED';
       }
       return null;

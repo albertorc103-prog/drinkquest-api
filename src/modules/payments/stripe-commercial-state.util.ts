@@ -1,4 +1,5 @@
 import { SubscriptionPlan, SubscriptionStatus } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { isGraceActive } from './stripe-commercial-policy.util';
 
 /**
@@ -32,7 +33,7 @@ export type CommercialStateInput = {
 export function resolveDrinkQuestCommercialState(
   input: CommercialStateInput,
 ): DrinkQuestCommercialState {
-  const now = input.now ?? new Date();
+  const now = input.now ?? resolveAppNow();
   if (input.barCommerciallyClosed) return 'CLOSED_BUSINESS';
   if (input.status === SubscriptionStatus.SUSPENDED) return 'SUSPENDED';
   if (input.status === SubscriptionStatus.CANCELED) return 'CANCELED';

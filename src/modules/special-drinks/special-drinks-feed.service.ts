@@ -4,7 +4,9 @@ import {
   SpecialDrinkStatus,
   SubscriptionPlan,
 } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
+import { buildActivePlanSubscriptionWhere } from '../subscriptions/bar-access.rules';
 import { mapSpecialDrink } from './mappers/special-drink.mapper';
 
 @Injectable()
@@ -14,7 +16,7 @@ export class SpecialDrinksFeedService {
   constructor(private readonly prisma: PrismaService) {}
 
   async listForUsers(page = 1, limit = 20) {
-    const now = new Date();
+    const now = resolveAppNow();
     const safeLimit = Math.min(Math.max(limit, 1), 50);
     const safePage = Math.max(page, 1);
     const skip = (safePage - 1) * safeLimit;
@@ -27,17 +29,10 @@ export class SpecialDrinksFeedService {
         deletedAt: null,
         isActive: true,
         subscription: {
-          plan: { in: [SubscriptionPlan.INTERMEDIATE, SubscriptionPlan.LEGEND] },
-          OR: [
-            {
-              status: 'TRIAL' as const,
-              OR: [{ trialEndsAt: null }, { trialEndsAt: { gte: now } }],
-            },
-            {
-              status: 'ACTIVE' as const,
-              OR: [{ currentPeriodEnd: null }, { currentPeriodEnd: { gte: now } }],
-            },
-          ],
+          is: buildActivePlanSubscriptionWhere(
+            [SubscriptionPlan.INTERMEDIATE, SubscriptionPlan.LEGEND],
+            now,
+          ),
         },
       },
     };

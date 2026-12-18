@@ -4,8 +4,12 @@ import {
   SpecialDrinkStatus,
 } from '@prisma/client';
 import { isOfficialCatalogDrink } from '../../common/catalog/canonical-catalog.util';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
-import { evaluateSubscriptionActive } from '../subscriptions/bar-access.rules';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
 import { mapSpecialDrink } from '../special-drinks/mappers/special-drink.mapper';
 
 @Injectable()
@@ -19,20 +23,13 @@ export class PlaceBarDrinksService {
         id: true,
         businessName: true,
         subscription: {
-          select: {
-            status: true,
-            trialEndsAt: true,
-            currentPeriodEnd: true,
-            canceledAt: true,
-            qrEnabled: true,
-            promoEnabled: true,
-          },
+          select: SUBSCRIPTION_ACCESS_SELECT,
         },
       },
     });
     if (!bar) throw new NotFoundException('Establecimiento no encontrado.');
 
-    const partner = evaluateSubscriptionActive(bar.subscription).allowed;
+    const partner = evaluateSubscriptionActive(bar.subscription, resolveAppNow()).allowed;
     if (!partner) {
       return {
         barId: bar.id,

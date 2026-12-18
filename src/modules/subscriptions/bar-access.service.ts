@@ -64,6 +64,10 @@ export class BarAccessService {
     return evaluatePromotionsAccess(ctx.subscription, now ?? resolveAppNow());
   }
 
+  assertSubscriptionActive(ctx: BarAccessContext, now?: Date): void {
+    this.throwIfDenied(evaluateSubscriptionActive(ctx.subscription, now ?? resolveAppNow()));
+  }
+
   assertCanGenerateQr(ctx: BarAccessContext, now?: Date): void {
     this.throwIfDenied(this.canGenerateQr(ctx, now));
   }

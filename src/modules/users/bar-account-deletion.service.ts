@@ -338,11 +338,24 @@ export class BarAccountDeletionService {
   ): Promise<void> {
     const sub = await tx.barSubscription.findUnique({
       where: { barId },
-      select: { stripeSubscriptionId: true, status: true },
+      select: { stripeSubscriptionId: true, stripeCustomerId: true, status: true },
     });
     if (!sub?.stripeSubscriptionId?.trim()) return;
 
-    if (this.isStripeLinkedHardDeleteAllowed()) return;
+    // Override ops: solo tras cancelación manual ya verificada en Stripe.
+    if (process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED === '1') return;
+
+    // DEF-06: el worker habilitado no autoriza el hard-delete. Hay que cancelar
+    // en Stripe y obtener confirmación antes de borrar la cuenta.
+    const cancelOutcome =
+      typeof this.subscriptionCancellation?.cancelStripeBeforeHardDelete === 'function'
+        ? await this.subscriptionCancellation.cancelStripeBeforeHardDelete({
+            barId,
+            stripeSubscriptionId: sub.stripeSubscriptionId,
+            stripeCustomerId: sub.stripeCustomerId ?? null,
+          })
+        : 'blocked';
+    if (cancelOutcome === 'canceled') return;
 
     throw new ConflictException({
       statusCode: 409,
@@ -350,18 +363,6 @@ export class BarAccountDeletionService {
       message:
         'No se puede eliminar automáticamente esta cuenta BAR: existe una suscripción vinculada a Stripe y la cancelación en el proveedor aún no está autorizada. Usa POST /users/me/bar-deletion-assistance-request para solicitar cierre asistido.',
     });
-  }
-
-  private isStripeLinkedHardDeleteAllowed(): boolean {
-    if (process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED === '1') return true;
-    // La cancelación saliente real aún no está implementada; el flag solo no basta.
-    const cancelEnabled =
-      this.config.get<string>('STRIPE_CANCEL_ENABLED') === 'true' ||
-      this.config.get<boolean>('payments.stripeCancelEnabled') === true;
-    const cancelImplemented =
-      this.config.get<string>('STRIPE_CANCEL_IMPLEMENTED') === 'true' ||
-      process.env.STRIPE_CANCEL_IMPLEMENTED === 'true';
-    return cancelEnabled && cancelImplemented;
   }
 
   private async tryNotifyAssistanceRequest(input: {

@@ -216,6 +216,11 @@ export class AdminSubscriptionsService {
     reason?: string,
   ): Promise<BarSubscriptionAdminResponseDto> {
     const { bar, sub } = await this.loadBarSubscription(barId);
+    if (!promotionsEnabledForPlan(sub.plan)) {
+      throw new BadRequestException(
+        'El plan Explorer no incluye promociones comerciales.',
+      );
+    }
     if (sub.promoEnabled) {
       throw new BadRequestException('Las promociones ya están habilitadas.');
     }

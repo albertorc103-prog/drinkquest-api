@@ -1,4 +1,10 @@
-import { BarSubscription, SubscriptionStatus } from '@prisma/client';
+import {
+  BarSubscription,
+  Prisma,
+  SubscriptionPlan,
+  SubscriptionStatus,
+} from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { BarAccessDenialReason } from './enums/bar-access-denial-reason.enum';
 import { AccessDecision } from './interfaces/access-decision.interface';
 
@@ -9,6 +15,62 @@ export type SubscriptionSlice = Pick<
   /** Ausente en selects legacy → sin gracia (comportamiento pre-E.9.3). */
   graceEndsAt?: Date | null;
 };
+
+/** Select Prisma centralizado para evaluar vigencia comercial y periodo de gracia (DEC-06). */
+export const SUBSCRIPTION_ACCESS_SELECT = {
+  plan: true,
+  status: true,
+  trialEndsAt: true,
+  currentPeriodEnd: true,
+  canceledAt: true,
+  graceEndsAt: true,
+  qrEnabled: true,
+  promoEnabled: true,
+} as const satisfies Prisma.BarSubscriptionSelect;
+
+/**
+ * Predicado Prisma centralizado equivalente a `evaluateSubscriptionActive`:
+ * - TRIAL vigente (sin trialEndsAt o trialEndsAt >= now)
+ * - ACTIVE vigente (sin currentPeriodEnd o currentPeriodEnd >= now)
+ * - PAST_DUE dentro del periodo de gracia (graceEndsAt >= now) — DEC-06
+ * Excluye SUSPENDED, CANCELED, PAST_DUE sin gracia (primer cobro fallido) y gracia/trial/periodo vencidos.
+ */
+export function buildActiveSubscriptionWhere(
+  now: Date = resolveAppNow(),
+): Prisma.BarSubscriptionWhereInput {
+  return {
+    OR: [
+      {
+        status: SubscriptionStatus.TRIAL,
+        OR: [{ trialEndsAt: null }, { trialEndsAt: { gte: now } }],
+      },
+      {
+        status: SubscriptionStatus.ACTIVE,
+        OR: [{ currentPeriodEnd: null }, { currentPeriodEnd: { gte: now } }],
+      },
+      {
+        status: SubscriptionStatus.PAST_DUE,
+        graceEndsAt: { gte: now },
+      },
+    ],
+  };
+}
+
+/**
+ * Predicado Prisma centralizado para filtrar suscripción vigente restringida a uno o más planes.
+ */
+export function buildActivePlanSubscriptionWhere(
+  plans: SubscriptionPlan | readonly SubscriptionPlan[],
+  now: Date = resolveAppNow(),
+): Prisma.BarSubscriptionWhereInput {
+  const planFilter: Prisma.EnumSubscriptionPlanFilter | SubscriptionPlan = Array.isArray(plans)
+    ? { in: [...plans] }
+    : (plans as SubscriptionPlan);
+  return {
+    plan: planFilter,
+    ...buildActiveSubscriptionWhere(now),
+  };
+}
 
 const MESSAGES: Record<BarAccessDenialReason, string> = {
   [BarAccessDenialReason.BAR_NOT_FOUND]: 'Local no encontrado o no autorizado.',
@@ -40,10 +102,10 @@ export function allow(): AccessDecision {
   return { allowed: true };
 }
 
-/** Suscripción en buen estado (trial vigente o plan activo no vencido). */
+/** Suscripción en buen estado (trial vigente, plan activo no vencido o gracia vigente DEC-06). */
 export function evaluateSubscriptionActive(
   subscription: SubscriptionSlice | null,
-  now: Date = new Date(),
+  now: Date = resolveAppNow(),
 ): AccessDecision {
   if (!subscription) {
     return denial(BarAccessDenialReason.SUBSCRIPTION_MISSING);
@@ -81,7 +143,7 @@ export function evaluateSubscriptionActive(
 
 export function evaluateQrAccess(
   subscription: SubscriptionSlice | null,
-  now: Date = new Date(),
+  now: Date = resolveAppNow(),
 ): AccessDecision {
   const base = evaluateSubscriptionActive(subscription, now);
   if (!base.allowed) return base;
@@ -93,7 +155,7 @@ export function evaluateQrAccess(
 
 export function evaluatePromotionsAccess(
   subscription: SubscriptionSlice | null,
-  now: Date = new Date(),
+  now: Date = resolveAppNow(),
 ): AccessDecision {
   const base = evaluateSubscriptionActive(subscription, now);
   if (!base.allowed) return base;

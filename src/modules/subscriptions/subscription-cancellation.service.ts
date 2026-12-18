@@ -55,6 +55,50 @@ export class SubscriptionCancellationService implements OnModuleInit, OnModuleDe
     return !this.workerDisabled && this.timer != null;
   }
 
+  /**
+   * DEF-06: la cancelación automática en Stripe es ejecutable solo si el worker está activo
+   * y el puerto tiene STRIPE_CANCEL_ENABLED + STRIPE_SECRET_KEY configurados.
+   * El worker habilitado no basta por sí solo para autorizar hard-delete.
+   */
+  canExecuteStripeCancellation(): boolean {
+    return (
+      this.isAutomaticWorkerEnabled() &&
+      typeof this.provider?.isCancellationConfigured === 'function' &&
+      this.provider.isCancellationConfigured()
+    );
+  }
+
+  /**
+   * Cancela en Stripe antes del hard-delete BAR.
+   * Solo devuelve `canceled` cuando el proveedor confirma la cancelación.
+   * Cualquier bloqueo, resultado distinto o error deja el hard-delete cerrado.
+   */
+  async cancelStripeBeforeHardDelete(input: {
+    barId: string;
+    stripeSubscriptionId: string | null;
+    stripeCustomerId: string | null;
+  }): Promise<'canceled' | 'blocked'> {
+    if (!this.canExecuteStripeCancellation()) return 'blocked';
+    if (!input.stripeSubscriptionId?.trim()) return 'blocked';
+    try {
+      const result = await this.provider.requestCancel({
+        barId: input.barId,
+        stripeSubscriptionId: input.stripeSubscriptionId,
+        stripeCustomerId: input.stripeCustomerId,
+      });
+      return result === 'canceled' ? 'canceled' : 'blocked';
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'stripe_cancel_before_hard_delete_failed',
+          barId: input.barId,
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+      return 'blocked';
+    }
+  }
+
   onModuleInit() {
     const mode = parseSubscriptionCancellationWorkerDisableFlag(
       process.env[WORKER_DISABLE_ENV],

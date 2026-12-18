@@ -1,9 +1,12 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import {
+  SubscriptionPlan,
   VenueEventModerationStatus,
   VenueEventStatus,
 } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
+import { buildActivePlanSubscriptionWhere } from '../subscriptions/bar-access.rules';
 import { mapVenueEvent } from './mappers/venue-event.mapper';
 
 @Injectable()
@@ -13,7 +16,7 @@ export class VenueEventsFeedService {
   constructor(private readonly prisma: PrismaService) {}
 
   async listForUsers(page = 1, limit = 20, barId?: string) {
-    const now = new Date();
+    const now = resolveAppNow();
     const safeLimit = Math.min(Math.max(limit, 1), 50);
     const safePage = Math.max(page, 1);
     const skip = (safePage - 1) * safeLimit;
@@ -38,6 +41,9 @@ export class VenueEventsFeedService {
       bar: {
         deletedAt: null,
         isActive: true,
+        subscription: {
+          is: buildActivePlanSubscriptionWhere(SubscriptionPlan.LEGEND, now),
+        },
       },
     };
 

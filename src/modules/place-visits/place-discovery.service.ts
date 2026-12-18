@@ -5,9 +5,13 @@ import {
   Logger,
 } from '@nestjs/common';
 import { PromotionStatus } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
 import { assertAgeGateForSensitiveAction } from '../../common/utils/age-gate.util';
-import { evaluateSubscriptionActive } from '../subscriptions/bar-access.rules';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
 import { ExternalPlaceService } from './external-place.service';
 import { PLACE_DISCOVERY_CONFIG } from './place-discovery.config';
 import { haversineMeters } from './place-visit.geo';
@@ -65,14 +69,7 @@ export class PlaceDiscoveryService {
           longitude: true,
           googlePlaceId: true,
           subscription: {
-            select: {
-              status: true,
-              trialEndsAt: true,
-              currentPeriodEnd: true,
-              canceledAt: true,
-              qrEnabled: true,
-              promoEnabled: true,
-            },
+            select: SUBSCRIPTION_ACCESS_SELECT,
           },
         },
         take: 400,
@@ -98,8 +95,8 @@ export class PlaceDiscoveryService {
       this.prisma.barPromotion.findMany({
         where: {
           status: PromotionStatus.ACTIVE,
-          startsAt: { lte: new Date() },
-          endsAt: { gte: new Date() },
+          startsAt: { lte: resolveAppNow() },
+          endsAt: { gte: resolveAppNow() },
         },
         select: { barId: true },
         take: 300,
@@ -223,14 +220,7 @@ export class PlaceDiscoveryService {
           longitude: true,
           googlePlaceId: true,
           subscription: {
-            select: {
-              status: true,
-              trialEndsAt: true,
-              currentPeriodEnd: true,
-              canceledAt: true,
-              qrEnabled: true,
-              promoEnabled: true,
-            },
+            select: SUBSCRIPTION_ACCESS_SELECT,
           },
         },
       });
@@ -282,14 +272,7 @@ export class PlaceDiscoveryService {
         longitude: true,
         googlePlaceId: true,
         subscription: {
-          select: {
-            status: true,
-            trialEndsAt: true,
-            currentPeriodEnd: true,
-            canceledAt: true,
-            qrEnabled: true,
-            promoEnabled: true,
-          },
+          select: SUBSCRIPTION_ACCESS_SELECT,
         },
       },
     });

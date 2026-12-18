@@ -1,4 +1,5 @@
 import { SubscriptionPlan, SubscriptionStatus } from '@prisma/client';
+import { DrinkQuestCommercialState } from '../../payments/stripe-commercial-state.util';
 import { BarAccessDenialReason } from '../enums/bar-access-denial-reason.enum';
 
 export interface BarAccessFlagsDto {
@@ -9,7 +10,7 @@ export interface BarAccessFlagsDto {
   denialMessage?: string;
 }
 
-/** Estado SaaS autoritativo para dashboard BAR (Android). */
+/** Estado SaaS autoritativo para dashboard BAR (Android y web). */
 export interface BarAccessStateResponseDto {
   barId: string;
   status: SubscriptionStatus;
@@ -19,4 +20,13 @@ export interface BarAccessStateResponseDto {
   trialEndsAt: string | null;
   currentPeriodEnd: string | null;
   access: BarAccessFlagsDto;
+  /** Campos comerciales aditivos (E.9.14 / DEF-04), retrocompatibles con Android y web. */
+  commercialState: DrinkQuestCommercialState;
+  graceStartedAt: string | null;
+  graceEndsAt: string | null;
+  cancelAtPeriodEnd: boolean;
+  pendingPlan: SubscriptionPlan | null;
+  pendingPlanKind: string | null;
+  pendingPlanEffectiveAt: string | null;
+  trialConsumedAt: string | null;
 }

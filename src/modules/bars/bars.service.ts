@@ -1,7 +1,13 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, RooftopVerificationStatus } from '@prisma/client';
 import { isOfficialCatalogDrink } from '../../common/catalog/canonical-catalog.util';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
+import { BarAccessDeniedException } from '../subscriptions/exceptions/bar-access-denied.exception';
 import {
   isExplorerPlan,
   normalizeSubscriptionPlan,
@@ -60,8 +66,12 @@ export class BarsService {
     if ('hasOutdoorSpace' in data) {
       const subscription = await this.prisma.barSubscription.findUnique({
         where: { barId: bar.id },
-        select: { plan: true },
+        select: SUBSCRIPTION_ACCESS_SELECT,
       });
+      const activeDecision = evaluateSubscriptionActive(subscription, resolveAppNow());
+      if (!activeDecision.allowed && activeDecision.reason && activeDecision.message) {
+        throw new BarAccessDeniedException(activeDecision.reason, activeDecision.message);
+      }
       const plan = normalizeSubscriptionPlan(subscription?.plan);
       if (!rooftopEnabledForPlan(plan)) {
         throw new ForbiddenException(
@@ -124,8 +134,12 @@ export class BarsService {
 
     const subscription = await this.prisma.barSubscription.findUnique({
       where: { barId: bar.id },
-      select: { plan: true },
+      select: SUBSCRIPTION_ACCESS_SELECT,
     });
+    const activeDecision = evaluateSubscriptionActive(subscription, resolveAppNow());
+    if (!activeDecision.allowed && activeDecision.reason && activeDecision.message) {
+      throw new BarAccessDeniedException(activeDecision.reason, activeDecision.message);
+    }
     if (isExplorerPlan(normalizeSubscriptionPlan(subscription?.plan))) {
       throw new ForbiddenException(
         'En el plan Explorer, el administrador gestiona las bebidas del menú. Contacta con soporte para modificarlas.',

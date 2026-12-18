@@ -9,7 +9,10 @@ import {
 import { PrismaService } from '../../database/prisma.service';
 import { SubscriptionChangeContext } from './interfaces/subscription-change-context.interface';
 import { LegendMedalEligibilityNotifyService } from './legend-medal-eligibility-notify.service';
-import { promotionsEnabledForPlan } from './subscription-plan.util';
+import {
+  normalizeSubscriptionPlan,
+  promotionsEnabledForPlan,
+} from './subscription-plan.util';
 
 type DbClient = Prisma.TransactionClient | PrismaService;
 
@@ -72,16 +75,20 @@ export class BarSubscriptionService {
     const sub = await this.requireSubscription(barId);
     const periodDays = options?.periodDays ?? 30;
     const periodEnd = this.addDays(new Date(), periodDays);
+    const nextPlan = normalizeSubscriptionPlan(options?.plan ?? sub.plan);
+    const promoEnabled = promotionsEnabledForPlan(nextPlan)
+      ? (options?.promoEnabled ?? true)
+      : false;
 
     return this.mutate(
       barId,
       {
         status: SubscriptionStatus.ACTIVE,
-        plan: options?.plan ?? sub.plan,
+        plan: nextPlan,
         currentPeriodEnd: periodEnd,
         canceledAt: null,
         qrEnabled: options?.qrEnabled ?? true,
-        promoEnabled: options?.promoEnabled ?? true,
+        promoEnabled,
       },
       ctx,
       { eventType: SubscriptionEventType.ACTIVATED, statusChange: true },

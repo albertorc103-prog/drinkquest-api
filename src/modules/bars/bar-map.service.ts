@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
-import { evaluateSubscriptionActive } from '../subscriptions/bar-access.rules';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
 import {
   featuredMapBoostForPlan,
   normalizeSubscriptionPlan,
@@ -39,20 +43,12 @@ export class BarMapService {
         bannerUrl: true,
         openingHours: true,
         subscription: {
-          select: {
-            status: true,
-            trialEndsAt: true,
-            currentPeriodEnd: true,
-            canceledAt: true,
-            qrEnabled: true,
-            promoEnabled: true,
-            plan: true,
-          },
+          select: SUBSCRIPTION_ACCESS_SELECT,
         },
       },
     });
 
-    const now = new Date();
+    const now = resolveAppNow();
     const hasOrigin =
       Number.isFinite(query.latitude) && Number.isFinite(query.longitude);
 

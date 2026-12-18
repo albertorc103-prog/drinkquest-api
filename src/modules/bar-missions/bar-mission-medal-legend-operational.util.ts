@@ -1,4 +1,5 @@
 import { SubscriptionPlan } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { evaluateSubscriptionActive, SubscriptionSlice } from '../subscriptions/bar-access.rules';
 import { barCustomMedalEnabledForPlan, normalizeSubscriptionPlan } from '../subscriptions/subscription-plan.util';
 
@@ -16,7 +17,7 @@ export type LegendMedalOperationalState = {
  */
 export function evaluateLegendMedalOperational(
   subscription: (SubscriptionSlice & { plan: SubscriptionPlan }) | null,
-  now: Date = new Date(),
+  now: Date = resolveAppNow(),
 ): LegendMedalOperationalState {
   if (!subscription) {
     return {

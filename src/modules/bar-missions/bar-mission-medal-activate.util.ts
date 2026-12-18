@@ -34,6 +34,7 @@ export async function activateApprovedMedalVersionInTx(
       trialEndsAt: Date | null;
       currentPeriodEnd: Date | null;
       canceledAt: Date | null;
+      graceEndsAt?: Date | null;
       qrEnabled: boolean;
       promoEnabled: boolean;
     } | null;

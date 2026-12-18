@@ -5,10 +5,14 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { FeedPostType, NotificationType, Prisma } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
 import { FriendsService } from '../friends/friends.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { evaluateSubscriptionActive } from '../subscriptions/bar-access.rules';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
 import {
   featuredMapBoostForPlan,
   normalizeSubscriptionPlan,
@@ -62,22 +66,14 @@ export class FeedService {
         businessName: true,
         slug: true,
         subscription: {
-          select: {
-            status: true,
-            trialEndsAt: true,
-            currentPeriodEnd: true,
-            canceledAt: true,
-            qrEnabled: true,
-            promoEnabled: true,
-            plan: true,
-          },
+          select: SUBSCRIPTION_ACCESS_SELECT,
         },
       },
     });
     if (!bar) {
       throw new BadRequestException('Bar no encontrado para etiquetar');
     }
-    const now = new Date();
+    const now = resolveAppNow();
     if (!evaluateSubscriptionActive(bar.subscription, now).allowed) {
       throw new BadRequestException('El bar no tiene suscripción activa');
     }

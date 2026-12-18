@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import { SubscriptionPlan, SubscriptionStatus } from '@prisma/client';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { normalizeSubscriptionPlan } from '../subscriptions/subscription-plan.util';
 
 export type PlanChangeKind = 'upgrade' | 'downgrade' | 'same';
@@ -96,15 +97,15 @@ export function stickyGraceWindow(
 
 export function isGraceActive(
   graceEndsAt: Date | null | undefined,
-  now: Date = new Date(),
+  now: Date = resolveAppNow(),
 ): boolean {
-  return Boolean(graceEndsAt && graceEndsAt.getTime() > now.getTime());
+  return Boolean(graceEndsAt && graceEndsAt.getTime() >= now.getTime());
 }
 
 /** Beneficios comerciales durante gracia; al vencer → suspensión efectiva en evaluación. */
 export function commercialBenefitsDuringGrace(
   graceEndsAt: Date | null | undefined,
-  now: Date = new Date(),
+  now: Date = resolveAppNow(),
 ): { qrEnabled: boolean; promoEnabled: boolean; withinGrace: boolean } {
   const withinGrace = isGraceActive(graceEndsAt, now);
   return {

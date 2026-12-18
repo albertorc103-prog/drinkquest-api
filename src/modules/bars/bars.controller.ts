@@ -7,11 +7,17 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { RequireVerifiedEmail } from '../auth/decorators/require-verified-email.decorator';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
+import { resolveAppNow } from '../../common/time/app-clock.util';
 import { PrismaService } from '../../database/prisma.service';
 import { BarStripeCheckoutService } from '../payments/bar-stripe-checkout.service';
 import { CreateBarCheckoutDto } from '../payments/dto/create-bar-checkout.dto';
 import { SyncBarSubscriptionDto } from '../payments/dto/sync-bar-subscription.dto';
+import {
+  evaluateSubscriptionActive,
+  SUBSCRIPTION_ACCESS_SELECT,
+} from '../subscriptions/bar-access.rules';
 import { BarAccessStateService } from '../subscriptions/bar-access-state.service';
+import { BarAccessDeniedException } from '../subscriptions/exceptions/bar-access-denied.exception';
 import { isExplorerPlan, normalizeSubscriptionPlan } from '../subscriptions/subscription-plan.util';
 import { SetBarMenuDto } from './dto/set-bar-menu.dto';
 import { UpdateBarProfileDto } from './dto/update-bar-profile.dto';
@@ -100,8 +106,12 @@ export class BarsController {
     if (!bar) return { seeded: false };
     const subscription = await this.prisma.barSubscription.findUnique({
       where: { barId: bar.id },
-      select: { plan: true },
+      select: SUBSCRIPTION_ACCESS_SELECT,
     });
+    const activeDecision = evaluateSubscriptionActive(subscription, resolveAppNow());
+    if (!activeDecision.allowed && activeDecision.reason && activeDecision.message) {
+      throw new BarAccessDeniedException(activeDecision.reason, activeDecision.message);
+    }
     const plan = normalizeSubscriptionPlan(subscription?.plan);
     if (isExplorerPlan(plan)) {
       const assigned = await this.prisma.barMenuItem.count({
