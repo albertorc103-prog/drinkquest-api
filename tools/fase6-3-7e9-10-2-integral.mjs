@@ -58,20 +58,32 @@ import {
 } from './fase6-3-7e9-10-final-revalidation.mjs';
 import { assertWebhookEnabledBeforeFixtures } from './fase6-3-7e9-11-5-webhook-enable-ro.mjs';
 import {
+  E9_19_GRACE_DAYS,
+  E9_19_SLOTS,
   E9_D71_FALSE_PASS_INVALIDATIONS,
   E9_10_2_SELECT_ALIASES,
   classifyInvoiceSubscriptionCompat,
+  classifyStripePermissionProbe,
+  evaluateStripeDrinkQuestAlignment,
   isStripeSyncedAccess,
   looksLikeUnsyncedLocalTrial,
   parseSelectSlots,
   predicateExplorerActive,
   predicateExplorerKeptAfterFailedUpgrade,
+  predicateFirstChargeRejectedNoPaidAccess,
   predicateLegendActive,
   predicatePastDueWithGraceDay0,
+  predicateRecoveredPaidActive,
+  predicateRenewalGraceStarted,
   predicateTrialPlanChangeMid,
+  predicateUpgradeRejectedKeepsPlan,
   resolveInvoiceSubscriptionId,
+  stripeFirstChargeRejectedObserved,
   stripeFixtureIdentityOk,
+  stripeRecoveryObserved,
+  stripeRenewalRejectedObserved,
   stripeUpgradeDeclineKeptPrior,
+  stripeUpgradeRejectedStrict,
 } from './fase6-3-7e9-10-2-sync-predicates.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -86,6 +98,67 @@ export const PM_SUCCESS = 'pm_card_visa';
 export const PM_CHARGE_FAIL = 'pm_card_chargeCustomerFail';
 /** @deprecated alias — usar PM_CHARGE_FAIL */
 const PM_FAIL = PM_CHARGE_FAIL;
+
+/**
+ * E.9.19 — probes de permisos de la clave Stripe restringida. Los POST apuntan a ids INEXISTENTES:
+ * con permiso → 404 resource_missing (nada se muta); sin permiso → 403 permission_error.
+ */
+export const E9_19_PERMISSION_PROBES = Object.freeze([
+  { id: 'invoices_read', permission: 'Invoices:Read', method: 'GET', path: '/invoices?limit=1' },
+  { id: 'subscriptions_read', permission: 'Subscriptions:Read', method: 'GET', path: '/subscriptions?limit=1' },
+  { id: 'test_clocks_read', permission: 'TestClocks:Read', method: 'GET', path: '/test_helpers/test_clocks?limit=1' },
+  { id: 'events_read', permission: 'Events:Read', method: 'GET', path: '/events?limit=1' },
+  {
+    id: 'invoices_write',
+    permission: 'Invoices:Write',
+    method: 'POST',
+    path: '/invoices/in_e919_permission_probe/pay',
+    fields: {},
+  },
+  {
+    id: 'test_clocks_write',
+    permission: 'TestClocks:Write',
+    method: 'POST',
+    path: '/test_helpers/test_clocks/clock_e919_permission_probe/advance',
+    fields: { frozen_time: 4102444800 },
+  },
+  {
+    id: 'subscriptions_write',
+    permission: 'Subscriptions:Write',
+    method: 'POST',
+    path: '/subscriptions/sub_e919_permission_probe',
+    fields: { 'metadata[e919_probe]': '1' },
+  },
+  {
+    id: 'customers_write',
+    permission: 'Customers:Write',
+    method: 'POST',
+    path: '/customers/cus_e919_permission_probe',
+    fields: { 'metadata[e919_probe]': '1' },
+  },
+  {
+    id: 'payment_methods_write',
+    permission: 'PaymentMethods:Write',
+    method: 'POST',
+    path: '/payment_methods/pm_e919_permission_probe/attach',
+    fields: { customer: 'cus_e919_permission_probe' },
+  },
+]);
+
+/** price_id → plan (alineación Stripe↔DrinkQuest en E.9.19). */
+const PRICE_TO_PLAN = Object.freeze(
+  Object.fromEntries(Object.entries(EXPECTED_PRICES).map(([plan, p]) => [p.id, plan])),
+);
+
+/** Lee la suscripción con su última factura expandida (evidencia Stripe de rechazo/pago). */
+async function getSubWithLatestInvoice(secret, subId) {
+  const res = await stripeRequest(
+    secret,
+    'GET',
+    `/subscriptions/${encodeURIComponent(subId)}?expand[]=latest_invoice`,
+  );
+  return res.status === 200 ? res.json : null;
+}
 
 /** Catálogo preventivo de PM de prueba del runner integral. */
 export const E9_10_2_PAYMENT_METHODS = Object.freeze({
@@ -1845,7 +1918,8 @@ export async function runExecuteIntegral(env = process.env) {
           const declineAtUpgrade = isExpectedChargeDeclineHttp(up.status, up.json);
           const after = await stripeRequest(secret, 'GET', `/subscriptions/${encodeURIComponent(fx.sub.id)}`);
           const priceNow = after.json?.items?.data?.[0]?.price?.id || null;
-          const stripeOk = stripeUpgradeDeclineKeptPrior({
+          // E.9.19: rechazo efectivo + precio anterior + sub 'active' (HTTP 200 sin rechazo/pending NO basta).
+          const stripeOk = stripeUpgradeRejectedStrict({
             upgradeHttp: up.status,
             upgradeBody: up.json,
             priorPriceId: priorPrice,
@@ -1856,14 +1930,30 @@ export async function runExecuteIntegral(env = process.env) {
           const dq = await pollAccess(
             it01BaseUrl,
             fx.bar.accessToken,
-            predicateExplorerKeptAfterFailedUpgrade,
+            (a) => predicateUpgradeRejectedKeepsPlan(a, { priorPlan: 'EXPLORER', rejectedPlan: 'LEGEND' }),
             { timeoutMs: 120000, label: 'c04-kept-explorer' },
           );
           const dqReq = requirePollOk(dq);
+          // Estabilidad: el plan rechazado no debe aparecer tarde (webhooks posteriores).
+          let stable = null;
+          if (dqReq.ok) {
+            await sleep(10000);
+            const again = await dqRequest(it01BaseUrl, 'GET', '/bars/me/access', { token: fx.bar.accessToken });
+            stable =
+              again.status === 200 &&
+              predicateUpgradeRejectedKeepsPlan(again.json || {}, { priorPlan: 'EXPLORER', rejectedPlan: 'LEGEND' });
+          }
+          const alignment = evaluateStripeDrinkQuestAlignment({
+            stripeSub: after.json,
+            access: dq.access,
+            priceToPlan: PRICE_TO_PLAN,
+            expectedPlan: 'EXPLORER',
+          });
+          const drinkquestOk = dqReq.ok === true && stable === true && alignment.ok === true;
           return {
             stripeVerified: Boolean(stripeOk),
-            drinkquestVerified: dqReq.ok === true,
-            statusHint: dqReq.ok ? undefined : dqReq.statusHint,
+            drinkquestVerified: drinkquestOk,
+            statusHint: drinkquestOk ? undefined : dqReq.statusHint || 'PENDING_STRICT_UPGRADE_REJECTED_EVIDENCE',
             detail: {
               access: dq.access,
               upgradeHttp: up.status,
@@ -1871,7 +1961,11 @@ export async function runExecuteIntegral(env = process.env) {
               priorPrice,
               priceAfter: priceNow,
               subStatus: after.json?.status || null,
-              note: 'C04 exige vínculo ACTIVE previo + decline/incomplete efectivo + EXPLORER ACTIVE',
+              pendingUpdatePresent: up.json?.pending_update != null,
+              stableAfterWait: stable,
+              alignment,
+              timings: { upgradeRejectedWaitedMs: dq.waitedMs ?? null, upgradeRejectedPolls: dq.polls ?? null },
+              note: 'C04 estricto: ACTIVE previo + rechazo efectivo + EXPLORER ACTIVE con beneficios EXPLORER (sin LEGEND), estable y alineado con Stripe',
             },
           };
         },
@@ -2009,18 +2103,42 @@ export async function runExecuteIntegral(env = process.env) {
         pmToken: PM_CHARGE_FAIL,
         run: async (fx) => {
           const trialEnd = Number(fx.sub.trial_end || daysFromUnix(fx.frozen0, 30));
-          await advanceAndWait(secret, fx.clock.id, trialEnd + 3600);
-          const failAfter = await stripeRequest(secret, 'GET', `/subscriptions/${encodeURIComponent(fx.sub.id)}`);
-          const firstFail = ['past_due', 'unpaid', 'incomplete'].includes(String(failAfter.json?.status || ''));
+          const clockTarget = trialEnd + 3600;
+          await advanceAndWait(secret, fx.clock.id, clockTarget);
+          // E.9.19: evidencia Stripe estricta (trial vencido + sub past_due/unpaid + factura open con intento fallido).
+          const failSub = await getSubWithLatestInvoice(secret, fx.sub.id);
+          const firstFail = stripeFirstChargeRejectedObserved(failSub, { clockUnix: clockTarget });
+          // DrinkQuest: PAST_DUE alineado a Stripe, SIN gracia, SIN QR/promos (TRIAL-06), commercialState FIRST_PAYMENT_REJECTED.
           const dqFail = await pollAccess(
             it01BaseUrl,
             fx.bar.accessToken,
             (a) =>
-              a.status === 'PAST_DUE' ||
-              a.status === 'SUSPENDED' ||
-              a.access?.subscriptionActive === false,
-            { timeoutMs: 180000 },
+              predicateFirstChargeRejectedNoPaidAccess(a) &&
+              isStripeSyncedAccess(a, { status: 'past_due' }, { expectedPlan: 'EXPLORER' }),
+            { timeoutMs: 180000, label: 'e919-first-charge-rejected' },
           );
+          const dqFailReq = requirePollOk(dqFail);
+          const failAlign = evaluateStripeDrinkQuestAlignment({
+            stripeSub: { ...(failSub || {}), status: failSub?.status === 'unpaid' ? 'past_due' : failSub?.status },
+            access: dqFail.access,
+            priceToPlan: PRICE_TO_PLAN,
+            expectedPlan: 'EXPLORER',
+          });
+          if (!dqFailReq.ok || !failAlign.ok || !firstFail) {
+            // No continuar a recuperación sin la evidencia del rechazo: se reporta tal cual (sin PASS).
+            return {
+              stripeVerified: Boolean(firstFail),
+              drinkquestVerified: false,
+              statusHint: dqFailReq.statusHint || 'PENDING_STRICT_FIRST_CHARGE_REJECTED_EVIDENCE',
+              detail: {
+                statusAfterTrial: failSub?.status || null,
+                accessFail: dqFail.access,
+                alignment: failAlign,
+                recoverySkipped: true,
+                note: 'Primer cobro: rechazo no demostrado con predicados estrictos; no se ejecuta recuperación',
+              },
+            };
+          }
           // Recuperación: PM válido + pago efectivo de facturas abiertas
           const goodPm = await attachPaymentMethod(secret, fx.customer.id, PM_SUCCESS);
           recordResource(manifest, { type: 'payment_method', id: goodPm.id, slot: 'first-charge-fail-recover' });
@@ -2032,28 +2150,41 @@ export async function runExecuteIntegral(env = process.env) {
             default_payment_method: goodPm.id,
           });
           const pay = await payOpenInvoices(secret, fx.sub.id);
-          const subAfterPay = await stripeRequest(secret, 'GET', `/subscriptions/${encodeURIComponent(fx.sub.id)}`);
-          const paidOk =
-            pay.paid > 0 ||
-            subAfterPay.json?.status === 'active' ||
-            subAfterPay.json?.status === 'trialing';
+          const subAfterPay = await getSubWithLatestInvoice(secret, fx.sub.id);
+          const recovered = stripeRecoveryObserved({ sub: subAfterPay, pay });
           const dqOk = await pollAccess(
             it01BaseUrl,
             fx.bar.accessToken,
-            (a) => a.status === 'ACTIVE' && a.access?.subscriptionActive === true,
-            { timeoutMs: 180000 },
+            (a) => predicateRecoveredPaidActive(a, { plan: 'EXPLORER' }),
+            { timeoutMs: 180000, label: 'e919-first-charge-recovered' },
           );
+          const dqOkReq = requirePollOk(dqOk);
+          const recAlign = evaluateStripeDrinkQuestAlignment({
+            stripeSub: subAfterPay,
+            access: dqOk.access,
+            priceToPlan: PRICE_TO_PLAN,
+            expectedPlan: 'EXPLORER',
+          });
+          const dqVerified = dqFailReq.ok && dqOkReq.ok && recAlign.ok;
           return {
-            stripeVerified: firstFail && paidOk,
-            drinkquestVerified: dqFail.ok && dqOk.ok,
+            stripeVerified: Boolean(firstFail && recovered),
+            drinkquestVerified: dqVerified,
+            statusHint: dqVerified ? undefined : dqOkReq.statusHint || 'PENDING_STRICT_RECOVERY_EVIDENCE',
             detail: {
-              statusAfterTrial: failAfter.json?.status,
+              statusAfterTrial: failSub?.status || null,
               pay,
-              statusAfterPay: subAfterPay.json?.status,
+              statusAfterPay: subAfterPay?.status || null,
               accessFail: dqFail.access,
               accessRecovered: dqOk.access,
+              alignment: { rejected: failAlign, recovered: recAlign },
+              timings: {
+                firstChargeRejectedWaitedMs: dqFail.waitedMs ?? null,
+                firstChargeRejectedPolls: dqFail.polls ?? null,
+                recoveryWaitedMs: dqOk.waitedMs ?? null,
+                recoveryPolls: dqOk.polls ?? null,
+              },
               prepPm: PM_CHARGE_FAIL,
-              note: 'Declive esperado en primer cobro post-trial; no en attach del fixture',
+              note: 'E.9.19 estricto: rechazo sin gracia ni beneficios pagados + recuperación por pago a ACTIVE/PAID_ACTIVE con beneficios restaurados',
             },
           };
         },
@@ -2090,23 +2221,80 @@ export async function runExecuteIntegral(env = process.env) {
           });
           const renEnd = resolveSubPeriodEnd(fx.sub, daysFromUnix(fx.frozen0, 31));
           await advanceAndWait(secret, fx.clock.id, renEnd + 3600);
-          const after = await stripeRequest(secret, 'GET', `/subscriptions/${encodeURIComponent(fx.sub.id)}`);
-          const stripeOk = after.json?.status === 'past_due';
-          const dq = await pollAccess(it01BaseUrl, fx.bar.accessToken, predicatePastDueWithGraceDay0, {
-            timeoutMs: 180000,
-            label: 'f01-past-due-grace',
-          });
+          // E.9.19: evidencia Stripe estricta (past_due + factura open subscription_cycle con intento fallido).
+          const after = await getSubWithLatestInvoice(secret, fx.sub.id);
+          const stripeOk = stripeRenewalRejectedObserved(after);
+          // DrinkQuest: PAST_DUE alineado a Stripe + gracia de 7 días (ventana exacta) + beneficios del plan vigente.
+          const dq = await pollAccess(
+            it01BaseUrl,
+            fx.bar.accessToken,
+            (a) => predicatePastDueWithGraceDay0(a) && predicateRenewalGraceStarted(a, { plan: 'EXPLORER' }),
+            { timeoutMs: 180000, label: 'f01-past-due-grace' },
+          );
           const dqReq = requirePollOk(dq);
+          const graceAlign = evaluateStripeDrinkQuestAlignment({
+            stripeSub: after,
+            access: dq.access,
+            priceToPlan: PRICE_TO_PLAN,
+            expectedPlan: 'EXPLORER',
+          });
+          const graceOk = dqReq.ok === true && graceAlign.ok === true && stripeOk === true;
+          let recovery = null;
+          if (graceOk) {
+            // Recuperación desde gracia (misma suscripción): PM válido + pago efectivo → ACTIVE sin gracia.
+            const goodPm = await attachPaymentMethod(secret, fx.customer.id, PM_SUCCESS);
+            recordResource(manifest, { type: 'payment_method', id: goodPm.id, slot: 'renewal-grace-recover' });
+            saveManifest(manifest);
+            await stripeRequest(secret, 'POST', `/customers/${encodeURIComponent(fx.customer.id)}`, {
+              invoice_settings: { default_payment_method: goodPm.id },
+            });
+            await stripeRequest(secret, 'POST', `/subscriptions/${encodeURIComponent(fx.sub.id)}`, {
+              default_payment_method: goodPm.id,
+            });
+            const pay = await payOpenInvoices(secret, fx.sub.id);
+            const subPaid = await getSubWithLatestInvoice(secret, fx.sub.id);
+            const recStripeOk = stripeRecoveryObserved({ sub: subPaid, pay });
+            const recDq = await pollAccess(
+              it01BaseUrl,
+              fx.bar.accessToken,
+              (a) => predicateRecoveredPaidActive(a, { plan: 'EXPLORER' }),
+              { timeoutMs: 180000, label: 'e919-grace-recovered' },
+            );
+            const recDqReq = requirePollOk(recDq);
+            const recAlign = evaluateStripeDrinkQuestAlignment({
+              stripeSub: subPaid,
+              access: recDq.access,
+              priceToPlan: PRICE_TO_PLAN,
+              expectedPlan: 'EXPLORER',
+            });
+            recovery = {
+              pay,
+              statusAfterPay: subPaid?.status || null,
+              stripeOk: recStripeOk,
+              dqOk: recDqReq.ok === true && recAlign.ok === true,
+              accessRecovered: recDq.access,
+              alignment: recAlign,
+              waitedMs: recDq.waitedMs ?? null,
+              polls: recDq.polls ?? null,
+            };
+          }
+          const allStripe = stripeOk && (recovery ? recovery.stripeOk === true : false);
+          const allDq = graceOk && (recovery ? recovery.dqOk === true : false);
           return {
-            stripeVerified: stripeOk,
-            drinkquestVerified: dqReq.ok === true,
-            statusHint: dqReq.ok ? undefined : dqReq.statusHint,
+            stripeVerified: allStripe,
+            drinkquestVerified: allDq,
+            statusHint: allDq ? undefined : dqReq.statusHint || 'PENDING_STRICT_RENEWAL_GRACE_EVIDENCE',
             detail: {
               access: dq.access,
-              subStatus: after.json?.status || null,
+              subStatus: after?.status || null,
+              graceAlignment: graceAlign,
+              recovery,
+              timings: { graceStartWaitedMs: dq.waitedMs ?? null, graceStartPolls: dq.polls ?? null },
+              graceDays: E9_19_GRACE_DAYS,
+              day8Approved: false,
               appClockDay8: buildAppClockEnv(8 * 86400000),
               day8Limitation: 'LIM-APP-CLOCK-DAY8',
-              note: 'F01 exige PAST_DUE + gracia (subscriptionActive/QR); nunca TRIAL baseline',
+              note: 'F01/F02/F04 estricto: PAST_DUE + gracia exacta de 7 días con beneficios + recuperación; el vencimiento del día 8 (E9-T15/F03) NO queda aprobado',
             },
           };
         },
@@ -2265,8 +2453,11 @@ export async function runExecuteIntegral(env = process.env) {
 
     // Ventana Checkout única (TRIAL-02) — no duplica slots Test Clock.
     // E.9.11.5: sync-smoke selectivo no abre Checkout ni crea fixtures extra.
-    if (selectiveMode && selectSlotsEarly.length === 1 && selectSlotsEarly[0] === 'sync-smoke') {
-      info('checkout_window=SKIP (sync-smoke selective)');
+    // E.9.19: toda ejecución selectiva omite Checkout (crearía 3 BAR + sesiones extra) salvo opt-in explícito.
+    const skipCheckoutSelective =
+      selectiveMode && String(env.DRINKQUEST_IT_E9_10_INCLUDE_CHECKOUT || '') !== '1';
+    if (skipCheckoutSelective) {
+      info('checkout_window=SKIP (selective; set DRINKQUEST_IT_E9_10_INCLUDE_CHECKOUT=1 to include)');
       results.push({
         id: 'E9-T03..T08-checkout-window',
         status: 'SKIPPED_SELECTIVE_SYNC_SMOKE',
@@ -2280,9 +2471,9 @@ export async function runExecuteIntegral(env = process.env) {
 
     // Admin exception opcional
     const adminTok = String(env.DQ_IT01_ADMIN_TOKEN || '').trim();
-    const syncSmokeOnly = selectiveMode && selectSlotsEarly.length === 1 && selectSlotsEarly[0] === 'sync-smoke';
+    const syncSmokeOnly = selectiveMode && String(env.DRINKQUEST_IT_E9_10_INCLUDE_CHECKOUT || '') !== '1';
     if (syncSmokeOnly) {
-      info('admin_eligibility=SKIP (sync-smoke selective)');
+      info('admin_eligibility=SKIP (selective)');
     } else if (adminTok) {
       results.push({
         id: 'E9-T10-admin-exception',
@@ -2912,6 +3103,206 @@ export function offlineIntegralMain() {
       !/const cleaned = await cleanupManifestResources\(secret, manifest, \{ deleteClocks: true \}\);\s*saveManifest\(manifest\);\s*let barCleanup/.test(prodSrc),
   );
 
+  // --- E.9.19: predicados estrictos (rutas de fallo), 0 red ---
+  const mk = (over = {}, flags = {}) => ({
+    barId: 'b1',
+    status: 'ACTIVE',
+    plan: 'EXPLORER',
+    qrEnabled: true,
+    promoEnabled: false,
+    commercialState: 'PAID_ACTIVE',
+    graceStartedAt: null,
+    graceEndsAt: null,
+    cancelAtPeriodEnd: false,
+    pendingPlan: null,
+    access: { subscriptionActive: true, canGenerateQr: true, canUsePromotions: false, ...flags },
+    ...over,
+  });
+  const dayMs = 86_400_000;
+  const g0 = Date.parse('2027-02-01T00:00:00.000Z');
+  const grace = (days) => ({
+    graceStartedAt: new Date(g0).toISOString(),
+    graceEndsAt: new Date(g0 + days * dayMs).toISOString(),
+  });
+  // upgrade rechazado
+  ok('e919_upgrade_rejected_keeps_explorer', predicateUpgradeRejectedKeepsPlan(mk()));
+  ok(
+    'e919_upgrade_rejected_allows_pending_upgrade_state',
+    predicateUpgradeRejectedKeepsPlan(mk({ commercialState: 'UPGRADE_PENDING_PAYMENT', pendingPlan: 'LEGEND' })),
+  );
+  ok('e919_upgrade_rejected_rejects_applied_legend', !predicateUpgradeRejectedKeepsPlan(mk({ plan: 'LEGEND' }, { canUsePromotions: true })));
+  ok('e919_upgrade_rejected_rejects_legend_benefits_on_explorer', !predicateUpgradeRejectedKeepsPlan(mk({}, { canUsePromotions: true })));
+  ok('e919_upgrade_rejected_rejects_trial_baseline', !predicateUpgradeRejectedKeepsPlan(mk({ status: 'TRIAL' })));
+  ok('e919_upgrade_rejected_rejects_past_due', !predicateUpgradeRejectedKeepsPlan(mk({ status: 'PAST_DUE' })));
+  ok('e919_upgrade_rejected_rejects_other_pending_plan', !predicateUpgradeRejectedKeepsPlan(mk({ pendingPlan: 'INTERMEDIATE' })));
+  ok('e919_upgrade_rejected_requires_commercial_state', !predicateUpgradeRejectedKeepsPlan(mk({ commercialState: undefined })));
+  ok(
+    'e919_stripe_upgrade_bare_200_not_evidence',
+    !stripeUpgradeRejectedStrict({
+      upgradeHttp: 200,
+      upgradeBody: { status: 'active' },
+      priorPriceId: 'p_e',
+      priceAfter: 'p_e',
+      subStatusAfter: 'active',
+      isDeclineHttp: isExpectedChargeDeclineHttp,
+    }),
+  );
+  ok(
+    'e919_stripe_upgrade_402_keeps_price_active_ok',
+    stripeUpgradeRejectedStrict({
+      upgradeHttp: 402,
+      upgradeBody: { error: { type: 'card_error', code: 'card_declined' } },
+      priorPriceId: 'p_e',
+      priceAfter: 'p_e',
+      subStatusAfter: 'active',
+      isDeclineHttp: isExpectedChargeDeclineHttp,
+    }),
+  );
+  ok(
+    'e919_stripe_upgrade_402_but_sub_degraded_not_ok',
+    !stripeUpgradeRejectedStrict({
+      upgradeHttp: 402,
+      upgradeBody: { error: { type: 'card_error', code: 'card_declined' } },
+      priorPriceId: 'p_e',
+      priceAfter: 'p_e',
+      subStatusAfter: 'past_due',
+      isDeclineHttp: isExpectedChargeDeclineHttp,
+    }),
+  );
+  ok(
+    'e919_stripe_upgrade_price_changed_not_ok',
+    !stripeUpgradeRejectedStrict({
+      upgradeHttp: 402,
+      upgradeBody: { error: { type: 'card_error', code: 'card_declined' } },
+      priorPriceId: 'p_e',
+      priceAfter: 'p_l',
+      subStatusAfter: 'active',
+      isDeclineHttp: isExpectedChargeDeclineHttp,
+    }),
+  );
+  ok(
+    'e919_stripe_upgrade_pending_update_ok',
+    stripeUpgradeRejectedStrict({
+      upgradeHttp: 200,
+      upgradeBody: { pending_update: { expires_at: 1 } },
+      priorPriceId: 'p_e',
+      priceAfter: 'p_e',
+      subStatusAfter: 'active',
+      isDeclineHttp: isExpectedChargeDeclineHttp,
+    }),
+  );
+  // primer cobro rechazado
+  const firstReject = mk(
+    { status: 'PAST_DUE', qrEnabled: false, promoEnabled: false, commercialState: 'FIRST_PAYMENT_REJECTED' },
+    { subscriptionActive: false, canGenerateQr: false, canUsePromotions: false },
+  );
+  ok('e919_first_charge_rejected_no_access_no_grace', predicateFirstChargeRejectedNoPaidAccess(firstReject));
+  ok('e919_first_charge_rejects_grace_granted', !predicateFirstChargeRejectedNoPaidAccess({ ...firstReject, ...grace(7) }));
+  ok(
+    'e919_first_charge_rejects_paid_access_granted',
+    !predicateFirstChargeRejectedNoPaidAccess(mk({ status: 'PAST_DUE', commercialState: 'FIRST_PAYMENT_REJECTED' })),
+  );
+  ok('e919_first_charge_rejects_trial_and_active', !predicateFirstChargeRejectedNoPaidAccess(mk({ status: 'TRIAL' })) && !predicateFirstChargeRejectedNoPaidAccess(mk()));
+  ok(
+    'e919_first_charge_rejects_renewal_grace_state',
+    !predicateFirstChargeRejectedNoPaidAccess({ ...firstReject, commercialState: 'RENEWAL_GRACE' }),
+  );
+  const subWithInv = (sub, inv) => ({ id: 'sub_1', status: 'past_due', trial_end: 1000, ...sub, latest_invoice: inv });
+  const openInv = { id: 'in_1', status: 'open', billing_reason: 'subscription_cycle', attempt_count: 1, parent: { subscription_details: { subscription: 'sub_1' } } };
+  ok('e919_stripe_first_charge_rejected_observed', stripeFirstChargeRejectedObserved(subWithInv({}, openInv), { clockUnix: 2000 }));
+  ok('e919_stripe_first_charge_requires_trial_elapsed', !stripeFirstChargeRejectedObserved(subWithInv({ trial_end: 5000 }, openInv), { clockUnix: 2000 }));
+  ok('e919_stripe_first_charge_rejects_paid_invoice', !stripeFirstChargeRejectedObserved(subWithInv({}, { ...openInv, status: 'paid' }), { clockUnix: 2000 }));
+  ok('e919_stripe_first_charge_rejects_trialing_sub', !stripeFirstChargeRejectedObserved(subWithInv({ status: 'trialing' }, openInv), { clockUnix: 2000 }));
+  ok('e919_stripe_first_charge_rejects_unexpanded_invoice', !stripeFirstChargeRejectedObserved(subWithInv({}, 'in_1'), { clockUnix: 2000 }));
+  ok('e919_stripe_first_charge_rejects_foreign_invoice', !stripeFirstChargeRejectedObserved(subWithInv({}, { ...openInv, parent: { subscription_details: { subscription: 'sub_X' } } }), { clockUnix: 2000 }));
+  ok('e919_stripe_first_charge_rejects_zero_attempts', !stripeFirstChargeRejectedObserved(subWithInv({}, { ...openInv, attempt_count: 0 }), { clockUnix: 2000 }));
+  // renovación rechazada: inicio de gracia (NO día 8)
+  const graceAccess = mk({ status: 'PAST_DUE', commercialState: 'RENEWAL_GRACE', ...grace(7) });
+  ok('e919_renewal_grace_started_exact_7d', predicateRenewalGraceStarted(graceAccess, { plan: 'EXPLORER' }));
+  ok('e919_renewal_grace_rejects_6d', !predicateRenewalGraceStarted(mk({ status: 'PAST_DUE', commercialState: 'RENEWAL_GRACE', ...grace(6) })));
+  ok('e919_renewal_grace_rejects_8d', !predicateRenewalGraceStarted(mk({ status: 'PAST_DUE', commercialState: 'RENEWAL_GRACE', ...grace(8) })));
+  ok('e919_renewal_grace_rejects_missing_window', !predicateRenewalGraceStarted(mk({ status: 'PAST_DUE', commercialState: 'RENEWAL_GRACE' })));
+  ok('e919_renewal_grace_rejects_first_payment_state', !predicateRenewalGraceStarted({ ...graceAccess, commercialState: 'FIRST_PAYMENT_REJECTED' }));
+  ok('e919_renewal_grace_rejects_no_benefits', !predicateRenewalGraceStarted(mk({ status: 'PAST_DUE', commercialState: 'RENEWAL_GRACE', ...grace(7) }, { subscriptionActive: false, canGenerateQr: false })));
+  ok('e919_renewal_grace_rejects_promos_on_explorer', !predicateRenewalGraceStarted(mk({ status: 'PAST_DUE', commercialState: 'RENEWAL_GRACE', ...grace(7) }, { canUsePromotions: true })));
+  const day8Expired = mk(
+    { status: 'PAST_DUE', commercialState: 'GRACE_EXPIRED', ...grace(7) },
+    { subscriptionActive: false, canGenerateQr: false, canUsePromotions: false },
+  );
+  ok('e919_grace_start_predicate_does_not_approve_day8_expiry', !predicateRenewalGraceStarted(day8Expired));
+  ok('e919_stripe_renewal_rejected_observed', stripeRenewalRejectedObserved(subWithInv({}, openInv)));
+  ok('e919_stripe_renewal_rejects_active_sub', !stripeRenewalRejectedObserved(subWithInv({ status: 'active' }, openInv)));
+  ok('e919_stripe_renewal_rejects_non_cycle_invoice', !stripeRenewalRejectedObserved(subWithInv({}, { ...openInv, billing_reason: 'subscription_update' })));
+  // recuperación por pago
+  ok('e919_recovery_restores_paid_active', predicateRecoveredPaidActive(mk(), { plan: 'EXPLORER' }));
+  ok('e919_recovery_rejects_residual_grace', !predicateRecoveredPaidActive(mk({ ...grace(7) })));
+  ok('e919_recovery_rejects_past_due_still', !predicateRecoveredPaidActive(mk({ status: 'PAST_DUE' })));
+  ok('e919_recovery_rejects_wrong_commercial_state', !predicateRecoveredPaidActive(mk({ commercialState: 'RENEWAL_GRACE' })));
+  ok('e919_recovery_rejects_benefits_not_restored', !predicateRecoveredPaidActive(mk({}, { canGenerateQr: false })));
+  ok('e919_recovery_rejects_pending_plan', !predicateRecoveredPaidActive(mk({ pendingPlan: 'LEGEND' })));
+  ok('e919_stripe_recovery_requires_effective_payment', stripeRecoveryObserved({ sub: { status: 'active' }, pay: { paid: 1, errors: [] } }));
+  ok('e919_stripe_recovery_rejects_no_payment_even_if_active', !stripeRecoveryObserved({ sub: { status: 'active' }, pay: { paid: 0, errors: [] } }));
+  ok('e919_stripe_recovery_rejects_trialing', !stripeRecoveryObserved({ sub: { status: 'trialing' }, pay: { paid: 1, errors: [] } }));
+  ok('e919_stripe_recovery_rejects_pay_errors', !stripeRecoveryObserved({ sub: { status: 'active' }, pay: { paid: 1, errors: [{ id: 'in_x' }] } }));
+  // coincidencia Stripe↔DrinkQuest
+  const alignSub = { id: 'sub_1', status: 'active', items: { data: [{ price: { id: EXPECTED_PRICES.EXPLORER.id } }] } };
+  ok(
+    'e919_alignment_ok',
+    evaluateStripeDrinkQuestAlignment({ stripeSub: alignSub, access: mk(), priceToPlan: PRICE_TO_PLAN, expectedPlan: 'EXPLORER' }).ok,
+  );
+  ok(
+    'e919_alignment_detects_plan_drift',
+    !evaluateStripeDrinkQuestAlignment({ stripeSub: alignSub, access: mk({ plan: 'LEGEND' }), priceToPlan: PRICE_TO_PLAN, expectedPlan: 'EXPLORER' }).ok,
+  );
+  ok(
+    'e919_alignment_detects_status_drift',
+    !evaluateStripeDrinkQuestAlignment({ stripeSub: { ...alignSub, status: 'past_due' }, access: mk(), priceToPlan: PRICE_TO_PLAN, expectedPlan: 'EXPLORER' }).ok,
+  );
+  // permisos y selección
+  ok('e919_perm_probe_404_is_granted', classifyStripePermissionProbe(404, { error: { code: 'resource_missing' } }) === 'granted');
+  ok('e919_perm_probe_403_is_missing', classifyStripePermissionProbe(403, { error: { type: 'permission_error' } }) === 'missing');
+  ok('e919_perm_probe_401_is_credentials', classifyStripePermissionProbe(401, {}) === 'credentials_invalid');
+  ok('e919_perm_probe_500_unexpected', classifyStripePermissionProbe(500, {}) === 'unexpected');
+  ok(
+    'e919_perm_probe_writes_only_target_nonexistent_ids',
+    E9_19_PERMISSION_PROBES.filter((p) => p.method === 'POST').every((p) => p.path.includes('e919_permission_probe')) &&
+      E9_19_PERMISSION_PROBES.some((p) => p.id === 'invoices_write') &&
+      E9_19_PERMISSION_PROBES.filter((p) => p.method !== 'GET' && p.method !== 'POST').length === 0,
+  );
+  const e919Sel = parseSelectSlots('e919') || [];
+  ok(
+    'e919_selection_is_exactly_three_failure_slots',
+    e919Sel.length === 3 &&
+      E9_19_SLOTS.every((s) => e919Sel.includes(s)) &&
+      !e919Sel.includes('sync-smoke') &&
+      !e919Sel.includes('upgrade-ok'),
+  );
+  ok(
+    'e919_mode_wires_slots_and_skips_checkout',
+    selfSrc.includes("mode === 'execute-" + "e9-19'") &&
+      selfSrc.includes('SELECT_SLOTS = E9_19_' + 'SLOTS.join') &&
+      prodSrc.includes('skipCheckoutSelective') &&
+      prodSrc.includes("INCLUDE_CHECKOUT || '') !== '1'"),
+  );
+  ok(
+    'e919_slots_use_strict_predicates_not_loose',
+    prodSrc.includes('predicateFirstChargeRejectedNoPaidAccess(a)') &&
+      prodSrc.includes('predicateUpgradeRejectedKeepsPlan(a,') &&
+      prodSrc.includes('predicateRenewalGraceStarted(a,') &&
+      prodSrc.includes('predicateRecoveredPaidActive(a,') &&
+      !prodSrc.includes("a.status === 'SUSPENDED' ||"),
+  );
+  ok(
+    'e919_permissions_probe_wired',
+    selfSrc.includes("mode === 'e9-19-permissions-" + "probe'") && prodSrc.includes('E9_19_PERMISSION_PROBES'),
+  );
+  ok(
+    'e919_day8_never_approved',
+    prodSrc.includes('day8Approved: false') &&
+      prodSrc.includes("id: 'E9-T15/F03-grace-day8'") &&
+      prodSrc.includes("status: 'REQUIRES_APP_CLOCK_DEPLOY'"),
+  );
+
   if (failed) {
     console.error(`[e9.10.2-integral] FAIL count=${failed}`);
     process.exit(1);
@@ -3082,6 +3473,42 @@ async function main() {
     }
     info('execute_sync_smoke=1 slots=sync-smoke cleanup_default=1 http200_is_not_sync_proof=1');
     await runExecuteIntegral(process.env);
+    return;
+  }
+  if (mode === 'execute-e9-19') {
+    // E.9.19: rutas de fallo agrupadas en UNA ventana. NO incluye sync-smoke ni upgrade-ok (ya con evidencia válida).
+    process.env.DRINKQUEST_IT_E9_10_SELECT_SLOTS = E9_19_SLOTS.join(',');
+    process.env.DRINKQUEST_IT_E9_10_INCLUDE_CHECKOUT = '';
+    process.env.DRINKQUEST_IT_E9_10_SKIP_WEBHOOK_PROBES = '1';
+    if (String(process.env.DRINKQUEST_IT_STRIPE_E9_CLEANUP || '') === '') {
+      process.env.DRINKQUEST_IT_STRIPE_E9_CLEANUP = '1';
+    }
+    info(`execute_e9_19=1 slots=${E9_19_SLOTS.join(',')} cleanup_default=1 checkout=SKIP day8=NOT_APPROVED http200_is_not_evidence=1`);
+    await runExecuteIntegral(process.env);
+    return;
+  }
+  if (mode === 'e9-19-permissions-probe') {
+    // Preflight de permisos de la clave Stripe ACTUAL. Solo GET + POST sobre ids INEXISTENTES (404=concedido,
+    // 403=falta). No crea ni modifica recursos; no amplía permisos; no imprime secretos.
+    const secret = String(process.env.DQ_IT_STRIPE_SECRET_KEY || process.env.STRIPE_SECRET_KEY || '').trim();
+    if (!secret) throw new Error('DQ_IT_STRIPE_SECRET_KEY_missing');
+    classifyStripeIntegrationKey(secret);
+    await pinAccount(secret);
+    const rows = [];
+    for (const probe of E9_19_PERMISSION_PROBES) {
+      const res = await stripeRequest(secret, probe.method, probe.path, probe.fields);
+      const cls = classifyStripePermissionProbe(res.status, res.json);
+      const granted = probe.method === 'GET' ? res.status === 200 : cls === 'granted';
+      rows.push({ id: probe.id, permission: probe.permission, method: probe.method, http: res.status, classification: cls, granted });
+    }
+    const missing = rows.filter((r) => !r.granted);
+    console.log(JSON.stringify({ phase: 'e9.19', probes: rows, missing: missing.map((r) => r.permission), mutations: 0 }, null, 2));
+    if (missing.length > 0) {
+      info(`E9_19_PERMISSIONS=INSUFFICIENT missing=${missing.map((r) => r.permission).join(',')} (no se amplían permisos automáticamente)`);
+      process.exitCode = 1;
+      return;
+    }
+    info('E9_19_PERMISSIONS=SUFFICIENT');
     return;
   }
   if (mode === 'audit-webhook-history-ro') {

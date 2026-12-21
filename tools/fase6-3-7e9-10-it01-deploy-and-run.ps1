@@ -10,10 +10,13 @@
     deploy-it01-only     : despliega UNICAMENTE IT-01 al SHA autorizado (consumiendo env Stripe existente; IT-02 intacto).
     revalidation-execute : ejecuta revalidacion comercial definitiva E.9.10 + cleanup + confirmacion RO webhooks DISABLED.
     sync-smoke-execute   : prueba selectiva E9-SYNC-SMOKE (1 slot) con STEP 2b RO fail-closed, timeout y cleanup por runId exacto.
+    e9-19-preflight      : E.9.19 - validaciones previas SOLO LECTURA (SHA/health/workers/gracia/permisos Stripe/fixtures); 0 recursos.
+    e9-19-execute        : E.9.19 - slots upgrade-fail + first-charge-fail + renewal-grace en UNA ventana del webhook E9
+                           (sin sync-smoke, sin upgrade-ok, sin Checkout), con validaciones previas/posteriores y cleanup ordenado.
     restore-render-it01  : restauracion efectiva de banderas temporales en Render IT-01 + confirmacion RO webhooks DISABLED.
 #>
 param(
-  [ValidateSet('offline', 'predeploy-ro', 'deploy-it01-only', 'revalidation-execute', 'sync-smoke-execute', 'restore-render-it01')]
+  [ValidateSet('offline', 'predeploy-ro', 'deploy-it01-only', 'revalidation-execute', 'sync-smoke-execute', 'e9-19-preflight', 'e9-19-execute', 'restore-render-it01')]
   [string]$Mode = 'offline'
 )
 
@@ -68,6 +71,7 @@ $WorkerDisableKeys = @(
   'DRINKQUEST_IT_DISABLE_SUBSCRIPTION_CANCELLATION_WORKER'
 )
 $WriteGateVars = @(
+  'DRINKQUEST_IT_E9_19_AUTHORIZED',
   'DRINKQUEST_IT_E9_10_DEPLOY_IT01_AUTHORIZED',
   'DRINKQUEST_IT_STRIPE_E9_10_REVALIDATE_AUTHORIZED',
   'DRINKQUEST_IT_E9_10_INTEGRAL_AUTHORIZED',
@@ -975,6 +979,121 @@ function Invoke-E910RevalidationFlow {
   })
 }
 
+# ---------- E.9.19 helpers (puros / solo lectura) ----------
+function Invoke-GitRoE919 {
+  param([string]$Repo, [string[]]$GitArgs)
+  $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    $o = & git -C $Repo --no-optional-locks @GitArgs 2>$null | Out-String
+    $c = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $prev }
+  return @{ code = $c; out = $o.Trim() }
+}
+
+# El backend desplegado (SHA objetivo) debe ser identico al del worktree: HEAD puede tener commits ADICIONALES
+# solo si NO tocan src/, prisma/ ni package*.json (p.ej. tooling/docs). Worktree limpio y HEAD == SHA de tooling pinneado.
+function Test-E919WorktreeBackendIdentical {
+  param([string]$Repo, [string]$DeployedSha, [string]$ExpectedToolSha)
+  $r = [ordered]@{ ok = $false; head = $null; failures = @() }
+  $head = Invoke-GitRoE919 $Repo @('rev-parse', 'HEAD')
+  if ($head.code -ne 0) { $r.failures += 'head_unreadable'; return $r }
+  $r.head = $head.out
+  if ($head.out -ne $ExpectedToolSha) { $r.failures += 'head_not_expected_tool_sha' }
+  $anc = Invoke-GitRoE919 $Repo @('merge-base', '--is-ancestor', $DeployedSha, $head.out)
+  if ($anc.code -ne 0) { $r.failures += 'deployed_sha_not_ancestor' }
+  else {
+    $diff = Invoke-GitRoE919 $Repo @('diff', '--name-only', $DeployedSha, $head.out, '--', 'src', 'prisma', 'package.json', 'package-lock.json')
+    if ($diff.code -ne 0) { $r.failures += 'backend_diff_unreadable' }
+    elseif (-not [string]::IsNullOrEmpty($diff.out)) { $r.failures += 'backend_differs_from_deployed' }
+  }
+  $st = Invoke-GitRoE919 $Repo @('status', '--porcelain')
+  if ($st.code -ne 0 -or -not [string]::IsNullOrEmpty($st.out)) { $r.failures += 'worktree_dirty' }
+  $r.ok = (@($r.failures).Count -eq 0)
+  return $r
+}
+
+# Politica comercial: gracia de 7 dias. Env IT-01 ausente = default 7; cualquier otro valor invalida la prueba.
+function Test-E919GraceDays($EnvMap) {
+  if (-not $EnvMap.ContainsKey('BAR_GRACE_DAYS')) { return $true }
+  $v = [string]$EnvMap['BAR_GRACE_DAYS']
+  return ([string]::IsNullOrWhiteSpace($v) -or $v.Trim() -eq '7')
+}
+
+function Invoke-E919PreflightRO {
+  param([string]$TargetSha, [string]$ToolSha)
+  $wt = Test-E919WorktreeBackendIdentical -Repo (Get-Location).Path -DeployedSha $TargetSha -ExpectedToolSha $ToolSha
+  Write-Safe "E9_19_WORKTREE head=$($wt.head) ok=$($wt.ok) failures=$(@($wt.failures) -join ',')"
+  if (-not $wt.ok) { throw ('e9_19_worktree_precondition_failed: ' + (@($wt.failures) -join ',')) }
+
+  $sha1 = Get-LiveCommitSha $It01.Id
+  $sha2 = Get-LiveCommitSha $It02.Id
+  Write-Safe "E9_19_LIVE_SHA it01=$sha1 it02=$sha2"
+  if ($sha1 -ne $TargetSha) { throw "it01_not_at_target_sha got=$sha1 expected=$TargetSha" }
+  if ($sha2 -ne $PinnedIt02Sha) { throw "it02_sha_drift got=$sha2" }
+  $prod = Assert-RenderAutoDeployAndProdSafeRO
+  Assert-ServiceHealth $It01.Health 'it01_pre_run'
+  Assert-ServiceHealth $It02.Health 'it02_pre_run'
+
+  $env1 = Get-RenderEnvMap $It01.Id
+  Assert-WorkersDisabled $env1 'it01'
+  if (-not (Test-E919GraceDays $env1)) { throw 'it01_bar_grace_days_not_7 (la validacion de gracia exige 7 dias)' }
+  Write-Safe 'E9_19_IT01_GRACE_DAYS=7_OR_DEFAULT'
+  if ($env1.ContainsKey('BAR_HARD_DELETE_ALLOW_STRIPE_LINKED') -and -not [string]::IsNullOrWhiteSpace([string]$env1['BAR_HARD_DELETE_ALLOW_STRIPE_LINKED'])) {
+    throw 'it01_hard_delete_override_present'
+  }
+  Invoke-StripeWebhooksDisabledCheck
+
+  # Permisos Stripe (probes sobre ids inexistentes: 0 mutaciones; no se amplian permisos).
+  $permExit = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'e9-19-permissions-probe' -TimeoutSec 120
+  if ($permExit -ne 0) { throw "e9_19_stripe_permissions_insufficient exit_code=$permExit (no se amplian permisos automaticamente)" }
+
+  $env:DRINKQUEST_IT_E9_PREFLIGHT_RUN_ID = 'preflight01'
+  $pfExit = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'preflight-fixtures'
+  if ($pfExit -ne 0) { throw "fixture_preflight_failed exit_code=$pfExit" }
+  return @{ ProdSha = [string]$prod.ProdSha; ProdId = [string]$prod.ProdId }
+}
+
+function Assert-E919Offline {
+  # 0 red: valida las reglas de worktree/gracia con repos temporales y confirma el cableado del modo.
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('e919-ps1-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+  New-Item -ItemType Directory -Path $tmp | Out-Null
+  try {
+    function G919 { & git -C $tmp -c user.name=t -c user.email=t@t.invalid -c commit.gpgsign=false @args 2>&1 | Out-Null }
+    G919 init -q
+    New-Item -ItemType Directory -Path (Join-Path $tmp 'src') | Out-Null
+    Set-Content -Path (Join-Path $tmp 'src\a.ts') -Value 'a'
+    Set-Content -Path (Join-Path $tmp 'package.json') -Value '{}'
+    G919 add -A; G919 commit -q -m deployed
+    $dep = (& git -C $tmp rev-parse HEAD).Trim()
+    New-Item -ItemType Directory -Path (Join-Path $tmp 'tools') | Out-Null
+    Set-Content -Path (Join-Path $tmp 'tools\t.mjs') -Value 'x'
+    G919 add -A; G919 commit -q -m tooling-only
+    $tool = (& git -C $tmp rev-parse HEAD).Trim()
+    $ok1 = Test-E919WorktreeBackendIdentical -Repo $tmp -DeployedSha $dep -ExpectedToolSha $tool
+    if (-not $ok1.ok) { throw 'e9_19_offline_tooling_only_extra_commit_should_pass' }
+    $bad1 = Test-E919WorktreeBackendIdentical -Repo $tmp -DeployedSha $dep -ExpectedToolSha $dep
+    if ($bad1.ok -or (@($bad1.failures) -notcontains 'head_not_expected_tool_sha')) { throw 'e9_19_offline_wrong_tool_sha_should_fail' }
+    $bad2 = Test-E919WorktreeBackendIdentical -Repo $tmp -DeployedSha ('1' * 40) -ExpectedToolSha $tool
+    if ($bad2.ok -or (@($bad2.failures) -notcontains 'deployed_sha_not_ancestor')) { throw 'e9_19_offline_non_ancestor_should_fail' }
+    Set-Content -Path (Join-Path $tmp 'dirty.txt') -Value 'x'
+    $bad3 = Test-E919WorktreeBackendIdentical -Repo $tmp -DeployedSha $dep -ExpectedToolSha $tool
+    if ($bad3.ok -or (@($bad3.failures) -notcontains 'worktree_dirty')) { throw 'e9_19_offline_dirty_should_fail' }
+    Remove-Item (Join-Path $tmp 'dirty.txt')
+    Set-Content -Path (Join-Path $tmp 'src\a.ts') -Value 'changed'
+    G919 add -A; G919 commit -q -m src-change
+    $srcHead = (& git -C $tmp rev-parse HEAD).Trim()
+    $bad4 = Test-E919WorktreeBackendIdentical -Repo $tmp -DeployedSha $dep -ExpectedToolSha $srcHead
+    if ($bad4.ok -or (@($bad4.failures) -notcontains 'backend_differs_from_deployed')) { throw 'e9_19_offline_src_change_should_fail' }
+  } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+  if (-not (Test-E919GraceDays @{})) { throw 'e9_19_offline_grace_default_should_pass' }
+  if (-not (Test-E919GraceDays @{ BAR_GRACE_DAYS = '7' })) { throw 'e9_19_offline_grace_7_should_pass' }
+  if (Test-E919GraceDays @{ BAR_GRACE_DAYS = '1' }) { throw 'e9_19_offline_grace_1_should_fail' }
+  $self = Get-Content -Raw -LiteralPath $PSCommandPath
+  if ($self -notmatch ("-Mode 'execute-" + "e9-19'")) { throw 'e9_19_offline_mode_not_wired' }
+  if ($self -notmatch ("-Mode 'e9-19-permissions-" + "probe'")) { throw 'e9_19_offline_permission_probe_not_wired' }
+  Write-Safe 'OFFLINE_E9_19_WORKTREE_AND_GRACE_RULES=PASS'
+}
+
 function Assert-NoPriorTempAuth {
   $leaked = @()
   foreach ($n in $TempAuthVars) {
@@ -1612,6 +1731,7 @@ if ($Mode -eq 'offline') {
 
   Assert-HttpCompatOffline
   Assert-StageAuthIsolationOffline
+  Assert-E919Offline
   node .\tools\fase6-3-7e9-10-final-revalidation.mjs offline
   if ($LASTEXITCODE -ne 0) { throw 'e9_10_node_offline_failed' }
   node .\tools\fase6-3-7e9-10-2-integral.mjs offline
@@ -1905,6 +2025,109 @@ if ($Mode -eq 'sync-smoke-execute') {
   if ($null -eq $outcome -or -not (Test-HasProp -Obj $outcome -Name 'ExitCode')) {
     throw 'sync_smoke_outcome_invalid'
   }
+  exit ([int]$outcome.ExitCode)
+}
+
+# ---------- E9-19-PREFLIGHT (solo lectura; 0 recursos; sin webhook) ----------
+if ($Mode -eq 'e9-19-preflight') {
+  Write-Safe 'mode=e9-19-preflight (READ_ONLY; 0 recursos; webhook NO se habilita)'
+  Assert-NoPriorTempAuth
+  if ([string]::IsNullOrWhiteSpace([string]$env:RENDER_API_KEY)) { throw 'RENDER_API_KEY_missing' }
+  if ([string]::IsNullOrWhiteSpace([string]$env:DQ_IT_STRIPE_SECRET_KEY)) { throw 'DQ_IT_STRIPE_SECRET_KEY_missing' }
+  $tgt = [string]$env:DRINKQUEST_IT_E9_TARGET_SHA_IT01
+  $tool = [string]$env:DRINKQUEST_IT_E9_19_TOOL_SHA
+  if ($tgt -notmatch '^[0-9a-f]{40}$') { throw 'DRINKQUEST_IT_E9_TARGET_SHA_IT01_must_be_40_hex' }
+  if ($tool -notmatch '^[0-9a-f]{40}$') { throw 'DRINKQUEST_IT_E9_19_TOOL_SHA_must_be_40_hex' }
+  try {
+    [void](Invoke-E919PreflightRO -TargetSha $tgt -ToolSha $tool)
+    Write-Safe 'E9_19_PREFLIGHT_RO=PASS'
+  } finally { Clear-E910Auth -Quiet }
+  exit 0
+}
+
+# ---------- E9-19-EXECUTE ----------
+if ($Mode -eq 'e9-19-execute') {
+  Write-Safe 'mode=e9-19-execute (slots: upgrade-fail, first-charge-fail, renewal-grace; 1 ventana webhook; sin Checkout; dia 8 NO aprobado)'
+  if ([string]$env:DRINKQUEST_IT_E9_19_AUTHORIZED -ne '1') { Clear-E910Auth; throw 'e9_19_not_authorized (set DRINKQUEST_IT_E9_19_AUTHORIZED=1)' }
+  $runsRootPath = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path '..\backups\fase6-3-7e9-runs'))
+  $targetShaLive = [string]$env:DRINKQUEST_IT_E9_TARGET_SHA_IT01
+  $toolSha = [string]$env:DRINKQUEST_IT_E9_19_TOOL_SHA
+  if ($targetShaLive -notmatch '^[0-9a-f]{40}$') { Clear-E910Auth; throw 'DRINKQUEST_IT_E9_TARGET_SHA_IT01_must_be_40_hex' }
+  if ($toolSha -notmatch '^[0-9a-f]{40}$') { Clear-E910Auth; throw 'DRINKQUEST_IT_E9_19_TOOL_SHA_must_be_40_hex' }
+  $e919TimeoutSec = 3000
+  $script:E919ProdShaPre = ''
+  $script:E919ProdIdPre = ''
+
+  $outcome = Select-E910RevalidationOutcome -Raw @(Invoke-E910RevalidationFlow -RunsRoot $runsRootPath `
+    -PrecheckAction {
+      $pre = Invoke-E919PreflightRO -TargetSha $targetShaLive -ToolSha $toolSha
+      $script:E919ProdShaPre = [string]$pre.ProdSha
+      $script:E919ProdIdPre = [string]$pre.ProdId
+    } `
+    -FixturePreflightAction {
+      $env:DRINKQUEST_IT_E9_PREFLIGHT_RUN_ID = 'preflight01'
+      $pfExit = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'preflight-fixtures'
+      if ($pfExit -ne 0) { throw "fixture_preflight_failed exit_code=$pfExit" }
+    } `
+    -EnableWebhookAction {
+      Write-Safe "MANUAL: habilitar SOLO webhook E9 $AuthorizedE9WebhookId en Stripe Dashboard (ventana unica E.9.19)"
+      Write-Safe 'MANUAL: webhook Sandbox->produccion debe seguir DISABLED'
+      Write-Safe 'MANUAL: HTTP 200 de Stripe/DrinkQuest NO es evidencia; se exigen predicados Stripe + DrinkQuest'
+      Write-Host 'Presione Enter tras habilitar SOLO el webhook E9...'
+      [void][System.Console]::ReadLine()
+    } `
+    -WebhookEnabledRoAction {
+      Invoke-StripeWebhookEnabledCheck
+    } `
+    -ExecuteIntegralAction {
+      param($rc)
+      $rc.code = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'execute-e9-19' -TimeoutSec $e919TimeoutSec
+    } `
+    -ResumeCleanupAction {
+      param($rid, $rc)
+      Write-Safe "cleanup_exact_run_id=$rid"
+      $rc.code = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'resume-cleanup' -TimeoutSec 900
+    } `
+    -DisableWebhookAction {
+      Write-Safe "MANUAL: deshabilitar webhook E9 $AuthorizedE9WebhookId en Stripe Dashboard"
+      Write-Host 'Presione Enter tras deshabilitar el webhook E9...'
+      [void][System.Console]::ReadLine()
+    } `
+    -PostWebhookRoAction {
+      Invoke-StripeWebhooksDisabledCheck
+    } `
+    -PostHealthAction {
+      Assert-ServiceHealth $It01.Health 'it01_post_run'
+      Assert-ServiceHealth $It02.Health 'it02_post_run'
+      Assert-ServiceHealth $Prod.Health 'prod_post_run'
+      if ((Get-LiveCommitSha $It01.Id) -ne $targetShaLive) { throw 'it01_sha_changed_during_window' }
+      if ((Get-LiveCommitSha $It02.Id) -ne $PinnedIt02Sha) { throw 'it02_sha_changed_during_window' }
+      Assert-WorkersDisabled (Get-RenderEnvMap $It01.Id) 'it01_post_run'
+      if (-not [string]::IsNullOrWhiteSpace($script:E919ProdIdPre)) {
+        $prodPost = Get-LiveCommitSha $script:E919ProdIdPre
+        if ($prodPost -ne $script:E919ProdShaPre) { throw 'prod_sha_changed_during_window' }
+      }
+      Write-Safe 'E9_19_POST_RO=PASS (health x3, SHAs it01/it02/prod, workers off)'
+    } `
+    -LoadResultsAction {
+      param($rid)
+      if ([string]::IsNullOrWhiteSpace([string]$rid)) { return $null }
+      # Verificacion RO posterior sobre el runId exacto (inventario residual); no muta nada.
+      if ([string]$rid -match '^[0-9a-fA-F]{6,32}$') {
+        $null = Invoke-WithStageEnv -Stage 'RO' -ClearNames $WriteGateVars -SetMap @{ E9_10_RUN_ID = [string]$rid; DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID = [string]$rid } -Action {
+          $invExit = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'inventory-residual' -TimeoutSec 300
+          Write-Safe "E9_19_POST_INVENTORY_EXIT=$invExit"
+        }
+      }
+      $p = Join-Path $runsRootPath (Join-Path $rid 'e9-10-2-integral-results.json')
+      if (-not (Test-Path $p)) { return $null }
+      return (Get-Content -Raw $p | ConvertFrom-Json)
+    })
+  if ($null -eq $outcome -or -not (Test-HasProp -Obj $outcome -Name 'ExitCode')) {
+    throw 'e9_19_outcome_invalid'
+  }
+  Write-Safe "E9_19_STATUS=$($outcome.Status) exit_code=$($outcome.ExitCode) run_id=$($outcome.ExactRunId) (dia 8 NO aprobado; ver E9-T15/F03)"
+  Clear-E910Auth -Quiet
   exit ([int]$outcome.ExitCode)
 }
 

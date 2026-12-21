@@ -140,6 +140,184 @@ export function stripeUpgradeDeclineKeptPrior({
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// E.9.19 — predicados estrictos para upgrade rechazado, primer cobro rechazado,
+// renovación rechazada (inicio de gracia) y recuperación por pago. Puro, 0 red.
+// Un HTTP 200/402 NUNCA basta: se exige el estado Stripe Y el estado/beneficios DrinkQuest.
+// ---------------------------------------------------------------------------
+
+export const E9_19_GRACE_DAYS = 7;
+const E9_19_DAY_MS = 86_400_000;
+
+function accessFlags(access) {
+  return access && typeof access === 'object' && access.access && typeof access.access === 'object'
+    ? access.access
+    : {};
+}
+
+function graceWindowMs(access) {
+  const s = Date.parse(String(access?.graceStartedAt ?? ''));
+  const e = Date.parse(String(access?.graceEndsAt ?? ''));
+  if (!Number.isFinite(s) || !Number.isFinite(e)) return null;
+  return e - s;
+}
+
+function planAllowsPromotionsForE919(plan) {
+  return plan === 'INTERMEDIATE' || plan === 'LEGEND';
+}
+
+/**
+ * Upgrade rechazado: DrinkQuest conserva el plan anterior ACTIVE con SUS beneficios
+ * (nunca los del plan rechazado). commercialState puede ser PAID_ACTIVE o
+ * UPGRADE_PENDING_PAYMENT (pending upgrade local), pero el plan efectivo no cambia.
+ */
+export function predicateUpgradeRejectedKeepsPlan(access, { priorPlan = 'EXPLORER', rejectedPlan = 'LEGEND' } = {}) {
+  if (!access || access.status !== 'ACTIVE') return false;
+  if (access.plan !== priorPlan || access.plan === rejectedPlan) return false;
+  const f = accessFlags(access);
+  if (f.subscriptionActive !== true || f.canGenerateQr !== true) return false;
+  const promos = planAllowsPromotionsForE919(priorPlan);
+  if (f.canUsePromotions !== promos) return false;
+  if (access.qrEnabled !== true) return false;
+  if (access.promoEnabled === true && !promos) return false;
+  if (!['PAID_ACTIVE', 'UPGRADE_PENDING_PAYMENT'].includes(String(access.commercialState || ''))) return false;
+  if (access.pendingPlan != null && access.pendingPlan !== rejectedPlan) return false;
+  return true;
+}
+
+/**
+ * Primer cobro rechazado (post-trial): PAST_DUE SIN gracia y SIN beneficios pagados.
+ * TRIAL-06: el primer cobro fallido no otorga gracia de 7 días.
+ */
+export function predicateFirstChargeRejectedNoPaidAccess(access) {
+  if (!access || access.status !== 'PAST_DUE') return false;
+  const f = accessFlags(access);
+  if (f.subscriptionActive !== false || f.canGenerateQr !== false || f.canUsePromotions !== false) return false;
+  if (access.qrEnabled === true || access.promoEnabled === true) return false;
+  if (access.commercialState !== 'FIRST_PAYMENT_REJECTED') return false;
+  if (access.graceStartedAt != null || access.graceEndsAt != null) return false;
+  return true;
+}
+
+/**
+ * Renovación rechazada (suscripción previamente pagada): PAST_DUE + gracia de N días
+ * (default 7) con beneficios del plan vigente. Solo prueba el INICIO de la gracia:
+ * NO prueba el vencimiento del día 8 (E9-T15/F03).
+ */
+export function predicateRenewalGraceStarted(access, { plan = 'EXPLORER', graceDays = E9_19_GRACE_DAYS } = {}) {
+  if (!access || access.status !== 'PAST_DUE' || access.plan !== plan) return false;
+  const f = accessFlags(access);
+  if (f.subscriptionActive !== true || f.canGenerateQr !== true) return false;
+  if (f.canUsePromotions !== planAllowsPromotionsForE919(plan)) return false;
+  if (access.commercialState !== 'RENEWAL_GRACE') return false;
+  const win = graceWindowMs(access);
+  if (win == null) return false;
+  return Math.abs(win - graceDays * E9_19_DAY_MS) <= 1000;
+}
+
+/** Recuperación por pago: ACTIVE pagado, sin gracia, sin pendientes, beneficios del plan restaurados. */
+export function predicateRecoveredPaidActive(access, { plan = 'EXPLORER' } = {}) {
+  if (!access || access.status !== 'ACTIVE' || access.plan !== plan) return false;
+  const f = accessFlags(access);
+  if (f.subscriptionActive !== true || f.canGenerateQr !== true) return false;
+  if (f.canUsePromotions !== planAllowsPromotionsForE919(plan)) return false;
+  if (access.commercialState !== 'PAID_ACTIVE') return false;
+  if (access.graceStartedAt != null || access.graceEndsAt != null) return false;
+  if (access.pendingPlan != null || access.cancelAtPeriodEnd === true) return false;
+  return true;
+}
+
+function invoiceOf(sub) {
+  const li = sub?.latest_invoice;
+  return li && typeof li === 'object' ? li : null;
+}
+
+function invoiceBelongsToSub(invoice, sub) {
+  const sid = resolveInvoiceSubscriptionId(invoice);
+  return Boolean(sid && sub?.id && sid === sub.id);
+}
+
+/**
+ * Stripe: primer cobro post-trial rechazado. Exige trial vencido (trial_end <= reloj),
+ * sub past_due/unpaid y factura abierta con intento fallido (billing_reason=subscription_cycle).
+ */
+export function stripeFirstChargeRejectedObserved(sub, { clockUnix = null } = {}) {
+  const inv = invoiceOf(sub);
+  if (!sub || !inv) return false;
+  if (!['past_due', 'unpaid'].includes(String(sub.status || ''))) return false;
+  if (clockUnix != null && Number.isFinite(sub.trial_end) && sub.trial_end > clockUnix) return false;
+  return (
+    invoiceBelongsToSub(inv, sub) &&
+    inv.status === 'open' &&
+    inv.billing_reason === 'subscription_cycle' &&
+    Number(inv.attempt_count) >= 1
+  );
+}
+
+/** Stripe: renovación rechazada de sub previamente pagada (past_due + factura open subscription_cycle). */
+export function stripeRenewalRejectedObserved(sub) {
+  const inv = invoiceOf(sub);
+  if (!sub || !inv) return false;
+  if (sub.status !== 'past_due') return false;
+  return (
+    invoiceBelongsToSub(inv, sub) &&
+    inv.status === 'open' &&
+    inv.billing_reason === 'subscription_cycle' &&
+    Number(inv.attempt_count) >= 1
+  );
+}
+
+/** Stripe: recuperación efectiva = pago aceptado (pay.paid>=1, sin errores) y sub ACTIVE (no trialing). */
+export function stripeRecoveryObserved({ sub, pay }) {
+  if (!sub || sub.status !== 'active') return false;
+  if (!pay || !(Number(pay.paid) >= 1)) return false;
+  return !Array.isArray(pay.errors) || pay.errors.length === 0;
+}
+
+/**
+ * Upgrade rechazado en Stripe: precio anterior conservado, sub 'active' (el rechazo no degrada el plan vigente)
+ * y rechazo efectivo (402/card_error) o pending_update sin aplicar. HTTP 200 sin rechazo/pending ≠ evidencia.
+ */
+export function stripeUpgradeRejectedStrict({ upgradeHttp, upgradeBody, priorPriceId, priceAfter, subStatusAfter, isDeclineHttp }) {
+  if (priceAfter !== priorPriceId) return false;
+  if (String(subStatusAfter || '') !== 'active') return false;
+  if (typeof isDeclineHttp === 'function' && isDeclineHttp(upgradeHttp, upgradeBody)) return true;
+  return Number(upgradeHttp) === 200 && upgradeBody?.pending_update != null;
+}
+
+/**
+ * Coincidencia Stripe↔DrinkQuest: estado (vía isStripeSyncedAccess) y plan.
+ * priceToPlan: { price_xxx: 'EXPLORER', ... }. Devuelve { ok, mismatches[] } para persistir como evidencia.
+ */
+export function evaluateStripeDrinkQuestAlignment({ stripeSub, access, priceToPlan, expectedPlan }) {
+  const mismatches = [];
+  if (!stripeSub || !access) return { ok: false, mismatches: ['missing_input'] };
+  if (!isStripeSyncedAccess(access, stripeSub, { expectedPlan })) mismatches.push('status_or_plan_not_synced');
+  const priceId = stripeSub.items?.data?.[0]?.price?.id;
+  const stripePlan = priceToPlan?.[priceId] ?? null;
+  if (stripePlan !== expectedPlan) mismatches.push(`stripe_price_plan=${stripePlan}`);
+  if (access.plan !== expectedPlan) mismatches.push(`dq_plan=${access.plan}`);
+  return { ok: mismatches.length === 0, mismatches };
+}
+
+/**
+ * Clasifica el resultado de un probe de permiso (POST sobre un id inexistente → no muta nada):
+ * 404/resource_missing = permiso concedido (la API llegó a buscar el recurso); 403/permission_error = falta.
+ */
+export function classifyStripePermissionProbe(status, body) {
+  const st = Number(status) || 0;
+  const type = String(body?.error?.type || '').toLowerCase();
+  const code = String(body?.error?.code || '').toLowerCase();
+  const msg = String(body?.error?.message || '').toLowerCase();
+  if (st === 401) return 'credentials_invalid';
+  if (st === 403 || type === 'permission_error' || code === 'permission_error' || msg.includes('permission')) {
+    return 'missing';
+  }
+  if (st === 404 || code === 'resource_missing') return 'granted';
+  if (st === 200) return 'granted_unexpected_200';
+  return 'unexpected';
+}
+
 /** Invalidación explícita de PASS falsos del run d71e9a1d. */
 export const E9_D71_FALSE_PASS_INVALIDATIONS = Object.freeze([
   {
@@ -168,7 +346,12 @@ export const E9_10_2_SELECT_ALIASES = Object.freeze({
   c01: Object.freeze(['upgrade-ok']),
   c04: Object.freeze(['upgrade-fail']),
   f01: Object.freeze(['renewal-grace']),
+  // E.9.19: rutas de fallo agrupadas (sin sync-smoke ni upgrade-ok).
+  e919: Object.freeze(['upgrade-fail', 'first-charge-fail', 'renewal-grace']),
 });
+
+/** Slots E.9.19 en orden de ejecución. */
+export const E9_19_SLOTS = Object.freeze(['upgrade-fail', 'first-charge-fail', 'renewal-grace']);
 
 /**
  * Parsea DRINKQUEST_IT_E9_10_SELECT_SLOTS (csv o alias).

@@ -79,6 +79,13 @@ Conclusión: **cumple la política de trial único**; no es un defecto.
 - Tooling: veredictos, orden de cleanup (feliz, 409 retiene Stripe, sub no cancelada, flag off), fases inválidas, sin bypass, timings, evaluación PS de `COMMERCIAL_PASS_CLEANUP_PENDING`.
 
 ## 6. Run 465bca45 — limpieza selectiva
+> **Actualización E.9.18.9 (resuelto).** La hipótesis inicial (sub 404 tras borrar el Test Clock) resultó **falsa**: el diagnóstico RO
+> (`e9-18-6-diagnose-ro.json`) mostró la suscripción consultable (`canceled`, `schedule: null`, `metadata.barId` = BAR); solo el customer
+> figuraba `deleted:true` y el Test Clock 404. Con IT-01 en `98e1306…` la limpieza selectiva terminó en `CLEANUP_DONE`
+> (HTTP 201, `purgeStatus=completed`; `activeTotal=0`, `stripeActiveCount=0`, `barFixtureActiveCount=0`, `blocked=0`, `failed=0`),
+> sin overrides, sin SQL y sin tocar IT-02/producción. Ver §8.
+
+Texto histórico (hipótesis previa, conservado):
 El Test Clock del run fue eliminado a las 15:58:40Z; eliminar un Test Clock borra sus objetos asociados, por lo que la suscripción
 `sub_1Up8yq3bZf7cqrTswX6Dj8sd` probablemente responde 404 y **no es verificable**. Con la protección mantenida (404 ≠ confirmación),
 el hard-delete seguirá bloqueado: se reporta el bloqueo, no se debilita nada.
@@ -91,3 +98,16 @@ verificación RO es positiva (exige autorización, SHA live exacto de IT-01 y ru
 2. `it01-deploy-and-run.ps1 -Mode predeploy-ro` → `deploy-it01-only` con `DRINKQUEST_IT_E9_TARGET_SHA_IT01=<sha>`.
 3. Verificar `liveSha(IT-01) == sha`, IT-02 en `5fd345f7a9ca824104ff528b72a5535d0086dea9`, health 200 de IT-01/IT-02/prod, ambos webhooks Stripe disabled.
 4. Sin migraciones, sin cambios de env vars, sin habilitar workers.
+
+## 8. Resolución del sync-smoke 465bca45 (E.9.18.9) — evidencia
+| Aspecto | Resultado | Fuente |
+|---|---|---|
+| Veredicto comercial del sync-smoke | **PASS** (ACTIVE EXPLORER → LEGEND vía webhook; HTTP 200 no fue la prueba) | `e9-10-2-integral-results.json` (original, **inalterado**, SHA-256 `16ADFB04E2580E0E103431BD7F6CB43B2C39A65227E5C44A3AD8B8B389EE7E1C`) |
+| Veredicto cleanup histórico | `CHECK_RESIDUAL` / `BLOCKED_409_STRIPE_LINKED` con `fc37516…` (registro original preservado) | mismo archivo |
+| Veredicto global histórico | `COMMERCIAL_PASS_CLEANUP_PENDING` | mismo archivo |
+| Resolución del cleanup | `CLEANUP_DONE` con IT-01 en `98e1306…` (verificación RO de cancelación, sin bypass) | `e9-18-7-cleanup-selective.json` |
+| Manifiesto | `bar_fixture.deletedAt=2026-12-21T16:42:41Z`, `cleanupDisposition=hard_deleted`; copia previa en `manifest.pre-e9-18-9.json` | `manifest.json` |
+| Identidad verificada antes de borrar | sub `sub_1Up8yq3b…` canceled, customer `cus_Vqqgvss5…` (coincide con manifiesto), sin schedule, `metadata.barId` = BAR | `stripeIdentity` del JSON de cleanup |
+
+Regla de evidencia: el resultado histórico NO se reescribe. La resolución es un registro **adicional**
+(`e9-18-9-resolution.json` + `e9-18-9-commercial-evidence-index.json` en el directorio del run).
