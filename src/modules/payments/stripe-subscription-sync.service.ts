@@ -86,6 +86,25 @@ export class StripeSubscriptionSyncService {
       return;
     }
 
+    // Cancelada = terminal en Stripe: un snapshot antiguo (updated/created) de la MISMA suscripción no la reactiva,
+    // aunque el watermark de Redis no esté disponible. Una suscripción nueva (otro id) sí puede reemplazarla.
+    if (
+      context.source === 'webhook' &&
+      local.status === SubscriptionStatus.CANCELED &&
+      local.stripeSubscriptionId === stripeSub.id &&
+      stripeSub.status !== 'canceled'
+    ) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'stripe_webhook_canceled_terminal_skip',
+          barId,
+          subscriptionId: stripeSub.id,
+          eventStripeStatus: stripeSub.status,
+        }),
+      );
+      return;
+    }
+
     const priceId = stripeSub.items.data[0]?.price?.id;
     const planFromPrice = priceId ? planForStripePriceId(priceId, this.config) : null;
     // Si los Price ID de env no coinciden (test/live o typo), usar metadata del checkout.
@@ -253,6 +272,41 @@ export class StripeSubscriptionSyncService {
       return;
     }
 
+    // Una suscripción cancelada es terminal: un invoice.payment_failed tardío/antiguo no la reactiva.
+    if (
+      local.status === SubscriptionStatus.CANCELED &&
+      local.stripeSubscriptionId === stripeSub.id
+    ) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'stripe_payment_failed_ignored_canceled',
+          barId,
+          subscriptionId: stripeSub.id,
+        }),
+      );
+      return;
+    }
+
+    // E.9.19.1: el estado ACTUAL de Stripe manda. Si la suscripción sigue activa/trial (p. ej. upgrade rechazado con
+    // pending_if_incomplete: el periodo pagado y el plan anterior siguen vigentes) o ya está cancelada, un
+    // invoice.payment_failed NO suspende ni degrada el acceso. Solo `past_due`/`incomplete`/`unpaid`… pasan a PAST_DUE.
+    if (
+      stripeSub.status === 'active' ||
+      stripeSub.status === 'trialing' ||
+      stripeSub.status === 'canceled'
+    ) {
+      this.logger.log(
+        JSON.stringify({
+          event: 'stripe_payment_failed_no_state_change',
+          barId,
+          subscriptionId: stripeSub.id,
+          stripeStatus: stripeSub.status,
+          billingReason: billingReason ?? null,
+        }),
+      );
+      return;
+    }
+
     const appNow = resolveAppNow();
     const failureAt =
       eventCreatedAt != null && Number.isFinite(eventCreatedAt)
@@ -263,9 +317,14 @@ export class StripeSubscriptionSyncService {
         String(this.config.get<number>('subscription.barGraceDays') ?? 7),
     );
 
+    // R1: si un customer.subscription.updated(past_due) ya dejó el local en PAST_DUE sin ventana, la evidencia de
+    // periodo pagado previo (estado ACTIVE aplicado desde Stripe) decide si esta es una renovación fallida.
+    const needsPaidEvidence =
+      local.status === SubscriptionStatus.PAST_DUE && !local.graceEndsAt;
     const startGrace = shouldStartGrace({
       previousLocalStatus: local.status,
       billingReason,
+      hasPriorPaidPeriod: needsPaidEvidence ? await this.hasPriorPaidPeriod(local.id) : null,
     });
 
     let graceStartedAt = local.graceStartedAt;
@@ -306,6 +365,27 @@ export class StripeSubscriptionSyncService {
     if (!applied) return;
 
     await this.rememberWebhookEvent(barId, stripeSub.id, eventCreatedAt);
+  }
+
+  /**
+   * ¿Hubo un periodo realmente pagado? = existe una transición a ACTIVE aplicada desde Stripe para esta suscripción.
+   * El trial (incluida su factura de importe cero) mantiene el estado local en TRIAL, por lo que no cuenta.
+   * `null` si no se puede determinar (error de lectura): nunca se asume pagado.
+   */
+  private async hasPriorPaidPeriod(subscriptionRowId: string): Promise<boolean | null> {
+    try {
+      const row = await this.prisma.barSubscriptionEvent.findFirst({
+        where: {
+          subscriptionId: subscriptionRowId,
+          actorSource: 'stripe',
+          newStatus: SubscriptionStatus.ACTIVE,
+        },
+        select: { id: true },
+      });
+      return row != null;
+    } catch {
+      return null;
+    }
   }
 
   /** Cancela pending upgrade local tras pending_update_expired (DEC-05). */

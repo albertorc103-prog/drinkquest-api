@@ -267,7 +267,7 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
 
     it('markPastDue tras TRIAL → PAST_DUE sin gracia comercial (DEC-06 pendiente primer cobro)', async () => {
       const { service, mutate } = setup([rowA()]);
-      await service.markPastDue(stripeSubscription(), 1_700_000_000, 'subscription_cycle');
+      await service.markPastDue(stripeSubscription({ status: 'past_due' }), 1_700_000_000, 'subscription_cycle');
       expect(mutate.mock.calls[0][0]).toBe(BAR_A);
       expect(mutate.mock.calls[0][1]).toMatchObject({
         status: SubscriptionStatus.PAST_DUE,
@@ -288,7 +288,7 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
       ]);
       // event.created reciente: gracia aún vigente respecto al reloj DrinkQuest.
       const created = Math.floor(Date.now() / 1000) - 60;
-      await service.markPastDue(stripeSubscription(), created, 'subscription_cycle');
+      await service.markPastDue(stripeSubscription({ status: 'past_due' }), created, 'subscription_cycle');
       expect(mutate.mock.calls[0][1]).toMatchObject({
         status: SubscriptionStatus.PAST_DUE,
         qrEnabled: true,
@@ -488,7 +488,7 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
         [rowA()],
         [{ id: BAR_A, ownerUserId: null, deletedAt: new Date(), isActive: false }],
       );
-      await service.markPastDue(stripeSubscription());
+      await service.markPastDue(stripeSubscription({ status: 'past_due' }));
       expect(mutate).not.toHaveBeenCalled();
     });
 

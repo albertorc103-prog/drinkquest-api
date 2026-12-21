@@ -129,3 +129,8 @@ y persiste `verdicts.{commercial,cleanup,global}`; `COMMERCIAL_PASS_CLEANUP_PEND
 - Preflight (solo lectura): ver el mensaje de entrega para el SHA vigente. Ejecución agrupada: mismo entorno + gates + `DRINKQUEST_IT_E9_19_STRIPE_WRITE_PERMS_CONFIRMED=1`.
 - Previas: SHA IT-01/IT-02, Auto-Deploy, health ×3, workers off, `BAR_GRACE_DAYS` = 7, sin override de hard-delete, webhooks disabled, lectura Stripe,
   preflight de fixtures. Posteriores: webhook disabled, health ×3, SHAs IT-01/IT-02/prod sin cambios, workers off, inventario residual y auditoría RO del historial de webhooks.
+---
+
+## Addendum E.9.19.1
+
+Run 322b68b6: first-charge-fail PASS (evidencia valida, no se repite); renewal-grace FAIL_R1 (causa raiz confirmada y corregida en backend); upgrade-fail pendiente (defecto en markPastDue + hueco de evidencia del runner, corregidos). Ver docs/FASE6_3_7E9_19_1_R1_GRACE_ORDER_FIX.md. Dia 8 de gracia: PENDIENTE.

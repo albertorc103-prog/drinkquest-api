@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   E.9.10 - Verificacion RO pre-deploy, deploy unico IT-01, revalidacion comercial y restauracion efectiva Render.
@@ -11,7 +11,7 @@
     revalidation-execute : ejecuta revalidacion comercial definitiva E.9.10 + cleanup + confirmacion RO webhooks DISABLED.
     sync-smoke-execute   : prueba selectiva E9-SYNC-SMOKE (1 slot) con STEP 2b RO fail-closed, timeout y cleanup por runId exacto.
     e9-19-preflight      : E.9.19 - validaciones previas SOLO LECTURA (SHA/health/workers/gracia/permisos Stripe/fixtures); 0 recursos.
-    e9-19-execute        : E.9.19 - slots upgrade-fail + first-charge-fail + renewal-grace en UNA ventana del webhook E9
+    e9-19-execute        : E.9.19/E.9.19.1 - por defecto SOLO los pendientes/fallidos (upgrade-fail + renewal-grace; first-charge-fail ya aprobado y NO se repite) en UNA ventana del webhook E9
                            (sin sync-smoke, sin upgrade-ok, sin Checkout), con validaciones previas/posteriores y cleanup ordenado.
     restore-render-it01  : restauracion efectiva de banderas temporales en Render IT-01 + confirmacion RO webhooks DISABLED.
 #>
@@ -2103,7 +2103,7 @@ if ($Mode -eq 'e9-19-preflight') {
 
 # ---------- E9-19-EXECUTE ----------
 if ($Mode -eq 'e9-19-execute') {
-  Write-Safe 'mode=e9-19-execute (slots: upgrade-fail, first-charge-fail, renewal-grace; 1 ventana webhook; sin Checkout; dia 8 NO aprobado)'
+  Write-Safe 'mode=e9-19-execute (E.9.19.1 slots por defecto: upgrade-fail, renewal-grace; first-charge-fail aprobado y NO se repite; 1 ventana webhook; sin Checkout; dia 8 NO aprobado)'
   if ([string]$env:DRINKQUEST_IT_E9_19_AUTHORIZED -ne '1') { Clear-E910Auth; throw 'e9_19_not_authorized (set DRINKQUEST_IT_E9_19_AUTHORIZED=1)' }
   # Los permisos de ESCRITURA de la clave Stripe no se pueden probar de forma read-only: el owner los confirma en el Dashboard Sandbox.
   if ([string]$env:DRINKQUEST_IT_E9_19_STRIPE_WRITE_PERMS_CONFIRMED -ne '1') {

@@ -60,6 +60,9 @@ import { assertWebhookEnabledBeforeFixtures } from './fase6-3-7e9-11-5-webhook-e
 import {
   E9_19_GRACE_DAYS,
   E9_19_SLOTS,
+  E9_19_APPROVED_SLOTS,
+  E9_19_1_REVALIDATION_SLOTS,
+  resolveE919Slots,
   E9_D71_FALSE_PASS_INVALIDATIONS,
   E9_10_2_SELECT_ALIASES,
   classifyInvoiceSubscriptionCompat,
@@ -1852,7 +1855,8 @@ export async function runExecuteIntegral(env = process.env) {
             drinkquestVerified: dqReq.ok === true,
             statusHint: dqReq.ok ? undefined : dqReq.statusHint,
             detail: {
-              access: dq.access,
+              access: lastAccess,
+              firstPollAccess: dq.access,
               upgradeHttp: up.status,
               priceAfter: up.json?.items?.data?.[0]?.price?.id || null,
               invoicesPay: paidProbe,
@@ -1917,17 +1921,38 @@ export async function runExecuteIntegral(env = process.env) {
           );
           const dqReq = requirePollOk(dq);
           // Estabilidad: el plan rechazado no debe aparecer tarde (webhooks posteriores).
+          // E.9.19.1: el primer poll puede pasar ANTES de que lleguen los webhooks del upgrade (322b68b6: 199 ms) y el
+          // payment_failed(subscription_update) puede degradar el acceso después. Ventana de estabilidad con lecturas
+          // espaciadas (todas deben cumplir el predicado estricto) y TODAS persistidas como evidencia.
           let stable = null;
+          let lastAccess = dq.access;
+          const stabilityReads = [];
           if (dqReq.ok) {
-            await sleep(10000);
-            const again = await dqRequest(it01BaseUrl, 'GET', '/bars/me/access', { token: fx.bar.accessToken });
-            stable =
-              again.status === 200 &&
-              predicateUpgradeRejectedKeepsPlan(again.json || {}, { priorPlan: 'EXPLORER', rejectedPlan: 'LEGEND' });
+            stable = true;
+            for (let i = 0; i < 5; i += 1) {
+              await sleep(5000);
+              const again = await dqRequest(it01BaseUrl, 'GET', '/bars/me/access', { token: fx.bar.accessToken });
+              const okRead =
+                again.status === 200 &&
+                predicateUpgradeRejectedKeepsPlan(again.json || {}, { priorPlan: 'EXPLORER', rejectedPlan: 'LEGEND' });
+              if (again.status === 200 && again.json) lastAccess = again.json;
+              stabilityReads.push({
+                atMs: (i + 1) * 5000,
+                http: again.status,
+                ok: okRead,
+                status: again.json?.status ?? null,
+                plan: again.json?.plan ?? null,
+                qrEnabled: again.json?.qrEnabled ?? null,
+                commercialState: again.json?.commercialState ?? null,
+                pendingPlan: again.json?.pendingPlan ?? null,
+                subscriptionActive: again.json?.access?.subscriptionActive ?? null,
+              });
+              if (!okRead) stable = false;
+            }
           }
           const alignment = evaluateStripeDrinkQuestAlignment({
             stripeSub: after.json,
-            access: dq.access,
+            access: lastAccess,
             priceToPlan: PRICE_TO_PLAN,
             expectedPlan: 'EXPLORER',
           });
@@ -1937,7 +1962,8 @@ export async function runExecuteIntegral(env = process.env) {
             drinkquestVerified: drinkquestOk,
             statusHint: drinkquestOk ? undefined : dqReq.statusHint || 'PENDING_STRICT_UPGRADE_REJECTED_EVIDENCE',
             detail: {
-              access: dq.access,
+              access: lastAccess,
+              firstPollAccess: dq.access,
               upgradeHttp: up.status,
               declineAtUpgrade,
               priorPrice,
@@ -1945,6 +1971,7 @@ export async function runExecuteIntegral(env = process.env) {
               subStatus: after.json?.status || null,
               pendingUpdatePresent: up.json?.pending_update != null,
               stableAfterWait: stable,
+              stabilityReads,
               alignment,
               timings: { upgradeRejectedWaitedMs: dq.waitedMs ?? null, upgradeRejectedPolls: dq.polls ?? null },
               note: 'C04 estricto: ACTIVE previo + rechazo efectivo + EXPLORER ACTIVE con beneficios EXPLORER (sin LEGEND), estable y alineado con Stripe',
@@ -3338,6 +3365,41 @@ export function offlineIntegralMain() {
     );
     ok('e919_day8_still_not_approved_after_r1_changes', prodSrc.includes('day8Approved: false'));
   }
+  // E.9.19.1: revalidación selectiva solo de pendientes/fallidos; lo aprobado no se repite.
+  ok(
+    'e919_1_default_slots_are_only_pending_and_failed',
+    resolveE919Slots('').join(',') === 'upgrade-fail,renewal-grace' &&
+      resolveE919Slots(undefined).join(',') === E9_19_1_REVALIDATION_SLOTS.join(',') &&
+      !resolveE919Slots('').includes('first-charge-fail') &&
+      E9_19_APPROVED_SLOTS.join(',') === 'first-charge-fail',
+  );
+  ok(
+    'e919_1_approved_slot_is_rejected',
+    (() => {
+      try {
+        resolveE919Slots('upgrade-fail,first-charge-fail');
+        return false;
+      } catch (e) {
+        return String(e.message).includes('e9_19_slot_already_approved');
+      }
+    })(),
+  );
+  ok(
+    'e919_1_unknown_or_sync_smoke_slot_is_rejected',
+    ['sync-smoke', 'upgrade-ok', 'bogus'].every((s) => {
+      try {
+        resolveE919Slots(s);
+        return false;
+      } catch (e) {
+        return String(e.message).includes('e9_19_slot_unknown');
+      }
+    }),
+  );
+  ok('e919_1_single_pending_slot_allowed', resolveE919Slots('renewal-grace').join(',') === 'renewal-grace');
+  ok(
+    'e919_1_upgrade_fail_persists_every_stability_read',
+    prodSrc.includes('stabilityReads.push({') && prodSrc.includes('firstPollAccess: dq.access') && prodSrc.includes('stabilityReads,'),
+  );
   ok(
     'e919_probe_mode_never_posts',
     (() => {
@@ -3358,7 +3420,7 @@ export function offlineIntegralMain() {
   ok(
     'e919_mode_wires_slots_and_skips_checkout',
     selfSrc.includes("mode === 'execute-" + "e9-19'") &&
-      selfSrc.includes('SELECT_SLOTS = E9_19_' + 'SLOTS.join') &&
+      selfSrc.includes('resolveE919' + 'Slots(process.env.DRINKQUEST_IT_E9_19_ONLY_SLOTS)') &&
       prodSrc.includes('skipCheckoutSelective') &&
       prodSrc.includes("INCLUDE_CHECKOUT || '') !== '1'"),
   );
@@ -3555,13 +3617,15 @@ async function main() {
   }
   if (mode === 'execute-e9-19') {
     // E.9.19: rutas de fallo agrupadas en UNA ventana. NO incluye sync-smoke ni upgrade-ok (ya con evidencia válida).
-    process.env.DRINKQUEST_IT_E9_10_SELECT_SLOTS = E9_19_SLOTS.join(',');
+    // E.9.19.1: por defecto SOLO pendientes/fallidos (upgrade-fail, renewal-grace); first-charge-fail ya está aprobado.
+    const e919Slots = resolveE919Slots(process.env.DRINKQUEST_IT_E9_19_ONLY_SLOTS);
+    process.env.DRINKQUEST_IT_E9_10_SELECT_SLOTS = e919Slots.join(',');
     process.env.DRINKQUEST_IT_E9_10_INCLUDE_CHECKOUT = '';
     process.env.DRINKQUEST_IT_E9_10_SKIP_WEBHOOK_PROBES = '1';
     if (String(process.env.DRINKQUEST_IT_STRIPE_E9_CLEANUP || '') === '') {
       process.env.DRINKQUEST_IT_STRIPE_E9_CLEANUP = '1';
     }
-    info(`execute_e9_19=1 slots=${E9_19_SLOTS.join(',')} cleanup_default=1 checkout=SKIP day8=NOT_APPROVED http200_is_not_evidence=1`);
+    info(`execute_e9_19=1 slots=${e919Slots.join(',')} cleanup_default=1 checkout=SKIP day8=NOT_APPROVED http200_is_not_evidence=1`);
     await runExecuteIntegral(process.env);
     return;
   }

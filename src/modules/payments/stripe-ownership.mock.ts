@@ -93,7 +93,7 @@ export function makePrismaMock(rows: LocalRow[], bars: MockBarRow[] = []) {
     delete: jest.fn(),
   };
 
-  const barSubscriptionEvent = { create: jest.fn() };
+  const barSubscriptionEvent = { create: jest.fn(), findFirst: jest.fn(async (_args?: unknown) => null as { id: string } | null) };
 
   const asTx = () => ({
     bar: barApi,

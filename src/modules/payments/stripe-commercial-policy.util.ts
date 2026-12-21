@@ -68,6 +68,12 @@ export function computeGraceEndsAt(
 export function shouldStartGrace(opts: {
   previousLocalStatus: SubscriptionStatus;
   billingReason?: string | null;
+  /**
+   * Evidencia de que ya hubo un periodo realmente pagado (el estado local pasó a ACTIVE por Stripe).
+   * Una factura de trial con importe cero NO cuenta: el trial mantiene el estado local en TRIAL.
+   * `null`/`undefined` = desconocido (no se asume).
+   */
+  hasPriorPaidPeriod?: boolean | null;
 }): boolean {
   const reason = (opts.billingReason ?? '').toLowerCase();
   if (
@@ -78,7 +84,15 @@ export function shouldStartGrace(opts: {
     return false;
   }
   // subscription_cycle u omitido tras ACTIVE
-  return opts.previousLocalStatus === SubscriptionStatus.ACTIVE;
+  if (opts.previousLocalStatus === SubscriptionStatus.ACTIVE) return true;
+  // E.9.19.1 (R1): `customer.subscription.updated(past_due)` puede aplicarse ANTES que
+  // `invoice.payment_failed` y dejar el local en PAST_DUE sin gracia. La renovación fallida de un periodo
+  // previamente pagado debe iniciar la gracia con independencia del orden de llegada. Un primer cobro
+  // post-trial (sin periodo pagado previo) sigue sin gracia.
+  if (opts.previousLocalStatus === SubscriptionStatus.PAST_DUE) {
+    return opts.hasPriorPaidPeriod === true;
+  }
+  return false;
 }
 
 /** Sticky: no reinicia por webhooks duplicados ni reintentos. */

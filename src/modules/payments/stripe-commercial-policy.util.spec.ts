@@ -64,6 +64,29 @@ describe('stripe-commercial-policy.util', () => {
       ).toBe(false);
     });
 
+    it('E.9.19.1 (R1): tras PAST_DUE sin gracia solo inicia con evidencia de periodo pagado previo', () => {
+      const base = {
+        previousLocalStatus: SubscriptionStatus.PAST_DUE,
+        billingReason: 'subscription_cycle',
+      };
+      expect(shouldStartGrace({ ...base, hasPriorPaidPeriod: true })).toBe(true);
+      expect(shouldStartGrace({ ...base, hasPriorPaidPeriod: false })).toBe(false);
+      expect(shouldStartGrace({ ...base, hasPriorPaidPeriod: null })).toBe(false);
+      expect(shouldStartGrace(base)).toBe(false);
+      // upgrade / alta / manual nunca inician gracia, aun con evidencia
+      for (const reason of ['subscription_update', 'subscription_create', 'manual']) {
+        expect(
+          shouldStartGrace({ ...base, billingReason: reason, hasPriorPaidPeriod: true }),
+        ).toBe(false);
+      }
+      // estados no pagados nunca inician gracia
+      for (const st of [SubscriptionStatus.TRIAL, SubscriptionStatus.CANCELED, SubscriptionStatus.SUSPENDED]) {
+        expect(
+          shouldStartGrace({ previousLocalStatus: st, billingReason: 'subscription_cycle', hasPriorPaidPeriod: true }),
+        ).toBe(false);
+      }
+    });
+
     it('ventana sticky no se reinicia', () => {
       const first = stickyGraceWindow(null, null, failureAt, 7);
       expect(first.endsAt).toEqual(computeGraceEndsAt(failureAt, 7));

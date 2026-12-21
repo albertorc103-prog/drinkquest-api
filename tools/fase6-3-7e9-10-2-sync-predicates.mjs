@@ -383,6 +383,29 @@ export const E9_10_2_SELECT_ALIASES = Object.freeze({
 /** Slots E.9.19 en orden de ejecución. */
 export const E9_19_SLOTS = Object.freeze(['upgrade-fail', 'first-charge-fail', 'renewal-grace']);
 
+/** E.9.19.1: evidencia YA aprobada (run 322b68b6: PASS canApprove + recuperación). No se repite. */
+export const E9_19_APPROVED_SLOTS = Object.freeze(['first-charge-fail']);
+
+/** E.9.19.1: escenarios pendientes/fallidos a revalidar tras el fix backend (R1 + upgrade rechazado). */
+export const E9_19_1_REVALIDATION_SLOTS = Object.freeze(['upgrade-fail', 'renewal-grace']);
+
+/**
+ * Resuelve los slots de `execute-e9-19`. Por defecto SOLO los pendientes/fallidos (E9_19_1_REVALIDATION_SLOTS).
+ * Un slot ya aprobado nunca se repite; un slot fuera de E.9.19 se rechaza.
+ */
+export function resolveE919Slots(envValue) {
+  const raw = String(envValue ?? '').trim();
+  if (!raw) return [...E9_19_1_REVALIDATION_SLOTS];
+  const out = [];
+  for (const s of raw.split(',').map((x) => x.trim()).filter(Boolean)) {
+    if (E9_19_APPROVED_SLOTS.includes(s)) throw new Error(`e9_19_slot_already_approved slot=${s} (no se repite)`);
+    if (!E9_19_SLOTS.includes(s)) throw new Error(`e9_19_slot_unknown slot=${s}`);
+    if (!out.includes(s)) out.push(s);
+  }
+  if (out.length === 0) throw new Error('e9_19_slots_empty');
+  return out;
+}
+
 /**
  * Parsea DRINKQUEST_IT_E9_10_SELECT_SLOTS (csv o alias).
  * null = todos los linked (modo integral completo).
