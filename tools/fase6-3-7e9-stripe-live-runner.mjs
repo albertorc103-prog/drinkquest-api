@@ -500,10 +500,26 @@ function listInteractiveManual(results) {
   }
 }
 
-export async function cleanupManifestResources(secret, manifest, { deleteClocks = true } = {}) {
+/**
+ * E.9.18.7 — `phase` permite ordenar el cleanup sin perder la capacidad de verificar la cancelación:
+ *  - 'all' (default, comportamiento histórico): schedules + subs + PM + customers + clocks.
+ *  - 'cancel_subscriptions': solo schedules + suscripciones. Mantiene customers/PM/clocks vivos para que
+ *    el backend pueda verificar en Stripe (solo lectura) que la sub está cancelada ANTES del hard-delete BAR.
+ *  - 'remaining': PM + customers + clocks (solo tras completar el hard-delete BAR).
+ */
+export async function cleanupManifestResources(
+  secret,
+  manifest,
+  { deleteClocks = true, phase = 'all' } = {},
+) {
+  if (!['all', 'cancel_subscriptions', 'remaining'].includes(phase)) {
+    throw new Error(`cleanup_phase_invalid:${phase}`);
+  }
+  const doSubscriptions = phase === 'all' || phase === 'cancel_subscriptions';
+  const doRemaining = phase === 'all' || phase === 'remaining';
   const cleaned = [];
   // 1) Schedules primero (release preferente; cancel solo si release falla)
-  for (const sch of activeResources(manifest, 'subscription_schedule')) {
+  for (const sch of doSubscriptions ? activeResources(manifest, 'subscription_schedule') : []) {
     try {
       let ok = false;
       const rel = await stripeRequest(
@@ -535,7 +551,7 @@ export async function cleanupManifestResources(secret, manifest, { deleteClocks 
     }
   }
   // 2) Suscripciones del manifiesto (no históricos)
-  for (const sub of activeResources(manifest, 'subscription')) {
+  for (const sub of doSubscriptions ? activeResources(manifest, 'subscription') : []) {
     try {
       assertManifestOwns(manifest, { id: sub.id, metadata: buildFixtureMetadata(manifest.runId, sub.slot || 'x') }, 'subscription');
       await cancelSubscription(secret, sub.id, { atPeriodEnd: false });
@@ -547,7 +563,7 @@ export async function cleanupManifestResources(secret, manifest, { deleteClocks 
   }
   // 3) PaymentMethods ANTES de borrar customers: detach + verificación post-detach (customer=null).
   // Stripe no ofrece DELETE físico de PM; no fingir eliminación.
-  for (const pm of activeResources(manifest, 'payment_method')) {
+  for (const pm of doRemaining ? activeResources(manifest, 'payment_method') : []) {
     try {
       const get = await stripeRequest(
         secret,
@@ -616,7 +632,7 @@ export async function cleanupManifestResources(secret, manifest, { deleteClocks 
     }
   }
   // 4) Customers del manifiesto (tras detach de PaymentMethods)
-  for (const cus of activeResources(manifest, 'customer')) {
+  for (const cus of doRemaining ? activeResources(manifest, 'customer') : []) {
     try {
       assertManifestOwns(manifest, { id: cus.id, metadata: buildFixtureMetadata(manifest.runId, cus.slot || 'x') }, 'customer');
       const res = await stripeRequest(secret, 'DELETE', `/customers/${encodeURIComponent(cus.id)}`);
@@ -628,7 +644,7 @@ export async function cleanupManifestResources(secret, manifest, { deleteClocks 
       info(`cleanup_customer_skip id_fp=${cus.idFp}`);
     }
   }
-  if (deleteClocks) {
+  if (deleteClocks && doRemaining) {
     for (const clock of activeResources(manifest, 'test_clock')) {
       try {
         await deleteTestClock(secret, clock.id);

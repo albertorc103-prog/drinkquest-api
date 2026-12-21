@@ -69,8 +69,45 @@ export class SubscriptionCancellationService implements OnModuleInit, OnModuleDe
   }
 
   /**
-   * Cancela en Stripe antes del hard-delete BAR.
-   * Solo devuelve `canceled` cuando el proveedor confirma la cancelación.
+   * E.9.18.7 — Verificación de SOLO LECTURA: ¿Stripe confirma que la suscripción vinculada ya está
+   * cancelada (mismo customer, sin schedule)? Independiente del worker y de STRIPE_CANCEL_ENABLED;
+   * nunca ejecuta una cancelación. Cualquier error, discrepancia o resultado no concluyente → false.
+   */
+  async verifyProviderSubscriptionAlreadyCanceled(input: {
+    barId: string;
+    stripeSubscriptionId: string | null;
+    stripeCustomerId: string | null;
+  }): Promise<boolean> {
+    if (typeof this.provider?.verifySubscriptionAlreadyCanceled !== 'function') return false;
+    try {
+      const verification = await this.provider.verifySubscriptionAlreadyCanceled(input);
+      const confirmed = verification.outcome === 'confirmed_canceled';
+      this.logger.log(
+        JSON.stringify({
+          event: 'stripe_hard_delete_cancellation_verification',
+          barId: input.barId,
+          outcome: verification.outcome,
+          reason: 'reason' in verification ? verification.reason : null,
+        }),
+      );
+      return confirmed;
+    } catch (err) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'stripe_hard_delete_cancellation_verification_failed',
+          barId: input.barId,
+          error: err instanceof Error ? err.message : 'unknown',
+        }),
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Prepara el hard-delete BAR frente a Stripe.
+   * Solo devuelve `canceled` cuando el proveedor confirma la cancelación:
+   *  1) verificación de solo lectura (ya cancelada, mismo customer, sin schedule) — no depende del worker;
+   *  2) si no es concluyente, cancelación ejecutable solo con worker + STRIPE_CANCEL_ENABLED + secret (DEF-06).
    * Cualquier bloqueo, resultado distinto o error deja el hard-delete cerrado.
    */
   async cancelStripeBeforeHardDelete(input: {
@@ -78,8 +115,9 @@ export class SubscriptionCancellationService implements OnModuleInit, OnModuleDe
     stripeSubscriptionId: string | null;
     stripeCustomerId: string | null;
   }): Promise<'canceled' | 'blocked'> {
-    if (!this.canExecuteStripeCancellation()) return 'blocked';
     if (!input.stripeSubscriptionId?.trim()) return 'blocked';
+    if (await this.verifyProviderSubscriptionAlreadyCanceled(input)) return 'canceled';
+    if (!this.canExecuteStripeCancellation()) return 'blocked';
     try {
       const result = await this.provider.requestCancel({
         barId: input.barId,
@@ -136,15 +174,20 @@ export class SubscriptionCancellationService implements OnModuleInit, OnModuleDe
       formerUserId: string;
       stripeSubscriptionId: string | null;
       stripeCustomerId: string | null;
+      /**
+       * E.9.18.7 — El proveedor ya confirmó la cancelación antes del hard-delete: no queda trabajo
+       * externo pendiente, el job nace COMPLETED (conserva los ids de Stripe para auditoría).
+       */
+      providerConfirmedCanceled?: boolean;
     },
   ): Promise<'completed' | 'pending'> {
-    if (!input.stripeSubscriptionId) {
+    if (!input.stripeSubscriptionId || input.providerConfirmedCanceled === true) {
       await tx.subscriptionCancellationJob.upsert({
         where: { barId: input.barId },
         create: {
           barId: input.barId,
           formerUserId: input.formerUserId,
-          stripeSubscriptionId: null,
+          stripeSubscriptionId: input.stripeSubscriptionId ?? null,
           stripeCustomerId: input.stripeCustomerId,
           status: SubscriptionCancellationJobStatus.COMPLETED,
           completedAt: new Date(),

@@ -358,3 +358,112 @@ describe('BarAccountDeletionService', () => {
     expect(result.purgeStatus).toBe('pending');
   });
 });
+
+describe('E.9.18.7 BarAccountDeletionService con Stripe vinculado y cancelación verificada', () => {
+  // Reutiliza el arnés del describe principal re-creando solo lo necesario.
+  function harness(cancelOutcome: 'canceled' | 'blocked') {
+    const owner = { id: 'o1', passwordHash: 'h', role: Role.BAR, avatarUrl: null, email: 'b@x.invalid' };
+    const linkedSub = {
+      id: 'sub-1',
+      status: SubscriptionStatus.CANCELED,
+      canceledAt: null,
+      stripeSubscriptionId: 'sub_stripe',
+      stripeCustomerId: 'cus_1',
+    };
+    const t: any = {
+      $executeRaw: jest.fn(),
+      user: { findFirst: jest.fn().mockResolvedValue(owner), delete: jest.fn() },
+      bar: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'bar-1', deletedAt: null, isActive: true, phone: '1' }),
+        update: jest.fn(),
+      },
+      qrSession: { updateMany: jest.fn() },
+      barPromotion: { updateMany: jest.fn() },
+      barSpecialDrink: { updateMany: jest.fn() },
+      barVenueEvent: { updateMany: jest.fn() },
+      barRooftopPackage: { updateMany: jest.fn() },
+      barMissionSeason: { updateMany: jest.fn() },
+      barMenuItem: { updateMany: jest.fn() },
+      barReservation: { findMany: jest.fn().mockResolvedValue([]), update: jest.fn() },
+      barSubscription: { findUnique: jest.fn().mockResolvedValue(linkedSub), update: jest.fn() },
+      barSubscriptionEvent: { create: jest.fn() },
+      refreshToken: { updateMany: jest.fn(), deleteMany: jest.fn() },
+      deviceToken: { deleteMany: jest.fn() },
+      passwordReset: { deleteMany: jest.fn() },
+      emailVerification: { deleteMany: jest.fn() },
+      report: { updateMany: jest.fn() },
+      qrSessionX: undefined,
+      accountDeletionAudit: { create: jest.fn() },
+    };
+    const prismaMock: any = {
+      $transaction: jest.fn(async (fn: (x: any) => Promise<unknown>) => fn(t)),
+      user: { findFirst: jest.fn() },
+    };
+    const cancellation = {
+      cancelStripeBeforeHardDelete: jest.fn().mockResolvedValue(cancelOutcome),
+      enqueueForBar: jest.fn().mockResolvedValue('completed'),
+    };
+    const revocation = {
+      markRevoked: jest.fn().mockResolvedValue(true),
+      forceDisconnect: jest.fn(),
+      clearRevoked: jest.fn(),
+    };
+    const svc = new BarAccountDeletionService(
+      prismaMock,
+      { enqueueKeys: jest.fn().mockResolvedValue(0) } as any,
+      revocation as any,
+      cancellation as any,
+      { create: jest.fn() } as any,
+      { isMailEnabled: jest.fn(), isConfigured: jest.fn(), sendOperationalEmail: jest.fn() } as any,
+      { get: jest.fn() } as any,
+      {
+        anonymizeChatForUserPublic: jest.fn(),
+        wipeUserOwnedData: jest.fn(),
+        collectOwnedStorageKeys: jest.fn().mockResolvedValue(new Set()),
+      } as any,
+    );
+    return { svc, t, cancellation, revocation };
+  }
+
+  beforeEach(() => {
+    verifyPassword.mockReset();
+    verifyPassword.mockResolvedValue(true);
+    delete process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED;
+  });
+
+  it('POSITIVO: Stripe confirma cancelación → elimina, purgeStatus completed y job proveedor COMPLETED', async () => {
+    const { svc, t, cancellation } = harness('canceled');
+    const res = await svc.deleteOwnBarAccount('o1', 'Secret123!');
+    expect(res.deleted).toBe(true);
+    expect(res.purgeStatus).toBe('completed');
+    expect(t.user.delete).toHaveBeenCalled();
+    expect(cancellation.enqueueForBar).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        stripeSubscriptionId: 'sub_stripe',
+        stripeCustomerId: 'cus_1',
+        providerConfirmedCanceled: true,
+      }),
+    );
+  });
+
+  it('NEGATIVO: sin confirmación → 409 BAR_DELETION_REQUIRES_ASSISTANCE, sin revocar ni borrar', async () => {
+    const { svc, t, revocation } = harness('blocked');
+    await expect(svc.deleteOwnBarAccount('o1', 'Secret123!')).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(t.user.delete).not.toHaveBeenCalled();
+    expect(revocation.markRevoked).not.toHaveBeenCalled();
+  });
+
+  it('override legado NO marca confirmación del proveedor (job sigue PENDING)', async () => {
+    process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED = '1';
+    const { svc, cancellation } = harness('blocked');
+    await svc.deleteOwnBarAccount('o1', 'Secret123!');
+    expect(cancellation.cancelStripeBeforeHardDelete).not.toHaveBeenCalled();
+    expect(cancellation.enqueueForBar).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ providerConfirmedCanceled: false }),
+    );
+  });
+});

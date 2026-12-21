@@ -15,6 +15,22 @@ export type ProviderCancelResult =
   | 'blocked_awaiting_policy';
 
 /**
+ * E.9.18.7 — Resultado de la verificación de SOLO LECTURA de una suscripción previamente cancelada.
+ * Únicamente `confirmed_canceled` puede autorizar el hard-delete BAR; todo lo demás lo deja cerrado.
+ */
+export type ProviderCancellationVerification =
+  | { outcome: 'confirmed_canceled' }
+  | { outcome: 'not_canceled'; reason: 'status_not_canceled' | 'schedule_present' }
+  | {
+      outcome: 'identity_mismatch';
+      reason: 'subscription_id' | 'customer_id' | 'bar_metadata';
+    }
+  | {
+      outcome: 'unverifiable';
+      reason: 'missing_identity' | 'no_secret' | 'not_found' | 'provider_error';
+    };
+
+/**
  * Puerto de cancelación en proveedor de pagos.
  * DEC-07: eliminación BAR cancela futuras renovaciones de inmediato (cancel, no refund).
  * Requiere STRIPE_CANCEL_ENABLED / payments.stripeCancelEnabled=true.
@@ -33,6 +49,75 @@ export class SubscriptionProviderCancellationPort {
       this.config.get<boolean>('payments.stripeCancelEnabled') === true;
     const secret = this.config.get<string>('STRIPE_SECRET_KEY')?.trim();
     return Boolean(enabled && secret);
+  }
+
+  /**
+   * E.9.18.7 — Verificación de SOLO LECTURA (una única llamada `subscriptions.retrieve`).
+   * No depende de STRIPE_CANCEL_ENABLED ni del worker de cancelación: solo necesita la credencial.
+   * No cancela, no libera schedules, no muta nada en Stripe.
+   *
+   * Devuelve `confirmed_canceled` únicamente si Stripe confirma TODO lo siguiente:
+   *  - el id devuelto coincide con la suscripción vinculada,
+   *  - el customer coincide con el customer vinculado esperado (obligatorio),
+   *  - si la suscripción trae `metadata.barId`, coincide con el BAR,
+   *  - status === 'canceled',
+   *  - no hay schedule asociado (cualquier schedule, expandido o no, bloquea).
+   * Cualquier error (incluido HTTP 404 / resource_missing) es `unverifiable`: un 404 por sí solo
+   * NO prueba una cancelación segura (fail-closed).
+   */
+  async verifySubscriptionAlreadyCanceled(input: {
+    barId: string;
+    stripeSubscriptionId: string | null;
+    stripeCustomerId: string | null;
+  }): Promise<ProviderCancellationVerification> {
+    const expectedSubId = input.stripeSubscriptionId?.trim();
+    const expectedCustomerId = input.stripeCustomerId?.trim();
+    if (!expectedSubId || !expectedCustomerId) {
+      return { outcome: 'unverifiable', reason: 'missing_identity' };
+    }
+    const secret = this.config.get<string>('STRIPE_SECRET_KEY')?.trim();
+    if (!secret) {
+      return { outcome: 'unverifiable', reason: 'no_secret' };
+    }
+
+    let sub: Stripe.Subscription;
+    try {
+      const client = new Stripe(secret);
+      sub = await client.subscriptions.retrieve(expectedSubId);
+    } catch (err) {
+      const e = err as { statusCode?: number; code?: string } | null;
+      const notFound = e?.statusCode === 404 || e?.code === 'resource_missing';
+      this.logger.warn(
+        JSON.stringify({
+          event: 'stripe_verify_canceled_failed',
+          barId: input.barId,
+          reason: notFound ? 'not_found' : 'provider_error',
+          error: sanitizeErrorForLog(err).message,
+        }),
+      );
+      return { outcome: 'unverifiable', reason: notFound ? 'not_found' : 'provider_error' };
+    }
+
+    if (!sub || sub.id !== expectedSubId) {
+      return { outcome: 'identity_mismatch', reason: 'subscription_id' };
+    }
+    const customerRaw = sub.customer as string | { id?: string } | null | undefined;
+    const remoteCustomerId =
+      typeof customerRaw === 'string' ? customerRaw.trim() : customerRaw?.id?.trim();
+    if (!remoteCustomerId || remoteCustomerId !== expectedCustomerId) {
+      return { outcome: 'identity_mismatch', reason: 'customer_id' };
+    }
+    const metaBarId = sub.metadata?.barId?.trim();
+    if (metaBarId && metaBarId !== input.barId) {
+      return { outcome: 'identity_mismatch', reason: 'bar_metadata' };
+    }
+    if (sub.status !== 'canceled') {
+      return { outcome: 'not_canceled', reason: 'status_not_canceled' };
+    }
+    if (sub.schedule) {
+      return { outcome: 'not_canceled', reason: 'schedule_present' };
+    }
+    return { outcome: 'confirmed_canceled' };
   }
 
   async requestCancel(input: ProviderCancelInput): Promise<ProviderCancelResult> {

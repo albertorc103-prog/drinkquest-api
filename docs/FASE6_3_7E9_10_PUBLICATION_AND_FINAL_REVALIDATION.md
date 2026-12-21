@@ -299,12 +299,12 @@ $env:DRINKQUEST_IT_E9_10_CLEANUP_BAR_FIXTURES = '1'
 # $env:DQ_IT01_BASE_URL = 'https://drinkquest-api-integration-test.onrender.com'  # default IT-01
 node .\tools\fase6-3-7e9-10-2-integral.mjs cleanup-bar-fixtures
 
-# Si BLOCKED_409_STRIPE_LINKED (mínimo):
-#   a) Confirmar paso 1 PASS
-#   b) Render IT-01: BAR_HARD_DELETE_ALLOW_STRIPE_LINKED=1 (temporal) + reinicio
-#   c) Re-ejecutar cleanup-bar-fixtures
-#   d) Retirar BAR_HARD_DELETE_ALLOW_STRIPE_LINKED
-# Alt: POST /users/me/bar-deletion-assistance-request + ADMIN (sin SQL indiscriminado)
+# Si BLOCKED_409_STRIPE_LINKED (E.9.18.7: SIN bypass; ver docs/FASE6_3_7E9_18_7_*.md):
+#   a) La sub Stripe del run debe seguir consultable y en estado canceled (verify-stripe-residual-ro).
+#      Un 404 (p. ej. Test Clock ya eliminado) NO es verificable: el backend sigue bloqueando.
+#   b) Si es verificable, re-ejecutar cleanup-bar-fixtures (sin cambiar configuración ni flags).
+#   c) Si no lo es: documentar el bloqueo y tramitar cierre asistido
+#      (POST /users/me/bar-deletion-assistance-request + ADMIN). Sin SQL, sin desactivar protecciones.
 
 # 3) Confirmar remaining bars=0
 node .\tools\fase6-3-7e9-10-2-integral.mjs inventory-residual

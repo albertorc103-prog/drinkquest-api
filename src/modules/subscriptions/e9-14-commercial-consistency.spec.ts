@@ -988,7 +988,10 @@ describe('E.9.14 — Consistencia comercial y entitlements (DEF-01..DEF-07)', ()
           update: jest.fn(),
         },
         barSubscriptionEvent: { create: jest.fn() },
-        subscriptionCancellationJob: { create: jest.fn().mockResolvedValue({}) },
+        subscriptionCancellationJob: {
+          create: jest.fn().mockResolvedValue({}),
+          upsert: jest.fn().mockResolvedValue({}),
+        },
         refreshToken: { updateMany: jest.fn(), deleteMany: jest.fn() },
         deviceToken: { deleteMany: jest.fn() },
         passwordReset: { deleteMany: jest.fn() },
@@ -1002,6 +1005,10 @@ describe('E.9.14 — Consistencia comercial y entitlements (DEF-01..DEF-07)', ()
       };
       const port = new SubscriptionProviderCancellationPort(configMock);
       const requestCancel = jest.spyOn(port, 'requestCancel').mockResolvedValue('canceled');
+      // E.9.18.7: la verificación RO nunca toca la red en tests; por defecto Stripe NO confirma cancelación previa.
+      const verify = jest
+        .spyOn(port, 'verifySubscriptionAlreadyCanceled')
+        .mockResolvedValue({ outcome: 'not_canceled', reason: 'status_not_canceled' });
       const cancelSvc = new SubscriptionCancellationService(prismaMock, port);
       cancelSvc.onModuleInit();
 
@@ -1023,7 +1030,7 @@ describe('E.9.14 — Consistencia comercial y entitlements (DEF-01..DEF-07)', ()
           collectOwnedStorageKeys: jest.fn().mockResolvedValue(new Set()),
         } as any,
       );
-      return { deletion, cancelSvc, tx, requestCancel };
+      return { deletion, cancelSvc, tx, requestCancel, verify };
     }
 
     it('permite hard-delete solo si Stripe confirma la cancelación, no solo porque el worker esté activo', async () => {
@@ -1040,7 +1047,13 @@ describe('E.9.14 — Consistencia comercial y entitlements (DEF-01..DEF-07)', ()
           stripeCustomerId: 'cus_stripe_live',
         });
         expect(res.deleted).toBe(true);
-        expect(tx.subscriptionCancellationJob.create).toHaveBeenCalled();
+        // E.9.18.7: cancelación confirmada por el proveedor → no queda trabajo externo pendiente.
+        expect(tx.subscriptionCancellationJob.create).not.toHaveBeenCalled();
+        expect(tx.subscriptionCancellationJob.upsert).toHaveBeenCalledWith(
+          expect.objectContaining({
+            create: expect.objectContaining({ status: 'COMPLETED' }),
+          }),
+        );
       } finally {
         cancelSvc.onModuleDestroy();
       }
@@ -1114,6 +1127,83 @@ describe('E.9.14 — Consistencia comercial y entitlements (DEF-01..DEF-07)', ()
       } finally {
         cancelSvc.onModuleDestroy();
       }
+    });
+
+    describe('E.9.18.7: verificación RO de suscripción ya cancelada (sin worker ni STRIPE_CANCEL_ENABLED)', () => {
+      const confirmed = { outcome: 'confirmed_canceled' } as const;
+
+      it('permite hard-delete con worker deshabilitado y cancelación off cuando Stripe confirma cancelada; job COMPLETED; sin requestCancel', async () => {
+        const { deletion, cancelSvc, tx, requestCancel, verify } = buildDeletionService({
+          cancelEnabled: false,
+          secretPresent: true,
+          workerDisabled: true,
+        });
+        verify.mockResolvedValue(confirmed);
+        try {
+          const res = await deletion.deleteOwnBarAccount('owner-1', 'Secret123!');
+          expect(res.deleted).toBe(true);
+          expect(res.purgeStatus).toBe('completed');
+          expect(requestCancel).not.toHaveBeenCalled();
+          expect(verify).toHaveBeenCalledWith({
+            barId: 'bar-1',
+            stripeSubscriptionId: 'sub_stripe_live',
+            stripeCustomerId: 'cus_stripe_live',
+          });
+          expect(tx.subscriptionCancellationJob.create).not.toHaveBeenCalled();
+          expect(tx.subscriptionCancellationJob.upsert).toHaveBeenCalledWith(
+            expect.objectContaining({
+              create: expect.objectContaining({
+                status: 'COMPLETED',
+                stripeSubscriptionId: 'sub_stripe_live',
+              }),
+            }),
+          );
+        } finally {
+          cancelSvc.onModuleDestroy();
+        }
+      });
+
+      it.each([
+        ['suscripción activa', { outcome: 'not_canceled', reason: 'status_not_canceled' }],
+        ['schedule pendiente', { outcome: 'not_canceled', reason: 'schedule_present' }],
+        ['discrepancia de customer', { outcome: 'identity_mismatch', reason: 'customer_id' }],
+        ['HTTP 404 (no concluyente)', { outcome: 'unverifiable', reason: 'not_found' }],
+        ['error del proveedor', { outcome: 'unverifiable', reason: 'provider_error' }],
+      ])('bloquea con 409 (worker off, cancelación off) ante %s', async (_name, v) => {
+        const { deletion, cancelSvc, tx, requestCancel, verify } = buildDeletionService({
+          cancelEnabled: false,
+          secretPresent: true,
+          workerDisabled: true,
+        });
+        verify.mockResolvedValue(v as any);
+        try {
+          await expect(deletion.deleteOwnBarAccount('owner-1', 'Secret123!')).rejects.toBeInstanceOf(
+            ConflictException,
+          );
+          expect(requestCancel).not.toHaveBeenCalled();
+          expect(tx.user.delete).not.toHaveBeenCalled();
+          expect(tx.subscriptionCancellationJob.upsert).not.toHaveBeenCalled();
+        } finally {
+          cancelSvc.onModuleDestroy();
+        }
+      });
+
+      it('bloquea con 409 si la verificación lanza excepción (fail-closed)', async () => {
+        const { deletion, cancelSvc, tx, verify } = buildDeletionService({
+          cancelEnabled: false,
+          secretPresent: true,
+          workerDisabled: true,
+        });
+        verify.mockRejectedValue(new Error('network down'));
+        try {
+          await expect(deletion.deleteOwnBarAccount('owner-1', 'Secret123!')).rejects.toBeInstanceOf(
+            ConflictException,
+          );
+          expect(tx.user.delete).not.toHaveBeenCalled();
+        } finally {
+          cancelSvc.onModuleDestroy();
+        }
+      });
     });
   });
 

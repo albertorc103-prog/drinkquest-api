@@ -958,12 +958,14 @@ export async function cleanupBarFixturesFromManifest(
         status: 'BLOCKED_409_STRIPE_LINKED',
         http: 409,
         error: del.json?.error || 'BAR_DELETION_REQUIRES_ASSISTANCE',
+        // E.9.18.7: sin bypass. El backend solo permite el hard-delete si Stripe (lectura) confirma que la
+        // suscripción vinculada está cancelada, mismo customer y sin schedule; un 404 NO es confirmación.
         procedure: [
-          '1) Confirmar verify-stripe-residual-ro=PASS y reconcile-stripe-manifest-ro.',
-          '2) En Render IT-01: BAR_HARD_DELETE_ALLOW_STRIPE_LINKED=1 (temporal; reinicio servicio).',
-          '3) Re-ejecutar cleanup-bar-fixtures del mismo runId.',
-          '4) Retirar BAR_HARD_DELETE_ALLOW_STRIPE_LINKED.',
-          'Alt: POST /users/me/bar-deletion-assistance-request + revisión ADMIN (no SQL).',
+          '1) Confirmar en solo lectura que la suscripción Stripe del run sigue consultable y en estado canceled',
+          '   (verify-stripe-residual-ro): si Stripe devuelve 404 (p. ej. Test Clock ya eliminado) NO es verificable.',
+          '2) Si es verificable: re-ejecutar cleanup-bar-fixtures del mismo runId (sin cambiar configuración ni flags).',
+          '3) Si no es verificable: documentar el bloqueo y tramitar cierre asistido',
+          '   (POST /users/me/bar-deletion-assistance-request + revisión ADMIN). Sin SQL, sin desactivar protecciones.',
         ],
       });
       continue;
@@ -1006,6 +1008,103 @@ export async function cleanupBarFixturesFromManifest(
       ].includes(r.status),
     ).length,
     results: out,
+  };
+}
+
+/**
+ * E.9.18.7 — Cleanup ordenado del run (runId exacto). Orden obligatorio:
+ *   1) Stripe: schedules + suscripciones canceladas (customers/PM/Test Clocks se conservan, así el backend
+ *      puede verificar en solo lectura que la cancelación es real: mismo customer, sin schedule).
+ *   2) DrinkQuest: hard-delete del BAR (POST /users/me/delete). Sin bypass: si Stripe no confirma, el
+ *      backend responde 409 y NO se fuerza nada.
+ *   3) Stripe: PM + customers + Test Clocks, SOLO si el hard-delete se completó. Si el BAR sigue pendiente se
+ *      conservan para poder reintentar la verificación (un 404 por clock/customer borrado no es verificable).
+ * Nunca usa BAR_HARD_DELETE_ALLOW_STRIPE_LINKED ni SQL.
+ */
+export async function runOrderedCleanup({ secret, manifest, baseUrl, cleanBars = true, deps = {} }) {
+  const stripeCleanup = deps.cleanupManifestResources || cleanupManifestResources;
+  const barCleanupFn = deps.cleanupBarFixturesFromManifest || cleanupBarFixturesFromManifest;
+  const persist = deps.saveManifest || saveManifest;
+  const order = [];
+
+  const cancelled = await stripeCleanup(secret, manifest, {
+    deleteClocks: false,
+    phase: 'cancel_subscriptions',
+  });
+  persist(manifest);
+  order.push('stripe_cancel_subscriptions');
+
+  const subsStillActive =
+    activeResources(manifest, 'subscription').length +
+    activeResources(manifest, 'subscription_schedule').length;
+
+  let barCleanup = null;
+  if (cleanBars) {
+    if (subsStillActive > 0) {
+      // Sin cancelación confirmada en Stripe no se intenta el hard-delete (evita 409 evitable y no fuerza nada).
+      order.push('bar_cleanup_skipped_stripe_subscription_not_canceled');
+    } else {
+      barCleanup = await barCleanupFn(baseUrl, manifest);
+      persist(manifest);
+      order.push('bar_hard_delete');
+    }
+  }
+
+  const barsPending = activeResources(manifest, 'bar_fixture').length;
+  const stripeRetainedForVerification = Boolean(cleanBars && barsPending > 0);
+  let remainingCleaned = [];
+  if (stripeRetainedForVerification) {
+    order.push('stripe_remaining_RETAINED_for_verification');
+  } else {
+    remainingCleaned = await stripeCleanup(secret, manifest, { deleteClocks: true, phase: 'remaining' });
+    persist(manifest);
+    order.push('stripe_remaining_cleanup');
+  }
+
+  return {
+    order,
+    cancelledCount: cancelled.length,
+    remainingCleanedCount: remainingCleaned.length,
+    cleaned: [...cancelled, ...remainingCleaned],
+    barCleanup,
+    stripeRetainedForVerification,
+    subscriptionsStillActive: subsStillActive,
+  };
+}
+
+/**
+ * E.9.18.7 — Veredictos separados. Un cleanup pendiente impide el PASS global pero NO invalida la
+ * evidencia comercial ya obtenida (sync + cambio de plan comprobados en Stripe y DrinkQuest).
+ *  commercial: PASS | FAIL | NOT_RUN       (solo casos vinculados Stripe+DrinkQuest)
+ *  cleanup:    PASS | PENDING | FAILED | SKIPPED
+ *  global:     PASS | COMMERCIAL_PASS_CLEANUP_PENDING | FAIL | INCOMPLETE
+ */
+export function computeRunVerdicts({ linkedResults = [], cleanupRow = null, cleanupEnabled = true } = {}) {
+  let commercial = 'NOT_RUN';
+  if (linkedResults.length > 0) {
+    commercial = linkedResults.every((r) => r && r.status === 'PASS' && r.canApprove === true)
+      ? 'PASS'
+      : 'FAIL';
+  }
+  let cleanup = 'SKIPPED';
+  if (cleanupEnabled && cleanupRow) {
+    if (cleanupRow.status === 'PASS') cleanup = 'PASS';
+    else if (Number(cleanupRow.barCleanup?.failed || 0) > 0) cleanup = 'FAILED';
+    else cleanup = 'PENDING';
+  }
+  let global;
+  if (commercial === 'PASS' && cleanup === 'PASS') global = 'PASS';
+  else if (commercial === 'PASS') global = 'COMMERCIAL_PASS_CLEANUP_PENDING';
+  else if (commercial === 'FAIL') global = 'FAIL';
+  else global = 'INCOMPLETE';
+  return {
+    commercial,
+    cleanup,
+    global,
+    note:
+      global === 'COMMERCIAL_PASS_CLEANUP_PENDING'
+        ? 'Evidencia comercial válida; el cleanup pendiente impide el PASS global (no se invalida lo comprobado).'
+        : null,
   };
 }
 
@@ -1586,6 +1685,13 @@ export async function runExecuteIntegral(env = process.env) {
             drinkquestVerified: dqReq.ok === true && legendOk === true,
             statusHint: dqReq.ok && legendOk ? undefined : dqReq.statusHint || 'BLOCKED_PLAN_TRANSITION',
             detail: {
+              // E.9.18.7: tiempos persistidos (antes solo salían por consola).
+              timings: {
+                explorerLinkWaitedMs: pre.waitedMs ?? null,
+                explorerLinkPolls: pre.polls ?? null,
+                planChangeWaitedMs: dq.waitedMs ?? null,
+                planChangePolls: dq.polls ?? null,
+              },
               access: dq.access,
               upgradeHttp: up.status,
               stripeStatus: fx.sub?.status || null,
@@ -2117,6 +2223,12 @@ export async function runExecuteIntegral(env = process.env) {
         slot: spec.slot,
         barId: bar.barId,
         detail: outcome.detail,
+        // E.9.18.7: tiempo de vinculación webhook→access (poll previo a spec.run) persistido.
+        timings: {
+          linkWaitedMs: linked.waitedMs ?? null,
+          linkPolls: linked.polls ?? null,
+          ...(outcome.detail?.timings || {}),
+        },
       };
       // Nunca PASS si statusHint de bloqueo / evidencia incompleta
       if (outcome.statusHint && row.status === 'PASS') {
@@ -2191,24 +2303,31 @@ export async function runExecuteIntegral(env = process.env) {
       });
     }
 
+    let cleanupRow = null;
     if (cleanup) {
-      info(`cleanup=start exact_run_id=${runId}`);
-      const cleaned = await cleanupManifestResources(secret, manifest, { deleteClocks: true });
-      saveManifest(manifest);
-      let barCleanup = null;
-      if (String(env.DRINKQUEST_IT_E9_10_CLEANUP_BAR_FIXTURES || '1') === '1') {
-        info(`bar_fixture_cleanup=start exact_run_id=${runId}`);
-        barCleanup = await cleanupBarFixturesFromManifest(it01BaseUrl, manifest);
-        saveManifest(manifest);
+      info(`cleanup=start exact_run_id=${runId} order=stripe_cancel>bar_hard_delete>stripe_remaining`);
+      const ordered = await runOrderedCleanup({
+        secret,
+        manifest,
+        baseUrl: it01BaseUrl,
+        cleanBars: String(env.DRINKQUEST_IT_E9_10_CLEANUP_BAR_FIXTURES || '1') === '1',
+      });
+      const cleaned = ordered.cleaned;
+      const barCleanup = ordered.barCleanup;
+      info(`cleanup_order=${ordered.order.join('>')}`);
+      if (barCleanup) {
         info(
           `bar_fixture_cleanup=done deleted=${barCleanup.deleted} blocked=${barCleanup.blocked} failed=${barCleanup.failed}`,
         );
+      }
+      if (ordered.stripeRetainedForVerification) {
+        info('stripe_remaining=RETAINED reason=bar_hard_delete_pending (permite reverificar sin borrar el Test Clock)');
       }
       const stripeRemaining = activeResources(manifest).filter(
         (r) => r.type !== 'bar_fixture' && r.type !== 'checkout_session',
       ).length;
       const barRemaining = activeResources(manifest, 'bar_fixture').length;
-      results.push({
+      cleanupRow = {
         id: 'E9-I01/CLEAN',
         layer: 'INTEGRAL_DRINKQUEST_E2E',
         evidenceKind: 'INTEGRAL',
@@ -2217,9 +2336,18 @@ export async function runExecuteIntegral(env = process.env) {
         activeRemaining: stripeRemaining,
         barFixtureRemaining: barRemaining,
         barCleanup,
+        cleanupOrder: ordered.order,
+        stripeRetainedForVerification: ordered.stripeRetainedForVerification,
         runId,
-      });
+      };
+      results.push(cleanupRow);
     }
+
+    // E.9.18.7: veredictos separados (comercial / cleanup / global).
+    const verdicts = computeRunVerdicts({ linkedResults, cleanupRow, cleanupEnabled: cleanup });
+    info(
+      `VERDICT_COMMERCIAL=${verdicts.commercial} VERDICT_CLEANUP=${verdicts.cleanup} VERDICT_GLOBAL=${verdicts.global}`,
+    );
 
     manifest.status = 'completed';
     saveManifest(manifest);
@@ -2235,6 +2363,7 @@ export async function runExecuteIntegral(env = process.env) {
       limitations: E9_10_2_LIMITATIONS,
       permissionsExtra: [E9_10_2_INVOICES_WRITE],
       permissionsBase: E9_10_REQUIRED_STRIPE_PERMISSIONS,
+      verdicts,
       results,
       linkedCaseCount: linkedResults.length,
       note: 'Evidencia INTEGRAL exige Stripe + DrinkQuest access. STRIPE_DIRECT_PRIOR no se re-ejecuta.',
@@ -2738,6 +2867,51 @@ export function offlineIntegralMain() {
       reconManifest.resources[0].extra.cleanupDisposition === 'canceled',
   );
 
+  // --- E.9.18.7: veredictos separados, sin bypass, tiempos persistidos ---
+  const passRow = { status: 'PASS', canApprove: true };
+  const cleanOk = { status: 'PASS', barCleanup: { failed: 0 } };
+  const cleanPending = { status: 'CHECK_RESIDUAL', barCleanup: { attempted: 1, deleted: 0, blocked: 1, failed: 0 } };
+  const cleanFailed = { status: 'CHECK_RESIDUAL', barCleanup: { attempted: 1, deleted: 0, blocked: 0, failed: 1 } };
+  const vAll = computeRunVerdicts({ linkedResults: [passRow], cleanupRow: cleanOk, cleanupEnabled: true });
+  ok('verdicts_all_pass_is_global_pass', vAll.commercial === 'PASS' && vAll.cleanup === 'PASS' && vAll.global === 'PASS');
+  const vPend = computeRunVerdicts({ linkedResults: [passRow], cleanupRow: cleanPending, cleanupEnabled: true });
+  ok(
+    'verdicts_cleanup_pending_blocks_global_pass_keeps_commercial',
+    vPend.commercial === 'PASS' && vPend.cleanup === 'PENDING' && vPend.global === 'COMMERCIAL_PASS_CLEANUP_PENDING',
+  );
+  const vFail = computeRunVerdicts({ linkedResults: [passRow], cleanupRow: cleanFailed, cleanupEnabled: true });
+  ok('verdicts_cleanup_failed_never_global_pass', vFail.cleanup === 'FAILED' && vFail.global !== 'PASS');
+  const vComFail = computeRunVerdicts({
+    linkedResults: [{ status: 'BLOCKED_WEBHOOK_LINK', canApprove: false }],
+    cleanupRow: cleanOk,
+    cleanupEnabled: true,
+  });
+  ok('verdicts_commercial_fail_with_clean_cleanup_is_global_fail', vComFail.commercial === 'FAIL' && vComFail.global === 'FAIL');
+  const vSkipped = computeRunVerdicts({ linkedResults: [passRow], cleanupRow: null, cleanupEnabled: false });
+  ok('verdicts_cleanup_skipped_is_not_global_pass', vSkipped.cleanup === 'SKIPPED' && vSkipped.global !== 'PASS');
+  const vNone = computeRunVerdicts({ linkedResults: [], cleanupRow: cleanOk, cleanupEnabled: true });
+  ok('verdicts_no_linked_cases_is_incomplete', vNone.commercial === 'NOT_RUN' && vNone.global === 'INCOMPLETE');
+  const overrideAssign = new RegExp(`BAR_HARD_DELETE_ALLOW${'_STRIPE_LINKED'}\\s*=\\s*['"]?1`);
+  ok('runner_never_recommends_hard_delete_override', !overrideAssign.test(prodSrc) && !overrideAssign.test(ps1));
+  ok('results_payload_has_verdicts', prodSrc.includes('verdicts,') && prodSrc.includes('computeRunVerdicts({ linkedResults'));
+  ok(
+    'sync_timings_persisted_in_results',
+    prodSrc.includes('explorerLinkWaitedMs') &&
+      prodSrc.includes('planChangeWaitedMs') &&
+      prodSrc.includes('linkWaitedMs'),
+  );
+  ok(
+    'cleanup_order_stripe_cancel_then_bar_then_remaining',
+    prodSrc.indexOf("phase: 'cancel_subscriptions'") > 0 &&
+      prodSrc.indexOf("phase: 'cancel_subscriptions'") < prodSrc.indexOf('await barCleanupFn(baseUrl, manifest)') &&
+      prodSrc.indexOf('await barCleanupFn(baseUrl, manifest)') < prodSrc.indexOf("phase: 'remaining'"),
+  );
+  ok(
+    'execute_integral_uses_ordered_cleanup_not_legacy_stripe_first',
+    prodSrc.includes('await runOrderedCleanup({') &&
+      !/const cleaned = await cleanupManifestResources\(secret, manifest, \{ deleteClocks: true \}\);\s*saveManifest\(manifest\);\s*let barCleanup/.test(prodSrc),
+  );
+
   if (failed) {
     console.error(`[e9.10.2-integral] FAIL count=${failed}`);
     process.exit(1);
@@ -2745,10 +2919,125 @@ export function offlineIntegralMain() {
   info('OFFLINE_E9_10_2_INTEGRAL=PASS');
 }
 
+/** E.9.18.7 — pruebas offline asíncronas del cleanup ordenado (deps inyectadas, 0 red). */
+export async function offlineOrderedCleanupMain() {
+  let failed = 0;
+  const ok = (label, cond) => {
+    if (cond) info(`OK ${label}`);
+    else {
+      failed += 1;
+      console.error(`FAIL ${label}`);
+    }
+  };
+  const mkManifest = () => ({
+    runId: 'e9187aaa',
+    status: 'completed',
+    meta: {},
+    resources: [
+      { type: 'test_clock', id: 'clock_1', slot: 'sync-smoke', deletedAt: null, extra: {} },
+      { type: 'customer', id: 'cus_1', slot: 'sync-smoke', deletedAt: null, extra: {} },
+      { type: 'subscription', id: 'sub_1', slot: 'sync-smoke', deletedAt: null, extra: {} },
+      { type: 'bar_fixture', id: 'bar-1', slot: 'sync-smoke', deletedAt: null, extra: {} },
+    ],
+  });
+  const mkDeps = (manifest, { cancelWorks = true, barDeleted = true, barResult = null } = {}) => {
+    const calls = [];
+    return {
+      calls,
+      deps: {
+        saveManifest: () => calls.push('save'),
+        cleanupManifestResources: async (_s, m, opts) => {
+          calls.push(`stripe:${opts.phase}:clocks=${opts.deleteClocks}`);
+          const mark = (type) => {
+            for (const r of m.resources) if (r.type === type && !r.deletedAt) r.deletedAt = 'now';
+          };
+          if (opts.phase === 'cancel_subscriptions' && cancelWorks) mark('subscription');
+          if (opts.phase === 'remaining') {
+            mark('customer');
+            mark('test_clock');
+          }
+          return [`${opts.phase}`];
+        },
+        cleanupBarFixturesFromManifest: async (_u, m) => {
+          calls.push('bar');
+          if (barDeleted) {
+            for (const r of m.resources) if (r.type === 'bar_fixture') r.deletedAt = 'now';
+          }
+          return barResult || { attempted: 1, deleted: barDeleted ? 1 : 0, blocked: barDeleted ? 0 : 1, failed: 0, results: [] };
+        },
+      },
+    };
+  };
+
+  // 1) Orden feliz: cancelar sub → hard-delete BAR → resto Stripe (clock/customer solo después).
+  {
+    const m = mkManifest();
+    const { calls, deps } = mkDeps(m);
+    const r = await runOrderedCleanup({ secret: 'x', manifest: m, baseUrl: 'http://x', cleanBars: true, deps });
+    const seq = calls.filter((c) => c !== 'save').join('>');
+    ok(
+      'ordered_cleanup_happy_path_order',
+      seq === 'stripe:cancel_subscriptions:clocks=false>bar>stripe:remaining:clocks=true',
+    );
+    ok('ordered_cleanup_happy_path_nothing_retained', r.stripeRetainedForVerification === false && activeResources(m).length === 0);
+  }
+  // 2) BAR bloqueado (409): NO se eliminan clock/customer (se conservan para reverificar).
+  {
+    const m = mkManifest();
+    const { calls, deps } = mkDeps(m, { barDeleted: false });
+    const r = await runOrderedCleanup({ secret: 'x', manifest: m, baseUrl: 'http://x', cleanBars: true, deps });
+    ok('ordered_cleanup_blocked_bar_retains_stripe_resources', r.stripeRetainedForVerification === true);
+    ok('ordered_cleanup_blocked_bar_never_runs_remaining_phase', !calls.some((c) => c.startsWith('stripe:remaining')));
+    ok(
+      'ordered_cleanup_blocked_bar_keeps_clock_and_customer_active',
+      m.resources.filter((x) => (x.type === 'test_clock' || x.type === 'customer') && !x.deletedAt).length === 2,
+    );
+  }
+  // 3) Sub no cancelada: ni siquiera se intenta el hard-delete.
+  {
+    const m = mkManifest();
+    const { calls, deps } = mkDeps(m, { cancelWorks: false });
+    const r = await runOrderedCleanup({ secret: 'x', manifest: m, baseUrl: 'http://x', cleanBars: true, deps });
+    ok('ordered_cleanup_sub_not_canceled_skips_bar_delete', !calls.includes('bar') && r.subscriptionsStillActive === 1);
+    ok('ordered_cleanup_sub_not_canceled_retains_stripe', r.stripeRetainedForVerification === true);
+  }
+  // 4) Sin limpieza de BAR (flag 0): Stripe se limpia completo como antes.
+  {
+    const m = mkManifest();
+    const { calls, deps } = mkDeps(m);
+    const r = await runOrderedCleanup({ secret: 'x', manifest: m, baseUrl: 'http://x', cleanBars: false, deps });
+    ok('ordered_cleanup_without_bar_flag_cleans_stripe', !calls.includes('bar') && r.stripeRetainedForVerification === false);
+  }
+  // 5) Fase inválida rechazada (sin red).
+  {
+    let threw = false;
+    try {
+      await cleanupManifestResources('sk_test_x', { runId: 'e9187aaa', resources: [] }, { phase: 'bogus' });
+    } catch {
+      threw = true;
+    }
+    ok('cleanup_phase_invalid_rejected', threw);
+  }
+  // 6) Fases parciales sobre manifiesto vacío no tocan red ni fallan.
+  {
+    const empty = { runId: 'e9187aaa', resources: [] };
+    const a = await cleanupManifestResources('sk_test_x', empty, { phase: 'cancel_subscriptions', deleteClocks: false });
+    const b = await cleanupManifestResources('sk_test_x', empty, { phase: 'remaining', deleteClocks: true });
+    ok('cleanup_phases_noop_on_empty_manifest', a.length === 0 && b.length === 0);
+  }
+
+  if (failed) {
+    console.error(`[e9.18.7-ordered-cleanup] FAIL count=${failed}`);
+    process.exit(1);
+  }
+  info('OFFLINE_E9_18_7_ORDERED_CLEANUP=PASS');
+}
+
 async function main() {
   const mode = (process.argv[2] || 'offline').trim();
   if (mode === 'offline') {
     offlineIntegralMain();
+    await offlineOrderedCleanupMain();
     return;
   }
   if (mode === 'matrix') {
@@ -2870,9 +3159,14 @@ async function main() {
     const baseUrl = String(process.env.DQ_IT01_BASE_URL || E9_10_IT01_BASE_URL).trim();
     const manifest = loadManifest(runId);
     const invBefore = inventoryManifestResidual(manifest);
-    if (invBefore.stripeActiveCount > 0) {
+    // E.9.18.7: solo exige que no queden suscripciones/schedules Stripe operativos (la cancelación debe
+    // preceder al hard-delete). Customers/PM/Test Clocks se conservan a propósito para poder verificar.
+    const subsActive =
+      activeResources(manifest, 'subscription').length +
+      activeResources(manifest, 'subscription_schedule').length;
+    if (subsActive > 0) {
       throw new Error(
-        `cleanup_bar_fixtures_blocked_stripe_active count=${invBefore.stripeActiveCount} (run verify-stripe-residual-ro / resume-cleanup first)`,
+        `cleanup_bar_fixtures_blocked_stripe_subscription_active count=${subsActive} (cancelar primero: resume-cleanup / reconcile-stripe-manifest-ro)`,
       );
     }
     const barCleanup = await cleanupBarFixturesFromManifest(baseUrl, manifest);
@@ -2911,21 +3205,25 @@ async function main() {
     classifyStripeIntegrationKey(secret);
     await pinAccount(secret);
     const manifest = loadManifest(runId);
-    const cleaned = await cleanupManifestResources(secret, manifest, { deleteClocks: true });
-    saveManifest(manifest);
-    info(`resume_cleanup exact_run_id=${runId} cleaned=${cleaned.length} remaining=${activeResources(manifest).length}`);
-    if (String(process.env.DRINKQUEST_IT_E9_10_CLEANUP_BAR_FIXTURES || '') === '1') {
-      const baseUrl = String(process.env.DQ_IT01_BASE_URL || E9_10_IT01_BASE_URL).trim();
-      const barCleanup = await cleanupBarFixturesFromManifest(baseUrl, manifest);
-      saveManifest(manifest);
+    // E.9.18.7: mismo orden que execute-integral (cancelar sub > hard-delete BAR > resto Stripe).
+    const baseUrl = String(process.env.DQ_IT01_BASE_URL || E9_10_IT01_BASE_URL).trim();
+    const cleanBars = String(process.env.DRINKQUEST_IT_E9_10_CLEANUP_BAR_FIXTURES || '') === '1';
+    const ordered = await runOrderedCleanup({ secret, manifest, baseUrl, cleanBars });
+    info(
+      `resume_cleanup exact_run_id=${runId} order=${ordered.order.join('>')} cleaned=${ordered.cleaned.length} remaining=${activeResources(manifest).length}`,
+    );
+    if (ordered.barCleanup) {
       info(
-        `bar_fixture_cleanup exact_run_id=${runId} deleted=${barCleanup.deleted} blocked=${barCleanup.blocked} remaining=${activeResources(manifest, 'bar_fixture').length}`,
+        `bar_fixture_cleanup exact_run_id=${runId} deleted=${ordered.barCleanup.deleted} blocked=${ordered.barCleanup.blocked} remaining=${activeResources(manifest, 'bar_fixture').length}`,
       );
-      if (barCleanup.blocked > 0 || barCleanup.failed > 0) {
-        info('E9_10_2_RESUME_CLEANUP=DONE_WITH_BAR_RESIDUAL');
-        process.exitCode = 1;
-        return;
-      }
+    }
+    if (
+      ordered.stripeRetainedForVerification ||
+      (ordered.barCleanup && (ordered.barCleanup.blocked > 0 || ordered.barCleanup.failed > 0))
+    ) {
+      info('E9_10_2_RESUME_CLEANUP=DONE_WITH_BAR_RESIDUAL');
+      process.exitCode = 1;
+      return;
     }
     info('E9_10_2_RESUME_CLEANUP=DONE');
     return;

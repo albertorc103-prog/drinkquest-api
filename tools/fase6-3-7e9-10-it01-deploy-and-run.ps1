@@ -597,12 +597,24 @@ function Get-RevalidationStatusFromResults {
   $rows = Get-OptProp -Obj $ResultsObj -Name 'results' -Default $null
   if ($null -eq $rows) { return 'FAILED' }
 
+  # E.9.18.7: veredictos separados. Un cleanup pendiente (CHECK_RESIDUAL en E9-I01/CLEAN) NO invalida la
+  # evidencia comercial cuando verdicts.commercial=PASS, pero impide el PASS global.
+  $verdicts = Get-OptProp -Obj $ResultsObj -Name 'verdicts' -Default $null
+  $commercialPass = $false
+  if ($null -ne $verdicts) {
+    $commercialPass = ([string](Get-OptProp -Obj $verdicts -Name 'commercial' -Default '') -eq 'PASS')
+  }
+
   $hardFail = 0
   $pending = 0
   $passed = 0
+  $cleanupPending = 0
   foreach ($row in @($rows)) {
     $st = [string](Get-OptProp -Obj $row -Name 'status' -Default '')
-    if ($st -in @('FAIL_OR_BLOCKED', 'CHECK_RESIDUAL', 'CHECK', 'FAILED', '')) {
+    $rowId = [string](Get-OptProp -Obj $row -Name 'id' -Default '')
+    if ($commercialPass -and $rowId -eq 'E9-I01/CLEAN' -and $st -eq 'CHECK_RESIDUAL') {
+      $cleanupPending += 1
+    } elseif ($st -in @('FAIL_OR_BLOCKED', 'CHECK_RESIDUAL', 'CHECK', 'FAILED', '')) {
       $hardFail += 1
     } elseif ($st -match '^(PENDING|SKIPPED|BLOCKED_|READY_WITH_|REQUIRES_|STRIPE_OBSERVED_PENDING_)') {
       $pending += 1
@@ -613,6 +625,7 @@ function Get-RevalidationStatusFromResults {
     }
   }
   if ($hardFail -gt 0) { return 'FAILED' }
+  if ($cleanupPending -gt 0) { return 'COMMERCIAL_PASS_CLEANUP_PENDING' }
   if ($pending -gt 0) { return 'COMPLETED_WITH_PENDING' }
   if ($passed -gt 0) { return 'PASS' }
   return 'FAILED'
@@ -903,9 +916,21 @@ function Invoke-E910RevalidationFlow {
           $resObj = $null
         }
         $evaluated = Get-RevalidationStatusFromResults -ResultsObj $resObj
+        # E.9.18.7: emitir los tres veredictos persistidos en los resultados (si existen).
+        $vObj = Get-OptProp -Obj $resObj -Name 'verdicts' -Default $null
+        if ($null -ne $vObj) {
+          & $emit ('E9_10_2_VERDICT_COMMERCIAL=' + [string](Get-OptProp -Obj $vObj -Name 'commercial' -Default 'n/a'))
+          & $emit ('E9_10_2_VERDICT_CLEANUP=' + [string](Get-OptProp -Obj $vObj -Name 'cleanup' -Default 'n/a'))
+          & $emit ('E9_10_2_VERDICT_GLOBAL=' + [string](Get-OptProp -Obj $vObj -Name 'global' -Default 'n/a'))
+        }
         if ($evaluated -in @('PASS', 'COMPLETED_WITH_PENDING')) {
           $finalStatus = $evaluated
           $exitCode = 0
+        } elseif ($evaluated -eq 'COMMERCIAL_PASS_CLEANUP_PENDING') {
+          # Evidencia comercial válida, pero NO es PASS global: exit != 0 y sin DONE.
+          $finalStatus = $evaluated
+          $exitCode = 1
+          if (-not $failureReason) { $failureReason = 'cleanup_pending_blocks_global_pass (commercial evidence preserved)' }
         } else {
           $finalStatus = 'FAILED'
           $exitCode = 1
@@ -1292,6 +1317,74 @@ function Assert-StageAuthIsolationOffline {
       -PostHealthAction { } `
       -LoadResultsAction { param($rid) [pscustomobject]@{ failed = $false; results = @([pscustomobject]@{ id = 'E9-T11'; status = 'FAIL_OR_BLOCKED' }) } })
     Ok 'hard_fail_row_marks_failed_no_false_done' ($rHardFailRow.Status -eq 'FAILED' -and $rHardFailRow.ExitCode -ne 0 -and (-not $rHardFailRow.DoneEmitted))
+
+    # 7b) E.9.18.7: cleanup pendiente con evidencia comercial PASS -> no es PASS global ni FAILED comercial
+    Set-SimEntryAuth
+    $rCommPassCleanPending = Select-E910RevalidationOutcome -Raw @(Invoke-E910RevalidationFlow -Quiet -RunsRoot $tmpRunsRoot `
+      -PrecheckAction { } `
+      -EnableWebhookAction { } `
+      -WebhookEnabledRoAction { } `
+      -ExecuteIntegralAction { param($rc) Set-Content -Path $env:DRINKQUEST_IT_E9_10_RUN_ID_FILE -Value $exactId -NoNewline; $rc.code = 0 } `
+      -ResumeCleanupAction { param($rid, $rc) $rc.code = 0 } `
+      -DisableWebhookAction { } `
+      -PostWebhookRoAction { } `
+      -PostHealthAction { } `
+      -LoadResultsAction { param($rid) [pscustomobject]@{
+          failed = $false
+          verdicts = [pscustomobject]@{ commercial = 'PASS'; cleanup = 'PENDING'; global = 'COMMERCIAL_PASS_CLEANUP_PENDING' }
+          results = @(
+            [pscustomobject]@{ id = 'E9-SYNC-SMOKE-link-and-plan'; status = 'PASS'; canApprove = $true },
+            [pscustomobject]@{ id = 'E9-I01/CLEAN'; status = 'CHECK_RESIDUAL' }
+          )
+        } })
+    Ok 'commercial_pass_cleanup_pending_is_not_global_pass' (
+      $rCommPassCleanPending.Status -eq 'COMMERCIAL_PASS_CLEANUP_PENDING' -and
+      $rCommPassCleanPending.ExitCode -ne 0 -and
+      (-not $rCommPassCleanPending.DoneEmitted)
+    )
+    Ok 'commercial_pass_cleanup_pending_emits_three_verdicts' (
+      (($rCommPassCleanPending.Events -join "`n") -match 'E9_10_2_VERDICT_COMMERCIAL=PASS') -and
+      (($rCommPassCleanPending.Events -join "`n") -match 'E9_10_2_VERDICT_CLEANUP=PENDING') -and
+      (($rCommPassCleanPending.Events -join "`n") -match 'E9_10_2_VERDICT_GLOBAL=COMMERCIAL_PASS_CLEANUP_PENDING')
+    )
+
+    # Sin veredicto comercial PASS, CHECK_RESIDUAL sigue siendo FAILED (comportamiento previo)
+    Set-SimEntryAuth
+    $rCleanNoCommercial = Select-E910RevalidationOutcome -Raw @(Invoke-E910RevalidationFlow -Quiet -RunsRoot $tmpRunsRoot `
+      -PrecheckAction { } `
+      -EnableWebhookAction { } `
+      -WebhookEnabledRoAction { } `
+      -ExecuteIntegralAction { param($rc) Set-Content -Path $env:DRINKQUEST_IT_E9_10_RUN_ID_FILE -Value $exactId -NoNewline; $rc.code = 0 } `
+      -ResumeCleanupAction { param($rid, $rc) $rc.code = 0 } `
+      -DisableWebhookAction { } `
+      -PostWebhookRoAction { } `
+      -PostHealthAction { } `
+      -LoadResultsAction { param($rid) [pscustomobject]@{
+          failed = $false
+          results = @([pscustomobject]@{ id = 'E9-I01/CLEAN'; status = 'CHECK_RESIDUAL' })
+        } })
+    Ok 'check_residual_without_commercial_pass_still_failed' ($rCleanNoCommercial.Status -eq 'FAILED' -and $rCleanNoCommercial.ExitCode -ne 0)
+
+    # Un hard-fail comercial nunca se degrada a cleanup pendiente
+    Set-SimEntryAuth
+    $rCommFailCleanPending = Select-E910RevalidationOutcome -Raw @(Invoke-E910RevalidationFlow -Quiet -RunsRoot $tmpRunsRoot `
+      -PrecheckAction { } `
+      -EnableWebhookAction { } `
+      -WebhookEnabledRoAction { } `
+      -ExecuteIntegralAction { param($rc) Set-Content -Path $env:DRINKQUEST_IT_E9_10_RUN_ID_FILE -Value $exactId -NoNewline; $rc.code = 0 } `
+      -ResumeCleanupAction { param($rid, $rc) $rc.code = 0 } `
+      -DisableWebhookAction { } `
+      -PostWebhookRoAction { } `
+      -PostHealthAction { } `
+      -LoadResultsAction { param($rid) [pscustomobject]@{
+          failed = $false
+          verdicts = [pscustomobject]@{ commercial = 'PASS'; cleanup = 'PENDING'; global = 'COMMERCIAL_PASS_CLEANUP_PENDING' }
+          results = @(
+            [pscustomobject]@{ id = 'E9-T11'; status = 'FAIL_OR_BLOCKED' },
+            [pscustomobject]@{ id = 'E9-I01/CLEAN'; status = 'CHECK_RESIDUAL' }
+          )
+        } })
+    Ok 'hard_fail_row_not_masked_by_cleanup_pending' ($rCommFailCleanPending.Status -eq 'FAILED' -and $rCommFailCleanPending.ExitCode -ne 0)
 
     # 8) Contaminacion del success stream (logs + multiples objetos) -> Select-E910 aisla ExitCode
     $contamRaw = @(

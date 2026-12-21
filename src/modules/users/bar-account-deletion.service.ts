@@ -188,7 +188,7 @@ export class BarAccountDeletionService {
 
           // Bloqueo de seguridad: no hard-delete automático con Stripe vinculado
           // mientras la cancelación en proveedor no esté autorizada y operativa.
-          await this.assertHardDeleteAllowedForBilling(tx, bar.id);
+          const billing = await this.assertHardDeleteAllowedForBilling(tx, bar.id);
 
           // Un solo ownerUserId en el esquema: no hay co-titulares que transferir.
           await this.accessRevocation.markRevoked(user.id);
@@ -201,7 +201,13 @@ export class BarAccountDeletionService {
           await this.closeCommercialSurface(tx, bar.id, now, notifyUserIds);
 
           // 2) Suscripción local + outbox proveedor (sin cancelación real Stripe).
-          const subOutcome = await this.cancelLocalSubscription(tx, bar.id, user.id, now);
+          const subOutcome = await this.cancelLocalSubscription(
+            tx,
+            bar.id,
+            user.id,
+            now,
+            billing.providerCanceled,
+          );
 
           // 3) Keys propias (avatar/feed/chat/UploadAsset) excluyendo medios aún referenciados por el bar.
           const storageKeys = await this.userDeletion.collectOwnedStorageKeys(
@@ -335,18 +341,21 @@ export class BarAccountDeletionService {
   private async assertHardDeleteAllowedForBilling(
     tx: Prisma.TransactionClient,
     barId: string,
-  ): Promise<void> {
+  ): Promise<{ providerCanceled: boolean }> {
     const sub = await tx.barSubscription.findUnique({
       where: { barId },
       select: { stripeSubscriptionId: true, stripeCustomerId: true, status: true },
     });
-    if (!sub?.stripeSubscriptionId?.trim()) return;
+    if (!sub?.stripeSubscriptionId?.trim()) return { providerCanceled: false };
 
     // Override ops: solo tras cancelación manual ya verificada en Stripe.
-    if (process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED === '1') return;
+    if (process.env.BAR_HARD_DELETE_ALLOW_STRIPE_LINKED === '1') {
+      return { providerCanceled: false };
+    }
 
-    // DEF-06: el worker habilitado no autoriza el hard-delete. Hay que cancelar
-    // en Stripe y obtener confirmación antes de borrar la cuenta.
+    // DEF-06: el worker habilitado no autoriza el hard-delete. Hay que obtener confirmación
+    // del proveedor (E.9.18.7: sub ya cancelada verificada en solo lectura, o cancelación
+    // ejecutable) antes de borrar la cuenta.
     const cancelOutcome =
       typeof this.subscriptionCancellation?.cancelStripeBeforeHardDelete === 'function'
         ? await this.subscriptionCancellation.cancelStripeBeforeHardDelete({
@@ -355,7 +364,7 @@ export class BarAccountDeletionService {
             stripeCustomerId: sub.stripeCustomerId ?? null,
           })
         : 'blocked';
-    if (cancelOutcome === 'canceled') return;
+    if (cancelOutcome === 'canceled') return { providerCanceled: true };
 
     throw new ConflictException({
       statusCode: 409,
@@ -507,6 +516,7 @@ export class BarAccountDeletionService {
     barId: string,
     formerUserId: string,
     now: Date,
+    providerConfirmedCanceled = false,
   ): Promise<'completed' | 'pending'> {
     const sub = await tx.barSubscription.findUnique({ where: { barId } });
     if (!sub) {
@@ -546,6 +556,7 @@ export class BarAccountDeletionService {
       formerUserId,
       stripeSubscriptionId: sub.stripeSubscriptionId,
       stripeCustomerId: sub.stripeCustomerId,
+      providerConfirmedCanceled,
     });
   }
 }
