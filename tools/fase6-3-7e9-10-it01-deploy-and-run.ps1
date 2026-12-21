@@ -1043,9 +1043,11 @@ function Invoke-E919PreflightRO {
   }
   Invoke-StripeWebhooksDisabledCheck
 
-  # Permisos Stripe (probes sobre ids inexistentes: 0 mutaciones; no se amplian permisos).
+  # Permisos Stripe: SOLO lectura (GET). Los permisos de ESCRITURA no se pueden probar sin escribir (y un 404 sobre
+  # POST no es prueba): quedan "no verificados" y se confirman a mano en el Dashboard Sandbox (no se amplian permisos).
   $permExit = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'e9-19-permissions-probe' -TimeoutSec 120
-  if ($permExit -ne 0) { throw "e9_19_stripe_permissions_insufficient exit_code=$permExit (no se amplian permisos automaticamente)" }
+  if ($permExit -ne 0) { throw "e9_19_stripe_read_permissions_insufficient exit_code=$permExit (no se amplian permisos automaticamente)" }
+  Write-Safe 'E9_19_STRIPE_WRITE_PERMISSIONS=UNVERIFIED (Invoices:Write, TestClocks:Write/advance, Subscriptions:Write, Customers:Write, PaymentMethods:Write) - confirmar en Dashboard Sandbox; ver docs E.9.19 §5'
 
   $env:DRINKQUEST_IT_E9_PREFLIGHT_RUN_ID = 'preflight01'
   $pfExit = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'preflight-fixtures'
@@ -1091,7 +1093,60 @@ function Assert-E919Offline {
   $self = Get-Content -Raw -LiteralPath $PSCommandPath
   if ($self -notmatch ("-Mode 'execute-" + "e9-19'")) { throw 'e9_19_offline_mode_not_wired' }
   if ($self -notmatch ("-Mode 'e9-19-permissions-" + "probe'")) { throw 'e9_19_offline_permission_probe_not_wired' }
+
+  # --- Preflight estrictamente READ_ONLY ---
+  $pfStart = $self.IndexOf("if (`$Mode -eq 'e9-19-" + "preflight')")
+  $pfEnd = $self.IndexOf('# ---------- E9-19-' + 'EXECUTE')
+  if ($pfStart -lt 0 -or $pfEnd -le $pfStart) { throw 'e9_19_offline_preflight_block_not_found' }
+  $pfBlock = $self.Substring($pfStart, $pfEnd - $pfStart)
+  if ($pfBlock -notmatch 'Assert-E919NoWriteGates') { throw 'e9_19_offline_preflight_must_refuse_write_gates' }
+  if ($pfBlock -match 'Invoke-E910RevalidationFlow|execute-e9-19|resume-cleanup|Enable|Invoke-RenderDeploy') { throw 'e9_19_offline_preflight_block_not_read_only' }
+  $pfFn = (Get-Command Invoke-E919PreflightRO).ScriptBlock.ToString()
+  if ($pfFn -match '(?i)-Method\s+(POST|PUT|PATCH|DELETE)|Invoke-RenderDeploy|Set-Render|Patch-Render|Update-RenderEnv') { throw 'e9_19_offline_preflight_function_has_mutation' }
+  if ($pfFn -match "execute-" + "e9-19|execute-integral|execute-selective|resume-cleanup") { throw 'e9_19_offline_preflight_function_runs_executor' }
+  Write-Safe 'OK e9_19_preflight_is_read_only'
+
+  # R1 / estados del slot: FAIL_* => FAILED (defecto confirmado); PENDING_* => COMPLETED_WITH_PENDING; nunca PASS.
+  $mkRes = { param($st) [pscustomobject]@{ failed = $false; results = @([pscustomobject]@{ id = 'E9-F01/F02/F04-renewal-fail-grace-day0'; status = $st }) } }
+  if ((Get-RevalidationStatusFromResults (& $mkRes 'FAIL_R1_GRACE_NOT_STARTED')) -ne 'FAILED') { throw 'e9_19_offline_r1_fail_must_be_FAILED' }
+  if ((Get-RevalidationStatusFromResults (& $mkRes 'FAIL_GRACE_STATE_MISMATCH')) -ne 'FAILED') { throw 'e9_19_offline_grace_mismatch_must_be_FAILED' }
+  if ((Get-RevalidationStatusFromResults (& $mkRes 'PENDING_ACCESS_NOT_PAST_DUE')) -ne 'COMPLETED_WITH_PENDING') { throw 'e9_19_offline_pending_must_be_COMPLETED_WITH_PENDING' }
+  Write-Safe 'OK e9_19_r1_fail_and_pending_map_to_status_without_pass'
+
+  # Gates de escritura: el preflight debe rechazarlos si estan puestos.
+  $prevGate = $env:DRINKQUEST_IT_E9_19_AUTHORIZED
+  try {
+    $env:DRINKQUEST_IT_E9_19_AUTHORIZED = $null
+    if (@(Get-E919WriteGatesSet).Count -ne 0) { throw 'e9_19_offline_write_gate_false_positive' }
+    $env:DRINKQUEST_IT_E9_19_AUTHORIZED = '1'
+    if (@(Get-E919WriteGatesSet) -notcontains 'DRINKQUEST_IT_E9_19_AUTHORIZED') { throw 'e9_19_offline_write_gate_not_detected' }
+  } finally { $env:DRINKQUEST_IT_E9_19_AUTHORIZED = $prevGate }
+  Write-Safe 'OK e9_19_preflight_refuses_write_gates'
+
+  # Execute: exige confirmacion manual de permisos de escritura Stripe.
+  if ($self -notmatch 'DRINKQUEST_IT_E9_19_STRIPE_WRITE_PERMS_CONFIRMED') { throw 'e9_19_offline_write_perms_confirmation_not_required' }
+  $exStart = $self.IndexOf("if (`$Mode -eq 'e9-19-" + "execute')")
+  $exBlock = $self.Substring($exStart, [Math]::Min(1800, $self.Length - $exStart))
+  if ($exBlock -notmatch 'STRIPE_WRITE_PERMS_CONFIRMED') { throw 'e9_19_offline_execute_does_not_check_write_perms_confirmation' }
+  Write-Safe 'OK e9_19_execute_requires_manual_write_perm_confirmation'
   Write-Safe 'OFFLINE_E9_19_WORKTREE_AND_GRACE_RULES=PASS'
+}
+
+function Get-E919WriteGatesSet {
+  $set = @()
+  foreach ($n in $WriteGateVars) {
+    $v = [System.Environment]::GetEnvironmentVariable($n)
+    if (-not [string]::IsNullOrWhiteSpace($v)) { $set += $n }
+  }
+  return $set
+}
+
+function Assert-E919NoWriteGates {
+  $set = @(Get-E919WriteGatesSet)
+  if ($set.Count -gt 0) {
+    throw ("e9_19_preflight_is_read_only_but_write_gates_are_set keys=" + ($set -join ',') + ' (quite esas variables antes del preflight)')
+  }
+  Write-Safe 'E9_19_PREFLIGHT_NO_WRITE_GATES=1'
 }
 
 function Assert-NoPriorTempAuth {
@@ -2030,8 +2085,9 @@ if ($Mode -eq 'sync-smoke-execute') {
 
 # ---------- E9-19-PREFLIGHT (solo lectura; 0 recursos; sin webhook) ----------
 if ($Mode -eq 'e9-19-preflight') {
-  Write-Safe 'mode=e9-19-preflight (READ_ONLY; 0 recursos; webhook NO se habilita)'
+  Write-Safe 'mode=e9-19-preflight (READ_ONLY estricto: solo GET; 0 recursos; webhook NO se habilita)'
   Assert-NoPriorTempAuth
+  Assert-E919NoWriteGates
   if ([string]::IsNullOrWhiteSpace([string]$env:RENDER_API_KEY)) { throw 'RENDER_API_KEY_missing' }
   if ([string]::IsNullOrWhiteSpace([string]$env:DQ_IT_STRIPE_SECRET_KEY)) { throw 'DQ_IT_STRIPE_SECRET_KEY_missing' }
   $tgt = [string]$env:DRINKQUEST_IT_E9_TARGET_SHA_IT01
@@ -2049,6 +2105,11 @@ if ($Mode -eq 'e9-19-preflight') {
 if ($Mode -eq 'e9-19-execute') {
   Write-Safe 'mode=e9-19-execute (slots: upgrade-fail, first-charge-fail, renewal-grace; 1 ventana webhook; sin Checkout; dia 8 NO aprobado)'
   if ([string]$env:DRINKQUEST_IT_E9_19_AUTHORIZED -ne '1') { Clear-E910Auth; throw 'e9_19_not_authorized (set DRINKQUEST_IT_E9_19_AUTHORIZED=1)' }
+  # Los permisos de ESCRITURA de la clave Stripe no se pueden probar de forma read-only: el owner los confirma en el Dashboard Sandbox.
+  if ([string]$env:DRINKQUEST_IT_E9_19_STRIPE_WRITE_PERMS_CONFIRMED -ne '1') {
+    Clear-E910Auth
+    throw 'e9_19_stripe_write_permissions_not_confirmed (verifique en Dashboard Sandbox y set DRINKQUEST_IT_E9_19_STRIPE_WRITE_PERMS_CONFIRMED=1; ver docs E.9.19 §5)'
+  }
   $runsRootPath = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path '..\backups\fase6-3-7e9-runs'))
   $targetShaLive = [string]$env:DRINKQUEST_IT_E9_TARGET_SHA_IT01
   $toolSha = [string]$env:DRINKQUEST_IT_E9_19_TOOL_SHA
@@ -2117,6 +2178,9 @@ if ($Mode -eq 'e9-19-execute') {
         $null = Invoke-WithStageEnv -Stage 'RO' -ClearNames $WriteGateVars -SetMap @{ E9_10_RUN_ID = [string]$rid; DRINKQUEST_IT_STRIPE_E9_RESUME_RUN_ID = [string]$rid } -Action {
           $invExit = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'inventory-residual' -TimeoutSec 300
           Write-Safe "E9_19_POST_INVENTORY_EXIT=$invExit"
+          # Conserva evidencia del ORDEN de eventos Stripe (R1) con solo GET; no fatal, no muta nada.
+          $auditExit = Invoke-NodeHostOnly -ScriptPath '.\tools\fase6-3-7e9-10-2-integral.mjs' -Mode 'audit-webhook-history-ro' -TimeoutSec 300
+          Write-Safe "E9_19_POST_WEBHOOK_HISTORY_RO_EXIT=$auditExit (evidencia R1; e9-11-1-webhook-history-ro.json)"
         }
       }
       $p = Join-Path $runsRootPath (Join-Path $rid 'e9-10-2-integral-results.json')

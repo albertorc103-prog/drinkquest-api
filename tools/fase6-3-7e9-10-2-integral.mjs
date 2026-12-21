@@ -63,7 +63,8 @@ import {
   E9_D71_FALSE_PASS_INVALIDATIONS,
   E9_10_2_SELECT_ALIASES,
   classifyInvoiceSubscriptionCompat,
-  classifyStripePermissionProbe,
+  classifyStripeReadProbe,
+  classifyRenewalGraceOutcome,
   evaluateStripeDrinkQuestAlignment,
   isStripeSyncedAccess,
   looksLikeUnsyncedLocalTrial,
@@ -100,51 +101,32 @@ export const PM_CHARGE_FAIL = 'pm_card_chargeCustomerFail';
 const PM_FAIL = PM_CHARGE_FAIL;
 
 /**
- * E.9.19 — probes de permisos de la clave Stripe restringida. Los POST apuntan a ids INEXISTENTES:
- * con permiso → 404 resource_missing (nada se muta); sin permiso → 403 permission_error.
+ * E.9.19 — permisos de la clave Stripe restringida. El PREFLIGHT es estrictamente READ_ONLY: solo consultas GET
+ * (200 = lectura concedida, 403 = falta). Un 404 sobre un POST NO prueba permiso de escritura (Stripe puede resolver
+ * el recurso antes de autorizar), por lo que los permisos de ESCRITURA no se sondean con POST: se listan como
+ * "no verificados" y deben confirmarse manualmente en el Dashboard Sandbox (E9_19_WRITE_PERMISSIONS_MANUAL).
  */
 export const E9_19_PERMISSION_PROBES = Object.freeze([
   { id: 'invoices_read', permission: 'Invoices:Read', method: 'GET', path: '/invoices?limit=1' },
   { id: 'subscriptions_read', permission: 'Subscriptions:Read', method: 'GET', path: '/subscriptions?limit=1' },
+  { id: 'customers_read', permission: 'Customers:Read', method: 'GET', path: '/customers?limit=1' },
+  { id: 'payment_methods_read', permission: 'PaymentMethods:Read', method: 'GET', path: '/payment_methods?limit=1&type=card' },
   { id: 'test_clocks_read', permission: 'TestClocks:Read', method: 'GET', path: '/test_helpers/test_clocks?limit=1' },
   { id: 'events_read', permission: 'Events:Read', method: 'GET', path: '/events?limit=1' },
-  {
-    id: 'invoices_write',
-    permission: 'Invoices:Write',
-    method: 'POST',
-    path: '/invoices/in_e919_permission_probe/pay',
-    fields: {},
-  },
-  {
-    id: 'test_clocks_write',
-    permission: 'TestClocks:Write',
-    method: 'POST',
-    path: '/test_helpers/test_clocks/clock_e919_permission_probe/advance',
-    fields: { frozen_time: 4102444800 },
-  },
-  {
-    id: 'subscriptions_write',
-    permission: 'Subscriptions:Write',
-    method: 'POST',
-    path: '/subscriptions/sub_e919_permission_probe',
-    fields: { 'metadata[e919_probe]': '1' },
-  },
-  {
-    id: 'customers_write',
-    permission: 'Customers:Write',
-    method: 'POST',
-    path: '/customers/cus_e919_permission_probe',
-    fields: { 'metadata[e919_probe]': '1' },
-  },
-  {
-    id: 'payment_methods_write',
-    permission: 'PaymentMethods:Write',
-    method: 'POST',
-    path: '/payment_methods/pm_e919_permission_probe/attach',
-    fields: { customer: 'cus_e919_permission_probe' },
-  },
+  { id: 'prices_read', permission: 'Prices:Read', method: 'GET', path: '/prices?limit=1' },
 ]);
 
+/**
+ * Permisos de ESCRITURA que ningún GET puede comprobar. `provenOn` = evidencia histórica de uso real con la misma
+ * clave (run 465bca45); `null` = sin evidencia → verificación manual obligatoria antes de ejecutar.
+ */
+export const E9_19_WRITE_PERMISSIONS_MANUAL = Object.freeze([
+  { permission: 'Invoices:Write', neededFor: 'recuperacion por pago (POST /invoices/:id/pay)', provenOn: null },
+  { permission: 'TestClocks:Write (advance)', neededFor: 'avanzar el Test Clock (first-charge-fail, renewal-grace)', provenOn: 'create/delete en 465bca45; advance NO ejercido' },
+  { permission: 'Subscriptions:Write', neededFor: 'crear suscripcion / upgrade (update)', provenOn: '465bca45 (create/update/cancel)' },
+  { permission: 'Customers:Write', neededFor: 'crear customer en Test Clock / default PM', provenOn: '465bca45' },
+  { permission: 'PaymentMethods:Write', neededFor: 'adjuntar PM chargeCustomerFail / valido', provenOn: '465bca45 (attach/detach)' },
+]);
 /** price_id → plan (alineación Stripe↔DrinkQuest en E.9.19). */
 const PRICE_TO_PLAN = Object.freeze(
   Object.fromEntries(Object.entries(EXPECTED_PRICES).map(([plan, p]) => [p.id, plan])),
@@ -2239,6 +2221,28 @@ export async function runExecuteIntegral(env = process.env) {
             expectedPlan: 'EXPLORER',
           });
           const graceOk = dqReq.ok === true && graceAlign.ok === true && stripeOk === true;
+          // R1: clasificación explícita (sin debilitar predicados). Si hay defecto, se conserva el access observado,
+          // el estado Stripe y la factura; NO se intenta recuperación (no se altera el estado que evidencia el defecto).
+          const graceClass = classifyRenewalGraceOutcome({ stripeRenewalRejected: stripeOk, access: dq.access, plan: 'EXPLORER' });
+          const r1Evidence =
+            graceClass.verdict === 'PASS'
+              ? null
+              : {
+                  classification: graceClass,
+                  accessObserved: dq.access ?? null,
+                  pollWaitedMs: dq.waitedMs ?? null,
+                  pollCount: dq.polls ?? null,
+                  stripeSubStatus: after?.status || null,
+                  latestInvoice: {
+                    id: after?.latest_invoice?.id || null,
+                    status: after?.latest_invoice?.status || null,
+                    attemptCount: after?.latest_invoice?.attempt_count ?? null,
+                    billingReason: after?.latest_invoice?.billing_reason || null,
+                  },
+                  note: graceClass.r1Candidate
+                    ? 'R1: Stripe rechazó la renovación pero DrinkQuest quedó PAST_DUE sin gracia (posible customer.subscription.updated antes que invoice.payment_failed). Revisar e9-11-1-webhook-history-ro.json para el orden de eventos. Defecto comercial: requiere decisión/autorización sobre src/.'
+                    : 'Resultado no concluyente o discrepancia; ver classification.',
+                };
           let recovery = null;
           if (graceOk) {
             // Recuperación desde gracia (misma suscripción): PM válido + pago efectivo → ACTIVE sin gracia.
@@ -2284,9 +2288,13 @@ export async function runExecuteIntegral(env = process.env) {
             stripeVerified: allStripe,
             drinkquestVerified: allDq,
             statusHint: allDq ? undefined : dqReq.statusHint || 'PENDING_STRICT_RENEWAL_GRACE_EVIDENCE',
+            // FAIL_* (defecto confirmado) o PENDING_* (inconcluso) explícitos; nunca PASS ni se debilita el predicado.
+            forceStatus: graceClass.verdict === 'PASS' ? undefined : graceClass.status,
             detail: {
               access: dq.access,
               subStatus: after?.status || null,
+              graceClassification: graceClass,
+              r1Evidence,
               graceAlignment: graceAlign,
               recovery,
               timings: { graceStartWaitedMs: dq.waitedMs ?? null, graceStartPolls: dq.polls ?? null },
@@ -2426,6 +2434,10 @@ export async function runExecuteIntegral(env = process.env) {
           canApprove: false,
           layer: 'INTEGRAL_DRINKQUEST_E2E',
         };
+      }
+      // E.9.19 (R1): estado explícito FAIL_*/PENDING_* del slot; prevalece sobre el genérico y nunca produce PASS.
+      if (outcome.forceStatus) {
+        row = { ...row, status: outcome.forceStatus, canApprove: false, layer: 'INTEGRAL_DRINKQUEST_E2E' };
       }
       if (!outcome.drinkquestVerified && row.status === 'PASS') {
         row = {
@@ -3259,15 +3271,81 @@ export function offlineIntegralMain() {
     !evaluateStripeDrinkQuestAlignment({ stripeSub: { ...alignSub, status: 'past_due' }, access: mk(), priceToPlan: PRICE_TO_PLAN, expectedPlan: 'EXPLORER' }).ok,
   );
   // permisos y selección
-  ok('e919_perm_probe_404_is_granted', classifyStripePermissionProbe(404, { error: { code: 'resource_missing' } }) === 'granted');
-  ok('e919_perm_probe_403_is_missing', classifyStripePermissionProbe(403, { error: { type: 'permission_error' } }) === 'missing');
-  ok('e919_perm_probe_401_is_credentials', classifyStripePermissionProbe(401, {}) === 'credentials_invalid');
-  ok('e919_perm_probe_500_unexpected', classifyStripePermissionProbe(500, {}) === 'unexpected');
+  ok('e919_perm_read_200_is_granted', classifyStripeReadProbe(200, { data: [] }) === 'granted');
+  ok('e919_perm_read_404_is_NOT_granted', classifyStripeReadProbe(404, { error: { code: 'resource_missing' } }) !== 'granted');
+  ok('e919_perm_read_404_is_inconclusive', classifyStripeReadProbe(404, { error: { code: 'resource_missing' } }) === 'inconclusive');
+  ok('e919_perm_read_403_is_missing', classifyStripeReadProbe(403, { error: { type: 'permission_error' } }) === 'missing');
+  ok('e919_perm_read_401_is_credentials', classifyStripeReadProbe(401, {}) === 'credentials_invalid');
+  ok('e919_perm_read_500_unexpected', classifyStripeReadProbe(500, {}) === 'unexpected');
   ok(
-    'e919_perm_probe_writes_only_target_nonexistent_ids',
-    E9_19_PERMISSION_PROBES.filter((p) => p.method === 'POST').every((p) => p.path.includes('e919_permission_probe')) &&
-      E9_19_PERMISSION_PROBES.some((p) => p.id === 'invoices_write') &&
-      E9_19_PERMISSION_PROBES.filter((p) => p.method !== 'GET' && p.method !== 'POST').length === 0,
+    'e919_preflight_probes_are_get_only',
+    E9_19_PERMISSION_PROBES.length > 0 &&
+      E9_19_PERMISSION_PROBES.every((p) => p.method === 'GET' && !p.fields && !/_probe/.test(p.path)),
+  );
+  ok(
+    'e919_preflight_has_no_write_probe_and_invoices_read_is_probed',
+    !E9_19_PERMISSION_PROBES.some((p) => /write/i.test(p.id)) && E9_19_PERMISSION_PROBES.some((p) => p.id === 'invoices_read'),
+  );
+  ok(
+    'e919_write_permissions_listed_as_manual_unverified',
+    E9_19_WRITE_PERMISSIONS_MANUAL.some((w) => w.permission === 'Invoices:Write' && w.provenOn === null) &&
+      E9_19_WRITE_PERMISSIONS_MANUAL.some((w) => w.permission.startsWith('TestClocks:Write')),
+  );
+  {
+    const t0 = Date.parse('2026-02-01T00:00:00.000Z');
+    const baseAccess = {
+      status: 'PAST_DUE',
+      plan: 'EXPLORER',
+      qrEnabled: true,
+      promoEnabled: false,
+      access: { subscriptionActive: true, canGenerateQr: true, canUsePromotions: false },
+      commercialState: 'RENEWAL_GRACE',
+      graceStartedAt: new Date(t0).toISOString(),
+      graceEndsAt: new Date(t0 + 7 * 86400000).toISOString(),
+      pendingPlan: null,
+    };
+    const r1Access = {
+      ...baseAccess,
+      access: { subscriptionActive: false, canGenerateQr: false, canUsePromotions: false },
+      qrEnabled: false,
+      commercialState: 'FIRST_PAYMENT_REJECTED',
+      graceStartedAt: null,
+      graceEndsAt: null,
+    };
+    ok('e919_r1_grace_ok_is_pass', classifyRenewalGraceOutcome({ stripeRenewalRejected: true, access: baseAccess }).verdict === 'PASS');
+    const r1 = classifyRenewalGraceOutcome({ stripeRenewalRejected: true, access: r1Access });
+    ok('e919_r1_past_due_without_grace_is_FAIL_not_pending', r1.verdict === 'FAIL' && r1.status === 'FAIL_R1_GRACE_NOT_STARTED' && r1.r1Candidate === true);
+    ok('e919_r1_predicate_not_weakened', predicateRenewalGraceStarted(r1Access, { plan: 'EXPLORER' }) === false);
+    ok(
+      'e919_r1_wrong_grace_window_is_FAIL_mismatch',
+      classifyRenewalGraceOutcome({
+        stripeRenewalRejected: true,
+        access: { ...baseAccess, graceEndsAt: new Date(t0 + 3 * 86400000).toISOString() },
+      }).status === 'FAIL_GRACE_STATE_MISMATCH',
+    );
+    ok(
+      'e919_r1_still_active_is_PENDING',
+      classifyRenewalGraceOutcome({ stripeRenewalRejected: true, access: { ...baseAccess, status: 'ACTIVE', commercialState: 'PAID_ACTIVE', graceStartedAt: null, graceEndsAt: null } }).verdict === 'PENDING',
+    );
+    ok('e919_r1_stripe_not_proven_is_PENDING', classifyRenewalGraceOutcome({ stripeRenewalRejected: false, access: r1Access }).verdict === 'PENDING');
+    ok('e919_r1_no_access_is_PENDING', classifyRenewalGraceOutcome({ stripeRenewalRejected: true, access: null }).verdict === 'PENDING');
+    ok(
+      'e919_r1_wired_force_status_and_evidence',
+      prodSrc.includes('classifyRenewalGraceOutcome({ stripeRenewalRejected: stripeOk') &&
+        prodSrc.includes('forceStatus: graceClass.verdict') &&
+        prodSrc.includes('r1Evidence') &&
+        prodSrc.includes('if (outcome.forceStatus)'),
+    );
+    ok('e919_day8_still_not_approved_after_r1_changes', prodSrc.includes('day8Approved: false'));
+  }
+  ok(
+    'e919_probe_mode_never_posts',
+    (() => {
+      const i = selfSrc.indexOf("mode === 'e9-19-permissions-" + "probe'");
+      const j = i >= 0 ? selfSrc.indexOf('if (mode === ', i + 20) : -1;
+      const blk = i >= 0 && j > i ? selfSrc.slice(i, j) : 'POST';
+      return !/'(POST|PUT|PATCH|DELETE)'/.test(blk) && blk.includes("stripeRequest(secret, 'GET'");
+    })(),
   );
   const e919Sel = parseSelectSlots('e919') || [];
   ok(
@@ -3488,27 +3566,44 @@ async function main() {
     return;
   }
   if (mode === 'e9-19-permissions-probe') {
-    // Preflight de permisos de la clave Stripe ACTUAL. Solo GET + POST sobre ids INEXISTENTES (404=concedido,
-    // 403=falta). No crea ni modifica recursos; no amplía permisos; no imprime secretos.
+    // Preflight de permisos de la clave Stripe ACTUAL: SOLO GET (READ_ONLY estricto). No hay POST/PUT/DELETE de ningún
+    // tipo. Los permisos de escritura NO se pueden comprobar sin escribir: se reportan como no verificados y se
+    // confirman a mano en el Dashboard Sandbox. No amplía permisos; no imprime secretos.
     const secret = String(process.env.DQ_IT_STRIPE_SECRET_KEY || process.env.STRIPE_SECRET_KEY || '').trim();
     if (!secret) throw new Error('DQ_IT_STRIPE_SECRET_KEY_missing');
     classifyStripeIntegrationKey(secret);
     await pinAccount(secret);
     const rows = [];
     for (const probe of E9_19_PERMISSION_PROBES) {
-      const res = await stripeRequest(secret, probe.method, probe.path, probe.fields);
-      const cls = classifyStripePermissionProbe(res.status, res.json);
-      const granted = probe.method === 'GET' ? res.status === 200 : cls === 'granted';
-      rows.push({ id: probe.id, permission: probe.permission, method: probe.method, http: res.status, classification: cls, granted });
+      if (probe.method !== 'GET') throw new Error(`e9_19_permission_probe_must_be_get id=${probe.id}`);
+      const res = await stripeRequest(secret, 'GET', probe.path);
+      const cls = classifyStripeReadProbe(res.status, res.json);
+      rows.push({ id: probe.id, permission: probe.permission, method: 'GET', http: res.status, classification: cls, granted: cls === 'granted' });
     }
     const missing = rows.filter((r) => !r.granted);
-    console.log(JSON.stringify({ phase: 'e9.19', probes: rows, missing: missing.map((r) => r.permission), mutations: 0 }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          phase: 'e9.19',
+          readOnly: true,
+          readProbes: rows,
+          readMissing: missing.map((r) => r.permission),
+          writePermissionsUnverified: E9_19_WRITE_PERMISSIONS_MANUAL,
+          mutations: 0,
+        },
+        null,
+        2,
+      ),
+    );
     if (missing.length > 0) {
-      info(`E9_19_PERMISSIONS=INSUFFICIENT missing=${missing.map((r) => r.permission).join(',')} (no se amplían permisos automáticamente)`);
+      info(`E9_19_PERMISSIONS_READ=INSUFFICIENT missing=${missing.map((r) => r.permission).join(',')} (no se amplían permisos automáticamente)`);
       process.exitCode = 1;
       return;
     }
-    info('E9_19_PERMISSIONS=SUFFICIENT');
+    info('E9_19_PERMISSIONS_READ=SUFFICIENT');
+    info(
+      `E9_19_PERMISSIONS_WRITE=UNVERIFIED_MANUAL_CONFIRMATION_REQUIRED pending=${E9_19_WRITE_PERMISSIONS_MANUAL.map((w) => w.permission).join('|')} (ver docs/FASE6_3_7E9_19_COMMERCIAL_FAILURE_PATHS.md §5)`,
+    );
     return;
   }
   if (mode === 'audit-webhook-history-ro') {

@@ -62,34 +62,70 @@ PASS previos de `d71e9a1d` (C04/F01) permanecen **invalidados** (E.9.11.1).
 | Recuperación | PM válido + pago → Stripe `active`; DrinkQuest `ACTIVE`/`PAID_ACTIVE`, **gracia limpiada** |
 | **Día 8** | **No se aprueba**: solo se prueba el *inicio* de la gracia. `E9-T15/F03` queda `REQUIRES_APP_CLOCK_DEPLOY` y el estado global es `COMPLETED_WITH_PENDING` |
 
-## 4. Riesgo conocido a vigilar (no se enmascara)
-**R1 — carrera `customer.subscription.updated` vs `invoice.payment_failed` (renovación).** `markPastDue` solo inicia gracia si el estado local
-previo es `ACTIVE` (`shouldStartGrace`). Si `customer.subscription.updated(past_due)` se aplica primero, el estado local ya es `PAST_DUE`
-y la gracia **no arrancaría**. Si ocurre, `renewal-grace` terminará en `PENDING_ACCESS_TIMEOUT` mostrando `PAST_DUE` con `subscriptionActive=false`:
-es un **hallazgo de producto** (no del tooling) y su corrección requiere autorización para modificar `src/`. No se debilita el predicado.
+## 4. Riesgo R1 (posible defecto comercial) — tratamiento sin debilitar predicados
+**R1 — carrera `customer.subscription.updated(past_due)` vs `invoice.payment_failed` (renovación).** `shouldStartGrace` solo inicia gracia si el estado
+local previo es `ACTIVE`. Si el evento `subscription.updated(past_due)` se procesa primero, el estado local ya es `PAST_DUE` y la gracia no arranca.
+
+Cómo lo reporta el runner (`classifyRenewalGraceOutcome`; `predicateRenewalGraceStarted` NO cambia):
+| Observación | Estado de la fila | Estado global del ps1 |
+|---|---|---|
+| Stripe prueba renovación rechazada + `PAST_DUE` **sin** gracia (`commercialState≠RENEWAL_GRACE`, sin `graceStartedAt/EndsAt`) | **`FAIL_R1_GRACE_NOT_STARTED`** (defecto confirmado) | `FAILED` |
+| Hay gracia pero ventana ≠ 7 d, plan o beneficios incorrectos | `FAIL_GRACE_STATE_MISMATCH` | `FAILED` |
+| Stripe no prueba el rechazo / no hay lectura de access / access aún no está `PAST_DUE` | `PENDING_STRIPE_RENEWAL_REJECTION_NOT_PROVEN` / `PENDING_NO_ACCESS_EVIDENCE` / `PENDING_ACCESS_NOT_PAST_DUE` | `COMPLETED_WITH_PENDING` |
+| Gracia exacta 7 d + beneficios + recuperación | `PASS` (solo inicio de gracia; día 8 sigue pendiente) | — |
+
+Evidencia conservada si R1 se manifiesta: `detail.r1Evidence` (access observado, `pollWaitedMs`, estado de la suscripción y de la última factura en Stripe) en
+`e9-10-2-integral-results.json`, y el orden real de eventos en `e9-11-1-webhook-history-ro.json` (el ps1 ejecuta `audit-webhook-history-ro` solo con GET tras la ventana).
+En ese caso **no se intenta recuperación** (no se altera el estado que evidencia el defecto) y la corrección en `src/` requiere autorización explícita.
 
 ## 5. Permisos Stripe
-La clave actual se sondea sin ampliarla (`e9-19-permissions-probe`): GET de lectura y POST sobre **ids inexistentes**
-(404 = permiso concedido, 403 = falta; 0 mutaciones). Probados por uso real en 465bca45: Accounts/Prices/Webhook endpoints/Events (R),
-Customers/PaymentMethods/Subscriptions (W), Test Clocks (crear/eliminar). **No probados**: Invoices R/W y avance de Test Clock → los cubre el probe.
-Si falta alguno, el preflight aborta **antes** de habilitar el webhook y se reporta (no se amplían permisos automáticamente).
+### 5.1 Preflight READ_ONLY estricto
+`e9-19-permissions-probe` solo emite **GET** (`/invoices`, `/subscriptions`, `/customers`, `/payment_methods`, `/test_helpers/test_clocks`, `/events`, `/prices`):
+`200` = lectura concedida, `403` = falta. **No hay POST/PUT/DELETE** y un 404 nunca se interpreta como permiso (`inconclusive`).
+El modo `e9-19-preflight` además se niega a correr si hay variables de gate de escritura en el entorno. Pruebas offline lo verifican.
 
-## 6. Veredictos y cleanup (confirmado)
+### 5.2 Permisos de ESCRITURA sin verificar (no comprobables con GET)
+| Permiso | Para qué | Evidencia previa |
+|---|---|---|
+| **Invoices: Write** | recuperación por pago (`POST /invoices/:id/pay`) | **ninguna** |
+| **Test clocks: Write (advance)** | avanzar el reloj (first-charge-fail, renewal-grace) | create/delete en 465bca45; **advance no ejercido** |
+| Subscriptions: Write | crear / upgrade | 465bca45 |
+| Customers: Write | customer en Test Clock, PM por defecto | 465bca45 |
+| PaymentMethods: Write | adjuntar `chargeCustomerFail` / válido | 465bca45 |
+
+Sin Invoices:Write o Test clocks:Write la ejecución quedaría incompleta (sin recuperación o sin avance de reloj) y habría creado recursos. Por eso
+`e9-19-execute` exige `DRINKQUEST_IT_E9_19_STRIPE_WRITE_PERMS_CONFIRMED=1` (confirmación manual del owner). **No se amplían permisos automáticamente.**
+
+### 5.3 Cómo comprobarlos en el Dashboard Sandbox (manual, sin copiar el valor de la clave)
+1. En el Dashboard, selecciona la cuenta/sandbox `acct_1Tpypj3bZf7cqrTs` (modo de prueba/sandbox; nunca producción).
+2. **Developers → API keys** (en algunos Dashboards: *Workbench → API keys*). Localiza la **clave restringida** usada como `DQ_IT_STRIPE_SECRET_KEY`
+   (identifícala por su nombre y los últimos 4 caracteres; no copies ni pegues el secreto).
+3. Abre la clave (**Edit / Ver permisos**) y revisa la lista de permisos. Debe estar en **Write** (o *Read & write*):
+   - **Invoices** (Billing) → Write
+   - **Test clocks** (Billing / Test helpers) → Write
+   - **Subscriptions** → Write
+   - **Customers** → Write
+   - **PaymentMethods** → Write
+   y en **Read** como mínimo: Events, Prices, Webhook endpoints, Accounts.
+4. Si falta Invoices:Write o Test clocks:Write: **no ejecutes**. Decide si ampliar la clave (acción manual del owner, tú decides) y vuelve a confirmar.
+   Los nombres exactos pueden variar según la versión del Dashboard.
+5. Una vez confirmados, exporta `DRINKQUEST_IT_E9_19_STRIPE_WRITE_PERMS_CONFIRMED='1'` solo en la sesión de ejecución.
+
+## 6. Día 8 de la gracia — PENDIENTE (no aprobado en E.9.19)
+`E9-T15/F03-grace-day8` permanece `REQUIRES_APP_CLOCK_DEPLOY`. Probar solo el inicio de la gracia no demuestra que a los 8 días se suspenda el acceso.
+El estado global admitido para esta fase es `COMPLETED_WITH_PENDING` aun con las tres rutas en PASS.
+
+## 7. Veredictos y cleanup
 `runExecuteIntegral` usa `runOrderedCleanup` (cancelar suscripciones Stripe → hard-delete BAR → resto Stripe; retiene Stripe si el BAR queda pendiente)
 y persiste `verdicts.{commercial,cleanup,global}`; `COMMERCIAL_PASS_CLEANUP_PENDING` no invalida la evidencia comercial pero impide el PASS global.
 
-## 7. Recursos que crearía la ejecución (autorizada)
-3 BAR fixtures, 3 Test Clocks, 3 customers, 3 suscripciones, 7 PaymentMethods (3 base + 4 de swap/recuperación). Cleanup por `runId` exacto.
+## 8. Recursos que crearía la ejecución (autorizada)
+3 BAR fixtures, 3 Test Clocks, 3 customers, 3 suscripciones, 7 PaymentMethods (slot: 2 + 2 + 3). Cleanup por `runId` exacto.
 
-## 8. Ejecución
-```
-$env:RENDER_API_KEY / DQ_IT_STRIPE_SECRET_KEY (solo sesión)
-$env:DRINKQUEST_IT_E9_19_AUTHORIZED='1'            # gate propio de E.9.19
-$env:DRINKQUEST_IT_E9_TARGET_SHA_IT01='98e1306ef876094c6558c9d3ab94b5a9a8ee7a80'
-$env:DRINKQUEST_IT_E9_19_TOOL_SHA='<HEAD del worktree con el tooling E.9.19>'
-$env:DRINKQUEST_IT_STRIPE_E9_10_REVALIDATE_AUTHORIZED / _E9_AUTHORIZED / _E9_EXECUTE / _E9_MUTATE_AUTHORIZED = '1'
-powershell -File tools\fase6-3-7e9-10-it01-deploy-and-run.ps1 -Mode e9-19-execute
-```
-Previas: SHA IT-01/IT-02, Auto-Deploy, health ×3, workers off, `BAR_GRACE_DAYS` = 7, sin override de hard-delete, webhooks disabled, permisos Stripe,
-preflight de fixtures, worktree limpio con backend idéntico al desplegado. Posteriores: webhook disabled, health ×3, SHAs IT-01/IT-02/prod sin cambios,
-workers off, inventario residual del `runId`.
+## 9. Comandos (SHA desplegado ≠ SHA del tooling)
+- `DRINKQUEST_IT_E9_TARGET_SHA_IT01` = SHA **desplegado** en IT-01: `98e1306ef876094c6558c9d3ab94b5a9a8ee7a80` (debe coincidir con el live de Render).
+- `DRINKQUEST_IT_E9_19_TOOL_SHA` = HEAD del worktree con el tooling (commit local, **no desplegado**). El preflight exige: HEAD == TOOL_SHA, el SHA desplegado es ancestro,
+  worktree limpio y **cero diferencias** en `src/ prisma/ package.json package-lock.json` entre ambos.
+- Preflight (solo lectura): ver el mensaje de entrega para el SHA vigente. Ejecución agrupada: mismo entorno + gates + `DRINKQUEST_IT_E9_19_STRIPE_WRITE_PERMS_CONFIRMED=1`.
+- Previas: SHA IT-01/IT-02, Auto-Deploy, health ×3, workers off, `BAR_GRACE_DAYS` = 7, sin override de hard-delete, webhooks disabled, lectura Stripe,
+  preflight de fixtures. Posteriores: webhook disabled, health ×3, SHAs IT-01/IT-02/prod sin cambios, workers off, inventario residual y auditoría RO del historial de webhooks.

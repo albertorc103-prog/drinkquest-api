@@ -215,6 +215,35 @@ export function predicateRenewalGraceStarted(access, { plan = 'EXPLORER', graceD
   return Math.abs(win - graceDays * E9_19_DAY_MS) <= 1000;
 }
 
+/**
+ * Clasificación del resultado de `renewal-grace` SIN debilitar `predicateRenewalGraceStarted`.
+ * - PASS: Stripe prueba el rechazo de la renovación y DrinkQuest inició la gracia exacta de 7 días con beneficios.
+ * - FAIL (defecto comercial confirmado, evidencia conservada):
+ *     · `FAIL_R1_GRACE_NOT_STARTED`: Stripe rechazó la renovación y DrinkQuest quedó PAST_DUE SIN gracia (candidato R1:
+ *       `customer.subscription.updated(past_due)` procesado antes que `invoice.payment_failed`).
+ *     · `FAIL_GRACE_STATE_MISMATCH`: hay gracia pero ventana/beneficios/plan no cumplen la política.
+ * - PENDING (inconcluso; no se afirma defecto): Stripe no probó el rechazo, no hay lectura de access, o DrinkQuest sigue
+ *   en un estado que aún no es PAST_DUE (p. ej. el webhook no llegó).
+ */
+export function classifyRenewalGraceOutcome({ stripeRenewalRejected, access, plan = 'EXPLORER', graceDays = E9_19_GRACE_DAYS } = {}) {
+  if (stripeRenewalRejected !== true) {
+    return { verdict: 'PENDING', status: 'PENDING_STRIPE_RENEWAL_REJECTION_NOT_PROVEN', r1Candidate: false };
+  }
+  if (!access || typeof access !== 'object') {
+    return { verdict: 'PENDING', status: 'PENDING_NO_ACCESS_EVIDENCE', r1Candidate: false };
+  }
+  if (predicateRenewalGraceStarted(access, { plan, graceDays })) {
+    return { verdict: 'PASS', status: 'PASS', r1Candidate: false };
+  }
+  if (access.status === 'PAST_DUE') {
+    if (access.commercialState !== 'RENEWAL_GRACE' && access.graceStartedAt == null && access.graceEndsAt == null) {
+      return { verdict: 'FAIL', status: 'FAIL_R1_GRACE_NOT_STARTED', r1Candidate: true };
+    }
+    return { verdict: 'FAIL', status: 'FAIL_GRACE_STATE_MISMATCH', r1Candidate: false };
+  }
+  return { verdict: 'PENDING', status: 'PENDING_ACCESS_NOT_PAST_DUE', r1Candidate: false };
+}
+
 /** Recuperación por pago: ACTIVE pagado, sin gracia, sin pendientes, beneficios del plan restaurados. */
 export function predicateRecoveredPaidActive(access, { plan = 'EXPLORER' } = {}) {
   if (!access || access.status !== 'ACTIVE' || access.plan !== plan) return false;
@@ -301,10 +330,11 @@ export function evaluateStripeDrinkQuestAlignment({ stripeSub, access, priceToPl
 }
 
 /**
- * Clasifica el resultado de un probe de permiso (POST sobre un id inexistente → no muta nada):
- * 404/resource_missing = permiso concedido (la API llegó a buscar el recurso); 403/permission_error = falta.
+ * Clasifica el resultado de un probe de permiso de LECTURA (solo GET). 200 = concedido; 403/permission_error = falta.
+ * IMPORTANTE: un 404 NO es prueba de permiso (y menos de escritura): se devuelve 'inconclusive'. Los permisos de
+ * escritura nunca se infieren de respuestas a POST; se confirman manualmente en el Dashboard Sandbox.
  */
-export function classifyStripePermissionProbe(status, body) {
+export function classifyStripeReadProbe(status, body) {
   const st = Number(status) || 0;
   const type = String(body?.error?.type || '').toLowerCase();
   const code = String(body?.error?.code || '').toLowerCase();
@@ -313,8 +343,8 @@ export function classifyStripePermissionProbe(status, body) {
   if (st === 403 || type === 'permission_error' || code === 'permission_error' || msg.includes('permission')) {
     return 'missing';
   }
-  if (st === 404 || code === 'resource_missing') return 'granted';
-  if (st === 200) return 'granted_unexpected_200';
+  if (st === 200) return 'granted';
+  if (st === 404 || code === 'resource_missing') return 'inconclusive';
   return 'unexpected';
 }
 
