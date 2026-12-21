@@ -529,3 +529,109 @@ describe('StripeSubscriptionSyncService — titularidad (SEC-7A-01)', () => {
     });
   });
 });
+
+/**
+ * E.9.18.3 — regresión del defecto confirmado en E.9.18.2 (run 4b04932e, IT-01):
+ * `tx.$executeRaw\`SELECT id FROM bars WHERE id = ${barId} FOR UPDATE\`` fallaba en PostgreSQL real con
+ * `42883 operator does not exist: uuid = text` porque Prisma envía el parámetro como text.
+ * El mock de Prisma descarta el SQL, así que estas pruebas inspeccionan la plantilla cruda enviada a
+ * `$executeRaw` y exigen el cast explícito `::uuid` en todas las rutas que toman el bloqueo del BAR.
+ */
+describe('StripeSubscriptionSyncService — bloqueo FOR UPDATE del BAR tipado como uuid (E.9.18.3)', () => {
+  type RawCall = { sql: string; values: unknown[] };
+
+  const rowA = () =>
+    localRow({ barId: BAR_A, stripeCustomerId: 'cus_A', stripeSubscriptionId: 'sub_A' });
+
+  /** Reemplaza $transaction por un tx cuyo $executeRaw captura SQL ($1, $2…) y valores. */
+  function captureTxRawSql(prisma: ReturnType<typeof makePrismaMock>): RawCall[] {
+    const calls: RawCall[] = [];
+    (prisma as any).$transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
+      fn({
+        bar: prisma.bar,
+        barSubscription: prisma.barSubscription,
+        barSubscriptionEvent: prisma.barSubscriptionEvent,
+        $executeRaw: jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          calls.push({
+            sql: strings.reduce((acc, s, i) => acc + s + (i < values.length ? `$${i + 1}` : ''), ''),
+            values,
+          });
+          return 1;
+        }),
+      }),
+    );
+    return calls;
+  }
+
+  /** Simula la regla de PostgreSQL: columna uuid comparada con parámetro sin cast → 42883. */
+  function expectUuidSafeBarLock(calls: RawCall[]) {
+    expect(calls).toHaveLength(1);
+    const [{ sql, values }] = calls;
+    expect(values).toEqual([BAR_A]);
+    expect(sql).toMatch(/FROM bars WHERE id = \$1::uuid FOR UPDATE/);
+    // Ningún parámetro puede compararse con `=` sin cast explícito.
+    expect(sql).not.toMatch(/=\s*\$\d+(?!\d)(?!\s*::)/);
+  }
+
+  it('applyStripeSubscription (webhook) → bloqueo del BAR con ::uuid', async () => {
+    const { service, prisma, mutate } = setup([rowA()]);
+    const calls = captureTxRawSql(prisma);
+    await service.applyStripeSubscription(stripeSubscription({ status: 'active' }), {
+      source: 'webhook',
+      eventCreatedAt: 1_800_000_000,
+    });
+    expectUuidSafeBarLock(calls);
+    expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it('applyStripeSubscription (owner_sync) → bloqueo del BAR con ::uuid', async () => {
+    const { service, prisma, mutate } = setup([rowA()]);
+    const calls = captureTxRawSql(prisma);
+    await service.applyStripeSubscription(stripeSubscription(), ownerSyncA);
+    expectUuidSafeBarLock(calls);
+    expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it('applyStripeSubscription (customer.subscription.deleted / canceled) → bloqueo con ::uuid', async () => {
+    const { service, prisma, mutate } = setup([rowA()]);
+    const calls = captureTxRawSql(prisma);
+    await service.applyStripeSubscription(stripeSubscription({ status: 'canceled' }), {
+      source: 'webhook',
+      eventCreatedAt: 1_800_000_100,
+    });
+    expectUuidSafeBarLock(calls);
+    expect(mutate.mock.calls[0][1]).toMatchObject({ status: SubscriptionStatus.CANCELED });
+  });
+
+  it('markPastDue (invoice.payment_failed) → bloqueo del BAR con ::uuid', async () => {
+    const { service, prisma, mutate } = setup([rowA()]);
+    const calls = captureTxRawSql(prisma);
+    await service.markPastDue(stripeSubscription({ status: 'past_due' }), 1_800_000_200);
+    expectUuidSafeBarLock(calls);
+    expect(mutate.mock.calls[0][1]).toMatchObject({ status: SubscriptionStatus.PAST_DUE });
+  });
+
+  it('clearPendingUpgrade (pending_update_expired) → bloqueo del BAR con ::uuid', async () => {
+    const pending = { ...rowA(), pendingPlanKind: 'UPGRADE' } as unknown as LocalRow;
+    const { service, prisma, mutate } = setup([pending]);
+    const calls = captureTxRawSql(prisma);
+    await service.clearPendingUpgrade(stripeSubscription(), 1_800_000_300);
+    expectUuidSafeBarLock(calls);
+    expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it('el bloqueo se toma antes de mutar y BAR cerrado tras el bloqueo no escribe', async () => {
+    const { service, prisma, mutate } = setup([rowA()]);
+    const calls = captureTxRawSql(prisma);
+    prisma.bar.findUnique.mockResolvedValueOnce({
+      id: BAR_A,
+      ownerUserId: null,
+      deletedAt: new Date(),
+      isActive: false,
+      businessName: 'Bar',
+    });
+    await service.applyStripeSubscription(stripeSubscription({ status: 'active' }));
+    expectUuidSafeBarLock(calls);
+    expect(mutate).not.toHaveBeenCalled();
+  });
+});

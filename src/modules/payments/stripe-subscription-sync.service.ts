@@ -375,7 +375,8 @@ export class StripeSubscriptionSyncService {
 
     const outcome = await this.prisma.$transaction(async (tx): Promise<TxOutcome> => {
       // Coordina con hard-delete BAR (UPDATE del row); sin advisory de user → sin deadlock cruzado.
-      await tx.$executeRaw`SELECT id FROM bars WHERE id = ${barId} FOR UPDATE`;
+      // `bars.id` es uuid: Prisma envía el parámetro como text → cast explícito (E.9.18.3, 42883).
+      await tx.$executeRaw`SELECT id FROM bars WHERE id = ${barId}::uuid FOR UPDATE`;
       const bar = await tx.bar.findUnique({
         where: { id: barId },
         select: { deletedAt: true, isActive: true, ownerUserId: true },
